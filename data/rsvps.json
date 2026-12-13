@@ -1,0 +1,18 @@
+[
+  {
+    "id": "rsvp-seed-2",
+    "meetupKey": "2026-12-19-marin-headlands-hawk-hill",
+    "name": "Maya Lin",
+    "activityType": "Hiking",
+    "note": "Joining at Sausalito overlook for morning warm-up.",
+    "createdAt": "2026-12-12T17:25:00.000Z"
+  },
+  {
+    "id": "rsvp-seed-1",
+    "meetupKey": "2026-12-19-marin-headlands-hawk-hill",
+    "name": "Marcus Chen",
+    "activityType": "Cycling",
+    "note": "Leading B-Tempo group + espresso stop in Mill Valley.",
+    "createdAt": "2026-12-12T16:10:00.000Z"
+  }
+]

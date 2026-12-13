@@ -1,0 +1,6 @@
+{
+  "name": "Bay Peloton",
+  "description": "Bay Area Saturday cycling club tracker with Google Maps GPS & elevation profiles, route sharing, 100-rider leaderboards, and YouTube ride recap videos.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
