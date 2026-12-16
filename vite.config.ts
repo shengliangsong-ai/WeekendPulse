@@ -55,7 +55,7 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/(summary|routes|events|riders|owner\/profile|owner\/status|teammates|team\/feed).*$/i,
+              urlPattern: /^\/api\/(summary|routes|events|riders|rsvps|owner\/profile|owner\/status|teammates|team\/feed).*$/i,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'bay-peloton-api-cache',

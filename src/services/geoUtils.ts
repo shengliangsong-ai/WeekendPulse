@@ -962,4 +962,41 @@ export function computeRouteProgressAndGrade(
   return null;
 }
 
+export async function resizePhotoToDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please choose a JPEG, PNG, or WebP photo.');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected image.'));
+      el.src = objectUrl;
+    });
+    const maxDim = 960;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize image canvas.');
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+    let dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    if (dataUrl.length > 460_000) {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+    }
+    if (dataUrl.length > 495_000) {
+      throw new Error('Photo is still too large after compression. Try a smaller photo.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 

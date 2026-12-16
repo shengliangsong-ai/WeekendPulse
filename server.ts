@@ -22,6 +22,7 @@ import {
   getOwnerAuthMode,
   issueOwnerToken,
   normalizePublicWebUrl,
+  sanitizePublicShareUrl,
   verifyOwnerPasscode,
   verifyOwnerToken,
 } from './server/security.ts';
@@ -42,12 +43,14 @@ import type {
   CyclingRoute,
   ElevationSample,
   EventPhoto,
+  ExternalPhotoLink,
   MeetPoint,
   MeetupRsvp,
   NextSaturdayRide,
   OwnerAuthStatus,
   OwnerProfile,
   PaceGroup,
+  PhotoLinkProvider,
   RideEvent,
   RiderMember,
   TeamFeedPayload,
@@ -293,6 +296,103 @@ function sanitizeEventPhotos(raw: unknown): EventPhoto[] | undefined {
       ...(meetPointName ? {meetPointName} : {}),
       ...(lat !== undefined ? {lat} : {}),
       ...(lng !== undefined ? {lng} : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function inferPhotoProvider(url: string): PhotoLinkProvider {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (
+      host === 'photos.app.goo.gl' ||
+      host === 'photos.google.com' ||
+      host.endsWith('.photos.google.com')
+    ) {
+      return 'Google Photos';
+    }
+    if (host === 'icloud.com' || host.endsWith('.icloud.com')) {
+      return 'Apple iCloud';
+    }
+    if (
+      host === 'drive.google.com' ||
+      host === 'docs.google.com'
+    ) {
+      return 'Google Drive';
+    }
+    if (
+      host === 'dropbox.com' ||
+      host.endsWith('.dropbox.com') ||
+      host === 'db.tt'
+    ) {
+      return 'Dropbox';
+    }
+    if (
+      host === 'instagram.com' ||
+      host.endsWith('.instagram.com') ||
+      host === 'instagr.am'
+    ) {
+      return 'Instagram';
+    }
+    return 'Other Link';
+  } catch {
+    return 'Other Link';
+  }
+}
+
+function sanitizeExternalPhotoLinks(raw: unknown): ExternalPhotoLink[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ExternalPhotoLink[] = [];
+  const seenUrls = new Set<string>();
+  for (let i = 0; i < Math.min(30, raw.length); i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const link = item as Partial<ExternalPhotoLink>;
+    const cleanUrl = typeof link.url === 'string' ? sanitizePublicShareUrl(link.url) : null;
+    if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
+    const title = typeof link.title === 'string' ? link.title.trim().slice(0, 100) : '';
+    const submittedBy =
+      typeof link.submittedBy === 'string' ? link.submittedBy.trim().slice(0, 50) : '';
+    if (title.length < 2 || submittedBy.length < 2) continue;
+
+    seenUrls.add(cleanUrl);
+    const rawId = typeof link.id === 'string' ? link.id.trim() : '';
+    const id = isSafeId(rawId) ? rawId : `plink-${Date.now()}-${i}`;
+    const angleTag =
+      typeof link.angleTag === 'string' && link.angleTag.trim()
+        ? link.angleTag.trim().slice(0, 60)
+        : undefined;
+    const meetPointId =
+      typeof link.meetPointId === 'string' && isSafeId(link.meetPointId.trim())
+        ? link.meetPointId.trim()
+        : undefined;
+    const meetPointName =
+      typeof link.meetPointName === 'string' && link.meetPointName.trim()
+        ? link.meetPointName.trim().slice(0, 100)
+        : undefined;
+    const status: 'approved' | 'pending' =
+      link.status === 'approved' ? 'approved' : 'pending';
+    const createdAt =
+      typeof link.createdAt === 'string' && link.createdAt.trim()
+        ? link.createdAt.trim().slice(0, 40)
+        : new Date().toISOString();
+    const approvedAt =
+      status === 'approved' && typeof link.approvedAt === 'string' && link.approvedAt.trim()
+        ? link.approvedAt.trim().slice(0, 40)
+        : undefined;
+
+    out.push({
+      id,
+      url: cleanUrl,
+      title,
+      submittedBy,
+      provider: inferPhotoProvider(cleanUrl),
+      ...(angleTag ? {angleTag} : {}),
+      ...(meetPointId ? {meetPointId} : {}),
+      ...(meetPointName ? {meetPointName} : {}),
+      status,
+      createdAt,
+      ...(approvedAt ? {approvedAt} : {}),
     });
   }
   return out.length > 0 ? out : undefined;
@@ -1124,6 +1224,7 @@ async function startServer() {
         const biometricSamples = sanitizeBiometricSamples(ev.biometricSamples);
         const wellnessCheckIn = sanitizeWellnessCheckIn(ev.wellnessCheckIn);
         const photos = sanitizeEventPhotos(ev.photos);
+        const externalPhotoLinks = sanitizeExternalPhotoLinks(ev.externalPhotoLinks);
         const cleanEvent: RideEvent = {
           id: ev.id,
           title: String(ev.title).slice(0, 120),
@@ -1153,6 +1254,7 @@ async function startServer() {
           ...(biometricSamples ? {biometricSamples} : {}),
           ...(wellnessCheckIn ? {wellnessCheckIn} : {}),
           ...(photos ? {photos} : {}),
+          ...(externalPhotoLinks ? {externalPhotoLinks} : {}),
           coverImage: ev.coverImage ?? '/src/assets/images/bay_area_hero_ride_1797142446172.jpg',
           status: ev.status === 'upcoming' ? 'upcoming' : 'completed',
           recordedBy: ev.recordedBy ? String(ev.recordedBy).slice(0, 60) : undefined,
@@ -2303,6 +2405,10 @@ async function startServer() {
             ? sanitizeAiDebrief(body.aiDebrief)
             : existing.aiDebrief,
       photos: nextPhotos,
+      externalPhotoLinks:
+        body.externalPhotoLinks !== undefined
+          ? sanitizeExternalPhotoLinks(body.externalPhotoLinks)
+          : existing.externalPhotoLinks,
     };
     fs.writeFileSync(target, JSON.stringify(updated, null, 2), 'utf8');
     res.json(updated);
@@ -2345,6 +2451,198 @@ async function startServer() {
     };
     fs.writeFileSync(target, JSON.stringify(updated, null, 2), 'utf8');
     res.status(201).json(updated);
+  });
+
+  app.post('/api/events/:id/photo-links', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isPhotoUploadRateLimited(ipKey)) {
+      res.status(429).json({
+        error: 'Too many submissions from this device. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+    const id = req.params.id;
+    if (!isSafeId(id)) {
+      res.status(400).json({error: 'Invalid event ID'});
+      return;
+    }
+    const target = resolveInside(EVENTS_DIR, `${id}.json`);
+    if (!target || !fs.existsSync(target)) {
+      res.status(404).json({error: 'Event not found'});
+      return;
+    }
+
+    const existing = JSON.parse(fs.readFileSync(target, 'utf8')) as RideEvent;
+    const currentLinks = existing.externalPhotoLinks ?? [];
+    if (currentLinks.length >= 30) {
+      res.status(400).json({
+        error: 'This event already has the maximum 30 shared photo album links.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      url?: string;
+      title?: string;
+      submittedBy?: string;
+      angleTag?: string;
+      meetPointId?: string;
+      meetPointName?: string;
+    };
+
+    const cleanUrl = sanitizePublicShareUrl(String(body.url ?? ''));
+    if (!cleanUrl) {
+      res.status(400).json({
+        error:
+          'Please enter a valid public https:// or http:// share URL (Google Photos, iCloud, Google Drive, Dropbox, Instagram, etc.).',
+      });
+      return;
+    }
+
+    const title = String(body.title ?? '').trim().slice(0, 100);
+    if (title.length < 2) {
+      res.status(400).json({
+        error: 'Please enter a short album or angle title (at least 2 characters).',
+      });
+      return;
+    }
+
+    const submittedBy = String(body.submittedBy ?? '').trim().slice(0, 50);
+    if (submittedBy.length < 2) {
+      res.status(400).json({
+        error: 'Please enter your name so members know who shared this view.',
+      });
+      return;
+    }
+
+    if (currentLinks.some((l) => l.url === cleanUrl)) {
+      res.status(409).json({
+        error: 'This public share link has already been submitted for this event.',
+      });
+      return;
+    }
+
+    const angleTag = String(body.angleTag ?? '').trim().slice(0, 60) || undefined;
+    const rawMpId = typeof body.meetPointId === 'string' ? body.meetPointId.trim() : '';
+    const matchedMp =
+      rawMpId && isSafeId(rawMpId)
+        ? (existing.meetPoints ?? []).find((mp) => mp.id === rawMpId)
+        : undefined;
+    const meetPointId = matchedMp ? matchedMp.id : undefined;
+    const meetPointName = matchedMp
+      ? matchedMp.name
+      : typeof body.meetPointName === 'string' && body.meetPointName.trim()
+        ? body.meetPointName.trim().slice(0, 100)
+        : undefined;
+
+    const ownerToken = extractBearerToken(req);
+    const isOwnerRequest = verifyOwnerToken(ownerToken);
+    const nowIso = new Date().toISOString();
+
+    const newLink: ExternalPhotoLink = {
+      id: `plink-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      url: cleanUrl,
+      title,
+      submittedBy,
+      provider: inferPhotoProvider(cleanUrl),
+      ...(angleTag ? {angleTag} : {}),
+      ...(meetPointId ? {meetPointId} : {}),
+      ...(meetPointName ? {meetPointName} : {}),
+      status: isOwnerRequest ? 'approved' : 'pending',
+      createdAt: nowIso,
+      ...(isOwnerRequest ? {approvedAt: nowIso} : {}),
+    };
+
+    const updated: RideEvent = {
+      ...existing,
+      externalPhotoLinks: [...currentLinks, newLink],
+    };
+    fs.writeFileSync(target, JSON.stringify(updated, null, 2), 'utf8');
+    res.status(201).json(updated);
+  });
+
+  app.patch('/api/events/:id/photo-links/:linkId', requireOwner, (req, res) => {
+    const {id, linkId} = req.params;
+    if (!isSafeId(id) || !isSafeId(linkId)) {
+      res.status(400).json({error: 'Invalid event or link ID'});
+      return;
+    }
+    const target = resolveInside(EVENTS_DIR, `${id}.json`);
+    if (!target || !fs.existsSync(target)) {
+      res.status(404).json({error: 'Event not found'});
+      return;
+    }
+
+    const existing = JSON.parse(fs.readFileSync(target, 'utf8')) as RideEvent;
+    const currentLinks = existing.externalPhotoLinks ?? [];
+    const idx = currentLinks.findIndex((l) => l.id === linkId);
+    if (idx === -1) {
+      res.status(404).json({error: 'Shared photo link request not found'});
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      status?: 'approved' | 'pending';
+      title?: string;
+      angleTag?: string;
+    };
+    const prev = currentLinks[idx];
+    const nextStatus: 'approved' | 'pending' =
+      body.status === 'pending' ? 'pending' : 'approved';
+    const nextTitle =
+      typeof body.title === 'string' && body.title.trim().length >= 2
+        ? body.title.trim().slice(0, 100)
+        : prev.title;
+    const nextAngleTag =
+      body.angleTag !== undefined
+        ? body.angleTag.trim().slice(0, 60) || undefined
+        : prev.angleTag;
+
+    const updatedLink: ExternalPhotoLink = {
+      ...prev,
+      title: nextTitle,
+      ...(nextAngleTag ? {angleTag: nextAngleTag} : {angleTag: undefined}),
+      status: nextStatus,
+      ...(nextStatus === 'approved'
+        ? {approvedAt: prev.approvedAt ?? new Date().toISOString()}
+        : {approvedAt: undefined}),
+    };
+
+    const nextLinks = currentLinks.map((l, i) => (i === idx ? updatedLink : l));
+    const updated: RideEvent = {
+      ...existing,
+      externalPhotoLinks: nextLinks,
+    };
+    fs.writeFileSync(target, JSON.stringify(updated, null, 2), 'utf8');
+    res.json(updated);
+  });
+
+  app.delete('/api/events/:id/photo-links/:linkId', requireOwner, (req, res) => {
+    const {id, linkId} = req.params;
+    if (!isSafeId(id) || !isSafeId(linkId)) {
+      res.status(400).json({error: 'Invalid event or link ID'});
+      return;
+    }
+    const target = resolveInside(EVENTS_DIR, `${id}.json`);
+    if (!target || !fs.existsSync(target)) {
+      res.status(404).json({error: 'Event not found'});
+      return;
+    }
+
+    const existing = JSON.parse(fs.readFileSync(target, 'utf8')) as RideEvent;
+    const currentLinks = existing.externalPhotoLinks ?? [];
+    const nextLinks = currentLinks.filter((l) => l.id !== linkId);
+    if (nextLinks.length === currentLinks.length) {
+      res.status(404).json({error: 'Shared photo link not found'});
+      return;
+    }
+
+    const updated: RideEvent = {
+      ...existing,
+      externalPhotoLinks: nextLinks.length > 0 ? nextLinks : undefined,
+    };
+    fs.writeFileSync(target, JSON.stringify(updated, null, 2), 'utf8');
+    res.json(updated);
   });
 
   app.delete('/api/events/:id', requireOwner, (req, res) => {

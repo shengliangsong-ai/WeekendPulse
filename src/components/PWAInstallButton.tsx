@@ -15,7 +15,7 @@ import {idbCache} from '../services/indexedDb';
 import {precacheForOfflineRide} from '../services/offlineSync';
 
 export function PWAInstallButton({compact = false}: {compact?: boolean}) {
-  const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
+  const {isInstallable, isInstalled, isIOS, iosBrowser, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -77,7 +77,7 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
                   Install to iPhone Home Screen
                 </h3>
                 <p className="mt-1 text-xs text-slate-500">
-                  Run your personal bike club app full-screen with live GPS &amp; IndexedDB offline cache
+                  Run Weekend Pulse full-screen from your Home Screen with live GPS &amp; offline trailhead cache
                 </p>
               </div>
               <button
@@ -90,13 +90,25 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
               </button>
             </div>
 
+            {isIOS && iosBrowser === 'inapp' && (
+              <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
+                In-app browsers (Gmail, Slack, Messages) hide iOS Home Screen installation. Copy the URL below and open it in <strong>Safari</strong> first.
+              </div>
+            )}
+
+            {isIOS && iosBrowser === 'chrome' && (
+              <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs text-sky-900">
+                Using Chrome on iPhone? Tap the <Share className="w-3.5 h-3.5 inline text-sky-700" /> <strong>Share</strong> icon in the top-right address bar, or open the copied URL in <strong>Safari</strong> for the best offline trailhead cache.
+              </div>
+            )}
+
             <ol className="mt-4 space-y-3 text-sm text-slate-700">
               <li className="flex items-start gap-3">
                 <span className="font-mono text-xs font-semibold text-amber-700 mt-0.5">
                   01
                 </span>
                 <span>
-                  Open your personal website URL in <strong>Safari</strong> on your iPhone.
+                  Open this Weekend Pulse URL in <strong>Safari</strong> on your iPhone (or iOS Chrome 16.4+).
                 </span>
               </li>
               <li className="flex items-start gap-3">
@@ -105,7 +117,11 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
                 </span>
                 <span className="flex items-center gap-1.5 flex-wrap">
                   Tap the <Share className="w-4 h-4 text-sky-600 inline" />{' '}
-                  <strong>Share</strong> button in Safari&apos;s bottom toolbar.
+                  <strong>Share</strong> button in{' '}
+                  {iosBrowser === 'chrome'
+                    ? 'the top-right URL bar'
+                    : "Safari's bottom toolbar"}
+                  .
                 </span>
               </li>
               <li className="flex items-start gap-3">

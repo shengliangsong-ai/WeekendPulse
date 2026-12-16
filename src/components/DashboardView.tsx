@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Bike,
   CalendarPlus,
+  Camera,
   Car,
   Check,
   CheckCircle2,
@@ -10,9 +11,11 @@ import {
   Compass,
   Copy,
   ExternalLink,
+  FileText,
   Flag,
   Footprints,
   HeartPulse,
+  Link2,
   MapPin,
   Mountain,
   Play,
@@ -27,11 +30,12 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import type {
   ActivityType,
   ClubSummary,
   CyclingRoute,
+  EventPhoto,
   MeetPoint,
   MeetupRsvp,
   NextSaturdayRide,
@@ -40,10 +44,16 @@ import type {
   RiderMember,
 } from '../types/cycling';
 import {
+  buildPinnedMeetupEventSnapshot,
+  downloadEventPdf,
+} from '../services/eventPdf';
+import {
   buildGoogleCalendarUrl,
   downloadNextRideIcs,
   formatDuration,
+  resizePhotoToDataUrl,
 } from '../services/geoUtils';
+import {idbCache} from '../services/indexedDb';
 import {
   buildDefaultMeetPointsForRoute,
   getMeetPointWindowState,
@@ -143,6 +153,7 @@ interface DashboardViewProps {
   onRsvpUpdated?: (rsvp: MeetupRsvp) => void;
   onRsvpDeleted?: (rsvpId: string) => void;
   onNotify?: (message: string) => void;
+  onEventUpdated?: (event: RideEvent) => void;
 }
 
 function getNextSaturdayIso(): string {
@@ -172,6 +183,7 @@ export function DashboardView({
   onRsvpUpdated,
   onRsvpDeleted,
   onNotify,
+  onEventUpdated,
 }: DashboardViewProps) {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [flippedCards, setFlippedCards] = useState<Record<string, boolean>>({});
@@ -202,12 +214,26 @@ export function DashboardView({
   const [submittingRsvp, setSubmittingRsvp] = useState(false);
   const [rsvpError, setRsvpError] = useState<string | null>(null);
 
+  // Quick member Meet Point / En-Route GPS photo upload
+  const [showQuickPhoto, setShowQuickPhoto] = useState(false);
+  const [quickPhotoTag, setQuickPhotoTag] = useState('enroute');
+  const [quickPhotoBy, setQuickPhotoBy] = useState('');
+  const [quickPhotoCaption, setQuickPhotoCaption] = useState('');
+  const [uploadingQuickPhoto, setUploadingQuickPhoto] = useState(false);
+  const [quickPhotoError, setQuickPhotoError] = useState<string | null>(null);
+  const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const [downloadingMeetupPdf, setDownloadingMeetupPdf] = useState(false);
+
   const pinnedNext = ownerProfile?.nextRide;
   const pinnedRoute = pinnedNext
     ? routes.find((r) => r.id === pinnedNext.routeId)
     : undefined;
 
   const upcomingEvent = events.find((e) => e.status === 'upcoming') ?? events[0];
+  const photoTargetEvent =
+    events.find(
+      (e) => e.status === 'upcoming' && (!pinnedNext || e.routeId === pinnedNext.routeId)
+    ) ?? upcomingEvent;
   const recentCompleted = events.filter((e) => e.status === 'completed').slice(0, 4);
   const weekly = summary?.recentWeeklyStats ?? [];
   const maxWeeklyElev = Math.max(...weekly.map((w) => w.elevationFt), 3000);
@@ -662,6 +688,97 @@ export function DashboardView({
     }
   };
 
+  const handleQuickPhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !photoTargetEvent) return;
+    if ((photoTargetEvent.photos?.length ?? 0) >= 16) {
+      setQuickPhotoError('This event already has the maximum 16 photos.');
+      return;
+    }
+    setUploadingQuickPhoto(true);
+    setQuickPhotoError(null);
+    try {
+      const dataUrl = await resizePhotoToDataUrl(file);
+      const matchedMp =
+        quickPhotoTag !== 'enroute'
+          ? activeMeetPoints.find((mp) => mp.id === quickPhotoTag)
+          : undefined;
+      let lat: number | undefined = matchedMp?.lat;
+      let lng: number | undefined = matchedMp?.lng;
+      if (
+        (lat === undefined || lng === undefined) &&
+        typeof navigator !== 'undefined' &&
+        'geolocation' in navigator
+      ) {
+        const pos = await new Promise<{lat: number; lng: number} | null>((resolve) => {
+          navigator.geolocation.getCurrentPosition(
+            (p) => resolve({lat: p.coords.latitude, lng: p.coords.longitude}),
+            () => resolve(null),
+            {enableHighAccuracy: true, timeout: 2500, maximumAge: 60_000}
+          );
+        });
+        if (pos) {
+          lat = pos.lat;
+          lng = pos.lng;
+        }
+      }
+      if ((lat === undefined || lng === undefined) && photoTargetEvent.path.length > 0) {
+        const mid =
+          photoTargetEvent.path[Math.floor(photoTargetEvent.path.length * 0.5)] ??
+          photoTargetEvent.path[0];
+        lat = mid.lat;
+        lng = mid.lng;
+      }
+
+      const newPhoto: EventPhoto = {
+        id: `photo-${Date.now()}`,
+        dataUrl,
+        caption:
+          quickPhotoCaption.trim() ||
+          (matchedMp ? `${matchedMp.name} group photo` : 'En-route meetup photo'),
+        ...(quickPhotoBy.trim() ? {uploadedBy: quickPhotoBy.trim().slice(0, 50)} : {}),
+        takenAt: new Date().toISOString(),
+        photoType: matchedMp ? 'meetpoint' : 'enroute',
+        ...(matchedMp ? {meetPointId: matchedMp.id, meetPointName: matchedMp.name} : {}),
+        ...(lat !== undefined && lng !== undefined
+          ? {lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5))}
+          : {}),
+      };
+
+      const res = isOwner
+        ? await ownerFetch(`/api/events/${encodeURIComponent(photoTargetEvent.id)}`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              photos: [...(photoTargetEvent.photos ?? []), newPhoto],
+            }),
+          })
+        : await fetch(`/api/events/${encodeURIComponent(photoTargetEvent.id)}/photos`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(newPhoto),
+          });
+      const updated = (await res.json()) as RideEvent & {error?: string};
+      if (!res.ok) {
+        throw new Error(updated.error ?? 'Could not upload photo.');
+      }
+      await idbCache.saveEvent(updated);
+      onEventUpdated?.(updated);
+      setQuickPhotoCaption('');
+      setShowQuickPhoto(false);
+      onNotify?.(
+        matchedMp
+          ? `Uploaded group photo for ${matchedMp.name}!`
+          : 'Uploaded en-route GPS photo to weekend event!'
+      );
+    } catch (err) {
+      setQuickPhotoError(err instanceof Error ? err.message : 'Unable to upload photo.');
+    } finally {
+      setUploadingQuickPhoto(false);
+    }
+  };
+
   const handleDeleteRsvp = async (rsvpId: string) => {
     try {
       const res = await ownerFetch(`/api/rsvps/${encodeURIComponent(rsvpId)}`, {
@@ -673,6 +790,41 @@ export function DashboardView({
       }
     } catch {
       // Ignore unauthorized delete silently
+    }
+  };
+
+  const handleDownloadMeetupPdf = async () => {
+    const targetEvent =
+      pinnedRoute && pinnedNext
+        ? buildPinnedMeetupEventSnapshot({
+            pinnedNext,
+            pinnedRoute,
+            baseEvent: photoTargetEvent,
+            meetPoints: activeMeetPoints,
+            rsvpCount: activeMeetupRsvps.length,
+          })
+        : upcomingEvent;
+    if (!targetEvent) return;
+
+    setDownloadingMeetupPdf(true);
+    try {
+      const shareUrl =
+        pinnedRoute && pinnedNext
+          ? `${window.location.origin}/?route=${encodeURIComponent(pinnedRoute.id)}`
+          : `${window.location.origin}/?event=${encodeURIComponent(targetEvent.id)}`;
+      const filename = await downloadEventPdf({
+        event: targetEvent,
+        ownerProfile,
+        route: activeMeetupRoute,
+        meetPoints: activeMeetPoints,
+        rsvps: activeMeetupRsvps,
+        shareUrl,
+      });
+      onNotify?.(
+        `Downloaded ${filename} — share with 1st-time users (includes GitHub clone guide).`
+      );
+    } finally {
+      setDownloadingMeetupPdf(false);
     }
   };
 
@@ -1373,6 +1525,16 @@ export function DashboardView({
                     Google Cal
                     <ExternalLink className="w-3 h-3 text-slate-500" />
                   </a>
+                  <button
+                    type="button"
+                    disabled={downloadingMeetupPdf}
+                    onClick={() => void handleDownloadMeetupPdf()}
+                    className="min-h-[42px] rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                    title="Download event PDF flyer with Meet Points & GitHub clone instructions for new users"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-amber-700" />
+                    {downloadingMeetupPdf ? 'PDF...' : 'PDF Invite'}
+                  </button>
                 </div>
               </>
             ) : (
@@ -1478,6 +1640,16 @@ export function DashboardView({
                     </a>
                     <button
                       type="button"
+                      disabled={downloadingMeetupPdf}
+                      onClick={() => void handleDownloadMeetupPdf()}
+                      className="min-h-[42px] rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                      title="Download event PDF flyer with Meet Points & GitHub clone instructions for new users"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-amber-700" />
+                      {downloadingMeetupPdf ? 'PDF...' : 'PDF Invite'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onOpenEvent(upcomingEvent)}
                       className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                     >
@@ -1507,7 +1679,50 @@ export function DashboardView({
                       {activeMeetPoints.length} meet {activeMeetPoints.length === 1 ? 'point' : 'points'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {photoTargetEvent && (() => {
+                      const approvedAlbums = (photoTargetEvent.externalPhotoLinks ?? []).filter(
+                        (l) => l.status === 'approved'
+                      ).length;
+                      const pendingAlbums = (photoTargetEvent.externalPhotoLinks ?? []).filter(
+                        (l) => l.status === 'pending'
+                      ).length;
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickPhotoError(null);
+                              if (quickPhotoTag === 'enroute' && activeMeetPoints[0]) {
+                                setQuickPhotoTag(activeMeetPoints[0].id);
+                              }
+                              setShowQuickPhoto((v) => !v);
+                            }}
+                            className="min-h-[34px] rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 inline-flex items-center gap-1 whitespace-nowrap"
+                            title="Snap a Meet Point group photo or en-route GPS photo"
+                          >
+                            <Camera className="w-3.5 h-3.5 text-amber-600" />
+                            {showQuickPhoto
+                              ? 'Hide Camera'
+                              : `Snap Photo (${photoTargetEvent.photos?.length ?? 0}/16)`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenEvent(photoTargetEvent)}
+                            className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                            title="Browse multi-angle member photo albums or request to add your Google Photos / Drive link"
+                          >
+                            <Link2 className="w-3.5 h-3.5 text-amber-600" />
+                            Angles / Albums ({approvedAlbums})
+                            {isOwner && pendingAlbums > 0 && (
+                              <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-mono font-bold text-amber-900">
+                                {pendingAlbums} pending
+                              </span>
+                            )}
+                          </button>
+                        </>
+                      );
+                    })()}
                     {activeMeetupRsvps.length > 0 && (
                       <button
                         type="button"
@@ -1535,6 +1750,80 @@ export function DashboardView({
                     </button>
                   </div>
                 </div>
+
+                {showQuickPhoto && photoTargetEvent && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold text-slate-800">
+                        Quick Photo Upload → {photoTargetEvent.routeName}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onOpenEvent(photoTargetEvent)}
+                        className="text-[11px] font-semibold text-amber-800 underline"
+                      >
+                        View Gallery ({photoTargetEvent.photos?.length ?? 0})
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        value={quickPhotoTag}
+                        onChange={(e) => setQuickPhotoTag(e.target.value)}
+                        className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800"
+                      >
+                        <option value="enroute">En-Route GPS Shot</option>
+                        {activeMeetPoints.map((mp, idx) => (
+                          <option key={mp.id} value={mp.id}>
+                            Group Photo · #{idx + 1} {mp.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        maxLength={50}
+                        value={quickPhotoBy}
+                        onChange={(e) => setQuickPhotoBy(e.target.value)}
+                        placeholder="Your name (optional)"
+                        className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={quickPhotoCaption}
+                        onChange={(e) => setQuickPhotoCaption(e.target.value)}
+                        placeholder="Caption (e.g. Trailhead crew ready to roll)"
+                        className="flex-1 min-w-[160px] min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+                      />
+                      <input
+                        ref={quickPhotoInputRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        capture="environment"
+                        onChange={(e) => void handleQuickPhotoSelected(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          uploadingQuickPhoto ||
+                          (photoTargetEvent.photos?.length ?? 0) >= 16
+                        }
+                        onClick={() => quickPhotoInputRef.current?.click()}
+                        className="min-h-[36px] rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-amber-400" />
+                        {uploadingQuickPhoto ? 'Uploading...' : 'Take / Choose Photo'}
+                      </button>
+                    </div>
+                    {quickPhotoError && (
+                      <p className="text-[11px] font-medium text-red-700">
+                        {quickPhotoError}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Live Meet Points Breakdown with Time Windows & Headcount */}
                 <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
@@ -1978,7 +2267,14 @@ export function DashboardView({
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
-          {recentCompleted.map((ev) => (
+          {recentCompleted.map((ev) => {
+            const approvedAlbums = (ev.externalPhotoLinks ?? []).filter(
+              (l) => l.status === 'approved'
+            ).length;
+            const pendingAlbums = (ev.externalPhotoLinks ?? []).filter(
+              (l) => l.status === 'pending'
+            ).length;
+            return (
             <div
               key={ev.id}
               className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -1987,10 +2283,20 @@ export function DashboardView({
                 <p className="text-xs text-slate-500 font-mono tabular-nums">
                   {ev.date} · {ev.activityType ?? 'Cycling'} · {ev.region} · {ev.distanceMi} mi · +{ev.elevationGainFt.toLocaleString()} ft
                   {ev.avgHeartRateBpm !== undefined ? ` · ${ev.avgHeartRateBpm} bpm` : ''}
+                  {approvedAlbums > 0
+                    ? ` · ${approvedAlbums} multi-angle ${approvedAlbums === 1 ? 'album' : 'albums'}`
+                    : ''}
                 </p>
-                <h3 className="mt-0.5 text-sm sm:text-base font-semibold text-slate-900 truncate">
-                  {ev.routeName}
-                </h3>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
+                    {ev.routeName}
+                  </h3>
+                  {isOwner && pendingAlbums > 0 && (
+                    <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-mono font-bold text-amber-900">
+                      {pendingAlbums} album {pendingAlbums === 1 ? 'request' : 'requests'}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -2010,11 +2316,12 @@ export function DashboardView({
                   onClick={() => onOpenEvent(ev)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors min-h-[36px]"
                 >
-                  {ev.youtubeUrl ? 'Recap' : 'Create Video'}
+                  {ev.youtubeUrl ? 'Recap' : 'Photos & Recap'}
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </section>
     </div>

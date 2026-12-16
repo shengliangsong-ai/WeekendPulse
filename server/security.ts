@@ -227,6 +227,37 @@ export function normalizePublicWebUrl(rawUrl: string): string | null {
   }
 }
 
+export function sanitizePublicShareUrl(rawUrl: string): string | null {
+  try {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 500) return null;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      !host.includes('.') ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.localhost')
+    ) {
+      return null;
+    }
+    if (net.isIP(host) && isDisallowedIpAddress(host)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export async function assertSafeFederationTarget(rawUrl: string): Promise<URL> {
   const normalized = normalizePublicWebUrl(rawUrl);
   if (!normalized) {

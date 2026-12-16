@@ -129,6 +129,7 @@ async function resizeTripPhotoToDataUrl(file: File): Promise<string> {
 
 interface LiveRideTrackerProps {
   routes: CyclingRoute[];
+  events?: RideEvent[];
   riders: RiderMember[];
   ownerProfile?: OwnerProfile | null;
   rsvps?: MeetupRsvp[];
@@ -139,6 +140,7 @@ interface LiveRideTrackerProps {
   onRouteUpdated?: (route: CyclingRoute) => void;
   onRouteDeleted?: (routeId: string) => void;
   onEventSaved: (event: RideEvent) => void;
+  onEventUpdated?: (event: RideEvent) => void;
   onOwnerProfileUpdated?: (updated: OwnerProfile) => void;
   onShareRoute: (route: CyclingRoute) => void;
   onRequireOwnerAuth: () => void;
@@ -147,6 +149,7 @@ interface LiveRideTrackerProps {
 
 export function LiveRideTracker({
   routes,
+  events = [],
   riders,
   ownerProfile = null,
   rsvps = [],
@@ -157,6 +160,7 @@ export function LiveRideTracker({
   onRouteUpdated,
   onRouteDeleted,
   onEventSaved,
+  onEventUpdated,
   onOwnerProfileUpdated,
   onShareRoute,
   onRequireOwnerAuth,
@@ -226,6 +230,7 @@ export function LiveRideTracker({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [tripPhotos, setTripPhotos] = useState<EventPhoto[]>([]);
   const [photoCaption, setPhotoCaption] = useState('');
+  const [sharePhotoToEvent, setSharePhotoToEvent] = useState(true);
   const [photoStatusMsg, setPhotoStatusMsg] = useState<string | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [updatingMeetPointId, setUpdatingMeetPointId] = useState<string | null>(null);
@@ -913,14 +918,62 @@ export function LiveRideTracker({
 
       setTripPhotos((prev) => [...prev, nextPhoto].slice(0, 16));
       setPhotoCaption('');
+
+      const matchingUpcomingEvent =
+        events.find((ev) => ev.routeId === activeRoute?.id && ev.status === 'upcoming') ??
+        (ownerProfile?.nextRide?.routeId === activeRoute?.id
+          ? events.find((ev) => ev.routeId === activeRoute?.id)
+          : undefined);
+
+      let postedToEvent = false;
+      if (
+        sharePhotoToEvent &&
+        matchingUpcomingEvent &&
+        (matchingUpcomingEvent.photos?.length ?? 0) < 16 &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine
+      ) {
+        try {
+          const res = isOwner
+            ? await ownerFetch(
+                `/api/events/${encodeURIComponent(matchingUpcomingEvent.id)}`,
+                {
+                  method: 'PATCH',
+                  headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify({
+                    photos: [...(matchingUpcomingEvent.photos ?? []), nextPhoto],
+                  }),
+                }
+              )
+            : await fetch(
+                `/api/events/${encodeURIComponent(matchingUpcomingEvent.id)}/photos`,
+                {
+                  method: 'POST',
+                  headers: {'Content-Type': 'application/json'},
+                  body: JSON.stringify(nextPhoto),
+                }
+              );
+          if (res.ok) {
+            const updatedEv = (await res.json()) as RideEvent;
+            await idbCache.saveEvent(updatedEv);
+            onEventUpdated?.(updatedEv);
+            postedToEvent = true;
+          }
+        } catch {
+          // Keep locally cached trip photo even if network upload fails
+        }
+      }
+
       setPhotoStatusMsg(
-        tag.meetPointName
-          ? `Saved group photo for ${tag.meetPointName}.`
-          : `Saved en-route GPS photo${
-              nextPhoto.lat !== undefined && nextPhoto.lng !== undefined
-                ? ` (${nextPhoto.lat.toFixed(4)}, ${nextPhoto.lng.toFixed(4)})`
-                : ''
-            }.`
+        `${
+          tag.meetPointName
+            ? `Saved group photo for ${tag.meetPointName}`
+            : `Saved en-route GPS photo${
+                nextPhoto.lat !== undefined && nextPhoto.lng !== undefined
+                  ? ` (${nextPhoto.lat.toFixed(4)}, ${nextPhoto.lng.toFixed(4)})`
+                  : ''
+              }`
+        }${postedToEvent ? ' · shared to Weekend Event Gallery.' : '.'}`
       );
     } catch (err) {
       setPhotoError(
@@ -2465,6 +2518,21 @@ export function LiveRideTracker({
                     En-Route GPS Photo
                   </button>
                 </div>
+                {events.some(
+                  (ev) =>
+                    ev.routeId === activeRoute?.id &&
+                    (ev.status === 'upcoming' || ownerProfile?.nextRide?.routeId === activeRoute?.id)
+                ) && (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sharePhotoToEvent}
+                      onChange={(e) => setSharePhotoToEvent(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Share captured photos straight to the active Weekend Event Gallery
+                  </label>
+                )}
 
                 {photoStatusMsg && (
                   <p className="text-[11px] font-mono text-emerald-700">{photoStatusMsg}</p>

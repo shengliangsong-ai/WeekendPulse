@@ -3,6 +3,7 @@ import {
   Check,
   Download,
   ExternalLink,
+  FileText,
   Film,
   Heart,
   ImageDown,
@@ -22,8 +23,11 @@ import type {
   AiSessionDebrief,
   BayAreaRegion,
   EventPhoto,
+  ExternalPhotoLink,
+  OwnerProfile,
   RideEvent,
 } from '../types/cycling';
+import {downloadEventPdf} from '../services/eventPdf';
 import {
   downloadEventGpx,
   downloadEventJson,
@@ -51,6 +55,7 @@ import {ElevationProfileChart} from './ElevationProfileChart';
 
 interface EventDetailModalProps {
   event: RideEvent;
+  ownerProfile?: OwnerProfile | null;
   isOwner?: boolean;
   onClose: () => void;
   onEventUpdated: (updated: RideEvent) => void;
@@ -58,6 +63,18 @@ interface EventDetailModalProps {
   onShareEvent?: (event: RideEvent) => void;
   onRequireOwnerAuth: () => void;
   onOutboxChanged?: () => void;
+}
+
+function safeExternalHref(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 async function resizeImageToDataUrl(file: File): Promise<string> {
@@ -99,6 +116,7 @@ async function resizeImageToDataUrl(file: File): Promise<string> {
 
 export function EventDetailModal({
   event,
+  ownerProfile,
   isOwner = false,
   onClose,
   onEventUpdated,
@@ -159,6 +177,19 @@ export function EventDetailModal({
   const [selectedPhotoTag, setSelectedPhotoTag] = useState<string>('enroute');
   const [photoFilter, setPhotoFilter] = useState<'all' | 'meetpoint' | 'enroute'>('all');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+
+  const [showLinkForm, setShowLinkForm] = useState(false);
+  const [linkUrl, setLinkUrl] = useState('');
+  const [linkTitle, setLinkTitle] = useState('');
+  const [linkSubmittedBy, setLinkSubmittedBy] = useState('');
+  const [linkAngleTag, setLinkAngleTag] = useState('');
+  const [linkMeetPointId, setLinkMeetPointId] = useState('');
+  const [submittingLink, setSubmittingLink] = useState(false);
+  const [moderatingLinkId, setModeratingLinkId] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkSuccess, setLinkSuccess] = useState<string | null>(null);
+
   const [debrief, setDebrief] = useState<AiSessionDebrief | null>(
     event.aiDebrief ?? null
   );
@@ -675,6 +706,128 @@ export function EventDetailModal({
     }
   };
 
+  const handleSubmitPhotoLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLinkError(null);
+    setLinkSuccess(null);
+
+    const parsedHref = safeExternalHref(linkUrl);
+    if (!parsedHref) {
+      setLinkError('Please paste a valid public https:// or http:// share link.');
+      return;
+    }
+    if (linkTitle.trim().length < 2) {
+      setLinkError('Please enter a short album or angle title.');
+      return;
+    }
+    if (linkSubmittedBy.trim().length < 2) {
+      setLinkError('Please enter your name so members know who shared this view.');
+      return;
+    }
+
+    setSubmittingLink(true);
+    try {
+      const matchedMp = (event.meetPoints ?? []).find(
+        (mp) => mp.id === linkMeetPointId
+      );
+      const res = await fetch(
+        `/api/events/${encodeURIComponent(event.id)}/photo-links`,
+        {
+          method: 'POST',
+          headers: buildOwnerHeaders({'Content-Type': 'application/json'}),
+          body: JSON.stringify({
+            url: linkUrl.trim(),
+            title: linkTitle.trim(),
+            submittedBy: linkSubmittedBy.trim(),
+            angleTag: linkAngleTag.trim() || undefined,
+            meetPointId: matchedMp?.id,
+            meetPointName: matchedMp?.name,
+          }),
+        }
+      );
+      const updated = (await res.json()) as RideEvent & {error?: string};
+      if (!res.ok) {
+        throw new Error(updated.error ?? 'Could not submit shared photo link.');
+      }
+      await idbCache.saveEvent(updated);
+      onEventUpdated(updated);
+      setLinkUrl('');
+      setLinkTitle('');
+      setLinkAngleTag('');
+      setLinkMeetPointId('');
+      setShowLinkForm(false);
+      setLinkSuccess(
+        isOwner
+          ? 'Public photo album added and visible to all members.'
+          : 'Request submitted! It will appear for all members once the organizer approves it.'
+      );
+    } catch (err) {
+      setLinkError(
+        err instanceof Error ? err.message : 'Unable to submit shared photo link.'
+      );
+    } finally {
+      setSubmittingLink(false);
+    }
+  };
+
+  const handleApprovePhotoLink = async (linkId: string) => {
+    setModeratingLinkId(linkId);
+    setLinkError(null);
+    setLinkSuccess(null);
+    try {
+      const res = await ownerFetch(
+        `/api/events/${encodeURIComponent(event.id)}/photo-links/${encodeURIComponent(linkId)}`,
+        {
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({status: 'approved'}),
+        }
+      );
+      const updated = (await res.json()) as RideEvent & {error?: string};
+      if (!res.ok) {
+        throw new Error(updated.error ?? 'Could not approve photo link.');
+      }
+      await idbCache.saveEvent(updated);
+      onEventUpdated(updated);
+      setLinkSuccess('Album approved and published for all members.');
+    } catch (err) {
+      if (err instanceof OwnerAuthRequiredError) {
+        onRequireOwnerAuth();
+      } else {
+        setLinkError(err instanceof Error ? err.message : 'Approval failed.');
+      }
+    } finally {
+      setModeratingLinkId(null);
+    }
+  };
+
+  const handleDeletePhotoLink = async (linkId: string, actionLabel = 'removed') => {
+    setModeratingLinkId(linkId);
+    setLinkError(null);
+    setLinkSuccess(null);
+    try {
+      const res = await ownerFetch(
+        `/api/events/${encodeURIComponent(event.id)}/photo-links/${encodeURIComponent(linkId)}`,
+        {method: 'DELETE'}
+      );
+      const updated = (await res.json()) as RideEvent & {error?: string};
+      if (!res.ok) {
+        throw new Error(updated.error ?? 'Could not remove photo link.');
+      }
+      await idbCache.saveEvent(updated);
+      onEventUpdated(updated);
+      setLinkSuccess(`Shared album link ${actionLabel}.`);
+    } catch (err) {
+      if (err instanceof OwnerAuthRequiredError) {
+        onRequireOwnerAuth();
+      } else {
+        setLinkError(err instanceof Error ? err.message : 'Failed to update link.');
+      }
+    } finally {
+      setModeratingLinkId(null);
+    }
+  };
+
   const handleDeleteEvent = async () => {
     setSavingEventEdit(true);
     setErrorMessage(null);
@@ -751,6 +904,32 @@ export function EventDetailModal({
             >
               <Download className="w-3.5 h-3.5" />
               JSON
+            </button>
+            <button
+              type="button"
+              disabled={downloadingPdf}
+              onClick={async () => {
+                setDownloadingPdf(true);
+                setErrorMessage(null);
+                try {
+                  const filename = await downloadEventPdf({
+                    event,
+                    ownerProfile,
+                  });
+                  setStatusMessage(
+                    `Downloaded ${filename} with event details & GitHub clone guide for new users.`
+                  );
+                } catch {
+                  setErrorMessage('Could not generate PDF for this event.');
+                } finally {
+                  setDownloadingPdf(false);
+                }
+              }}
+              className="min-h-[40px] rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 inline-flex items-center gap-1.5 disabled:opacity-50"
+              title="Download printable PDF with event details & GitHub clone instructions for 1st-time users"
+            >
+              <FileText className="w-3.5 h-3.5 text-amber-700" />
+              {downloadingPdf ? 'PDF...' : 'PDF'}
             </button>
             {isOwner && (
               <>
@@ -1452,6 +1631,327 @@ export function EventDetailModal({
                 </div>
               )}
           </div>
+
+          {/* Community Multi-Angle Public Photo Albums & Organizer Moderation */}
+          {(() => {
+            const allLinks: ExternalPhotoLink[] = event.externalPhotoLinks ?? [];
+            const approvedLinks = allLinks.filter((l) => l.status === 'approved');
+            const pendingLinks = allLinks.filter((l) => l.status === 'pending');
+
+            return (
+              <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 inline-flex items-center gap-2">
+                      <Link2 className="w-4 h-4 text-amber-600" />
+                      Multi-Angle Photo Albums &amp; Public Share Links
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Upload photos to Google Photos, iCloud, Drive, or Dropbox, create a public share link, and request to add your perspective so all members can browse multiple camera angles.
+                    </p>
+                  </div>
+                  {allLinks.length < 30 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkError(null);
+                        setLinkSuccess(null);
+                        setShowLinkForm((v) => !v);
+                      }}
+                      className="min-h-[38px] rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Link2 className="w-3.5 h-3.5 text-amber-400" />
+                      {showLinkForm ? 'Close Form' : 'Request Album Link'}
+                    </button>
+                  )}
+                </div>
+
+                {linkError && (
+                  <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                    {linkError}
+                  </p>
+                )}
+                {linkSuccess && (
+                  <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800">
+                    {linkSuccess}
+                  </p>
+                )}
+
+                {showLinkForm && (
+                  <form
+                    onSubmit={(e) => void handleSubmitPhotoLink(e)}
+                    className="rounded-xl border border-amber-200 bg-amber-50/40 p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-bold text-slate-900">
+                        {isOwner
+                          ? 'Add Public Photo Album Link (Auto-Published)'
+                          : 'Request to Add Your Public Photo Album'}
+                      </p>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        {allLinks.length}/30 links
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block space-y-1 sm:col-span-2">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Public Share URL (Google Photos, iCloud, Google Drive, Dropbox, etc.) *
+                        </span>
+                        <input
+                          type="url"
+                          required
+                          maxLength={500}
+                          value={linkUrl}
+                          onChange={(e) => setLinkUrl(e.target.value)}
+                          placeholder="https://photos.app.goo.gl/..."
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                        />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Album / View Title *
+                        </span>
+                        <input
+                          type="text"
+                          required
+                          maxLength={100}
+                          value={linkTitle}
+                          onChange={(e) => setLinkTitle(e.target.value)}
+                          placeholder="e.g. Hawk Hill Summit & Coast Descent"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                        />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Your Name *
+                        </span>
+                        <input
+                          type="text"
+                          required
+                          maxLength={50}
+                          value={linkSubmittedBy}
+                          onChange={(e) => setLinkSubmittedBy(e.target.value)}
+                          placeholder="e.g. Maya Chen"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                        />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Camera Angle / Perspective (optional)
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={linkAngleTag}
+                          onChange={(e) => setLinkAngleTag(e.target.value)}
+                          placeholder="e.g. Rear Peloton, Summit Panorama, Drone"
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs"
+                        />
+                      </label>
+
+                      {(event.meetPoints?.length ?? 0) > 0 && (
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-semibold text-slate-700">
+                            Meet Point (optional)
+                          </span>
+                          <select
+                            value={linkMeetPointId}
+                            onChange={(e) => setLinkMeetPointId(e.target.value)}
+                            className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-800"
+                          >
+                            <option value="">Full Route / Multiple Angles</option>
+                            {event.meetPoints!.map((mp, idx) => (
+                              <option key={mp.id} value={mp.id}>
+                                #{idx + 1} · {mp.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <p className="text-[11px] text-slate-500">
+                        Make sure link sharing is set to &ldquo;Anyone with the link can view&rdquo; before submitting.
+                      </p>
+                      <button
+                        type="submit"
+                        disabled={submittingLink}
+                        className="min-h-[38px] rounded-lg bg-amber-600 px-4 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        {submittingLink
+                          ? 'Submitting...'
+                          : isOwner
+                            ? 'Publish Album Link'
+                            : 'Submit Link Request'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {approvedLinks.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {approvedLinks.map((link) => {
+                      const safeHref = safeExternalHref(link.url);
+                      return (
+                        <div
+                          key={link.id}
+                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col justify-between gap-3"
+                        >
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                              <span className="rounded-md bg-white border border-slate-200 px-2 py-0.5 font-semibold text-slate-700">
+                                {link.provider}
+                              </span>
+                              {link.angleTag && (
+                                <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900">
+                                  {link.angleTag}
+                                </span>
+                              )}
+                              {link.meetPointName && (
+                                <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-800 truncate max-w-[180px]">
+                                  {link.meetPointName}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-sm font-bold text-slate-900 truncate">
+                              {link.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              Shared by {link.submittedBy}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
+                            {safeHref ? (
+                              <a
+                                href={safeHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[34px] rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 inline-flex items-center gap-1.5"
+                              >
+                                Open Album
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span className="text-xs text-slate-400">Invalid URL</span>
+                            )}
+                            {isOwner && (
+                              <button
+                                type="button"
+                                disabled={moderatingLinkId === link.id}
+                                onClick={() => void handleDeletePhotoLink(link.id, 'removed')}
+                                className="min-h-[34px] min-w-[34px] rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-red-600 hover:border-red-200 inline-flex items-center justify-center disabled:opacity-50"
+                                title="Remove shared album link"
+                                aria-label="Remove shared album link"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-500">
+                    No multi-angle album links published yet. Request your Google Photos, iCloud, or Drive share link so everyone can explore different angles from this event.
+                  </p>
+                )}
+
+                {pendingLinks.length > 0 && (
+                  isOwner ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-amber-950">
+                          Organizer Approval Queue ({pendingLinks.length})
+                        </h4>
+                        <span className="text-[11px] font-mono text-amber-800">
+                          Review member share links before publishing
+                        </span>
+                      </div>
+                      <div className="space-y-2.5">
+                        {pendingLinks.map((link) => {
+                          const safeHref = safeExternalHref(link.url);
+                          const isBusy = moderatingLinkId === link.id;
+                          return (
+                            <div
+                              key={link.id}
+                              className="rounded-lg border border-amber-200 bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                                  <span className="rounded-md bg-slate-100 px-2 py-0.5 font-semibold text-slate-700">
+                                    {link.provider}
+                                  </span>
+                                  {link.angleTag && (
+                                    <span className="rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900">
+                                      {link.angleTag}
+                                    </span>
+                                  )}
+                                  {link.meetPointName && (
+                                    <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-800">
+                                      {link.meetPointName}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs font-bold text-slate-900 truncate">
+                                  {link.title}
+                                </p>
+                                <p className="text-[11px] text-slate-500">
+                                  Requested by {link.submittedBy}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                {safeHref && (
+                                  <a
+                                    href={safeHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+                                  >
+                                    Inspect
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleApprovePhotoLink(link.id)}
+                                  className="min-h-[34px] rounded-lg bg-emerald-600 px-3 text-[11px] font-semibold text-white hover:bg-emerald-700 inline-flex items-center gap-1 disabled:opacity-50"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Approve &amp; Publish
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleDeletePhotoLink(link.id, 'rejected')}
+                                  className="min-h-[34px] rounded-lg border border-red-200 bg-red-50 px-2.5 text-[11px] font-semibold text-red-700 hover:bg-red-100 inline-flex items-center gap-1 disabled:opacity-50"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                  Reject
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                      {pendingLinks.length} community album{' '}
+                      {pendingLinks.length === 1 ? 'request is' : 'requests are'} waiting for organizer approval.
+                    </p>
+                  )
+                )}
+              </div>
+            );
+          })()}
 
           {/* Event Notes & Top Climbers */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

@@ -1,21 +1,26 @@
 import {
   Calendar,
+  Camera,
   Download,
   ExternalLink,
+  FileText,
   Film,
+  Link2,
   Play,
   Search,
   Trash2,
   Upload,
 } from 'lucide-react';
 import {useEffect, useMemo, useRef, useState} from 'react';
-import type {ActivityType, RideEvent} from '../types/cycling';
+import type {ActivityType, OwnerProfile, RideEvent} from '../types/cycling';
+import {downloadEventPdf} from '../services/eventPdf';
 import {downloadEventGpx, downloadEventJson, formatDuration, parseGpxText} from '../services/geoUtils';
 import {idbCache} from '../services/indexedDb';
 import {OwnerAuthRequiredError, ownerFetch} from '../services/ownerSession';
 
 interface EventsArchiveViewProps {
   events: RideEvent[];
+  ownerProfile?: OwnerProfile | null;
   initialActivityFilter?: 'all' | ActivityType;
   isOwner?: boolean;
   onOpenEvent: (event: RideEvent) => void;
@@ -39,6 +44,7 @@ const ACTIVITY_FILTERS: Array<'all' | ActivityType> = [
 
 export function EventsArchiveView({
   events,
+  ownerProfile,
   initialActivityFilter = 'all',
   isOwner = false,
   onOpenEvent,
@@ -56,6 +62,7 @@ export function EventsArchiveView({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -379,6 +386,41 @@ export function EventsArchiveView({
                       </span>
                     </>
                   )}
+                  {(ev.photos?.length ?? 0) > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 text-slate-700">
+                        <Camera className="w-3 h-3 text-amber-600" />
+                        {ev.photos!.length} {ev.photos!.length === 1 ? 'photo' : 'photos'}
+                      </span>
+                    </>
+                  )}
+                  {(() => {
+                    const approvedAlbums = (ev.externalPhotoLinks ?? []).filter(
+                      (l) => l.status === 'approved'
+                    ).length;
+                    const pendingAlbums = (ev.externalPhotoLinks ?? []).filter(
+                      (l) => l.status === 'pending'
+                    ).length;
+                    return (
+                      <>
+                        {approvedAlbums > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                              <Link2 className="w-3 h-3 text-amber-600" />
+                              +{approvedAlbums} multi-angle {approvedAlbums === 1 ? 'album' : 'albums'}
+                            </span>
+                          </>
+                        )}
+                        {isOwner && pendingAlbums > 0 && (
+                          <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[11px] font-bold text-amber-950">
+                            {pendingAlbums} pending review
+                          </span>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -425,6 +467,28 @@ export function EventsArchiveView({
                 >
                   <Download className="w-3.5 h-3.5" />
                   JSON
+                </button>
+
+                <button
+                  type="button"
+                  disabled={downloadingPdfId === ev.id}
+                  onClick={async () => {
+                    setDownloadingPdfId(ev.id);
+                    try {
+                      await downloadEventPdf({
+                        event: ev,
+                        ownerProfile,
+                      });
+                    } finally {
+                      setDownloadingPdfId(null);
+                    }
+                  }}
+                  className="min-h-[38px] rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                  aria-label={`Download ${ev.id}.pdf`}
+                  title="Download PDF flyer with event details & GitHub clone guide for new users"
+                >
+                  <FileText className="w-3.5 h-3.5 text-amber-700" />
+                  {downloadingPdfId === ev.id ? 'PDF...' : 'PDF'}
                 </button>
 
                 {isOwner &&

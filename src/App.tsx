@@ -470,7 +470,7 @@ export default function App() {
       language="en"
       region="US"
     >
-      <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 md:pb-12">
+      <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 md:pb-12 px-safe">
         {quotaExceeded && (
           <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
             <span>
@@ -489,7 +489,7 @@ export default function App() {
         )}
 
         {/* Top Bar Contract: Wordmark — single-line nav links — Owner lock + primary CTA */}
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md">
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md pt-safe">
           <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-4">
             <button
               type="button"
@@ -655,12 +655,14 @@ export default function App() {
                     setShareToast(msg);
                     window.setTimeout(() => setShareToast(null), 2800);
                   }}
+                  onEventUpdated={handleEventUpdated}
                 />
               )}
 
               {activeTab === 'live' && (
                 <LiveRideTracker
                   routes={routes}
+                  events={events}
                   riders={riders}
                   ownerProfile={ownerProfile}
                   rsvps={rsvps}
@@ -671,6 +673,7 @@ export default function App() {
                   onRouteUpdated={handleRouteUpdated}
                   onRouteDeleted={handleRouteDeleted}
                   onEventSaved={handleEventSaved}
+                  onEventUpdated={handleEventUpdated}
                   onOwnerProfileUpdated={(updated) => {
                     setOwnerProfile(updated);
                     void idbCache.saveOwnerProfile(updated);
@@ -684,6 +687,7 @@ export default function App() {
               {activeTab === 'events' && (
                 <EventsArchiveView
                   events={events}
+                  ownerProfile={ownerProfile}
                   initialActivityFilter={archiveActivityFilter}
                   isOwner={ownerAuth.authenticated}
                   onOpenEvent={(ev) => setSelectedEvent(ev)}
@@ -845,6 +849,7 @@ export default function App() {
         {selectedEvent && (
           <EventDetailModal
             event={selectedEvent}
+            ownerProfile={ownerProfile}
             isOwner={ownerAuth.authenticated}
             onClose={() => setSelectedEvent(null)}
             onEventUpdated={handleEventUpdated}

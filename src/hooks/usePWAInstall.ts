@@ -5,11 +5,14 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{outcome: 'accepted' | 'dismissed'; platform: string}>;
 }
 
+export type IOSBrowserKind = 'safari' | 'chrome' | 'inapp' | 'other';
+
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [iosBrowser, setIosBrowser] = useState<IOSBrowserKind>('safari');
 
   useEffect(() => {
     const isStandalone =
@@ -19,7 +22,26 @@ export function usePWAInstall() {
     setIsInstalled(isStandalone);
 
     const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
+    const isAppleTouchDevice =
+      /iphone|ipad|ipod/.test(ua) ||
+      (ua.includes('macintosh') && window.navigator.maxTouchPoints > 1);
+    setIsIOS(isAppleTouchDevice);
+
+    if (isAppleTouchDevice) {
+      if (
+        /fbav|fban|instagram|line\/|micromessenger|gsa\/|slack|linkedinapp/.test(
+          ua
+        )
+      ) {
+        setIosBrowser('inapp');
+      } else if (/crios/.test(ua)) {
+        setIosBrowser('chrome');
+      } else if (/fxios|edgios|opios/.test(ua)) {
+        setIosBrowser('other');
+      } else {
+        setIosBrowser('safari');
+      }
+    }
 
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
@@ -54,6 +76,7 @@ export function usePWAInstall() {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
     isIOS,
+    iosBrowser,
     install,
   };
 }

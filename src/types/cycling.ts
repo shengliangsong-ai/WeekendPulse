@@ -105,6 +105,28 @@ export interface MeetPoint {
   notes?: string;
 }
 
+export type PhotoLinkProvider =
+  | 'Google Photos'
+  | 'Apple iCloud'
+  | 'Google Drive'
+  | 'Dropbox'
+  | 'Instagram'
+  | 'Other Link';
+
+export interface ExternalPhotoLink {
+  id: string;
+  url: string;
+  title: string;
+  submittedBy: string;
+  provider?: PhotoLinkProvider;
+  angleTag?: string;
+  meetPointId?: string;
+  meetPointName?: string;
+  status: 'approved' | 'pending';
+  createdAt: string;
+  approvedAt?: string;
+}
+
 export interface EventPhoto {
   id: string;
   dataUrl: string;
@@ -201,6 +223,7 @@ export interface RideEvent {
   aiDebrief?: AiSessionDebrief;
   meetPoints?: MeetPoint[];
   photos?: EventPhoto[];
+  externalPhotoLinks?: ExternalPhotoLink[];
   coverImage?: string;
   status: 'upcoming' | 'completed';
   recordedBy?: string;
