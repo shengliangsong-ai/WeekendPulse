@@ -4,8 +4,10 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  Download,
   Edit3,
   FolderPlus,
+  MapPin,
   Mic,
   MicOff,
   Pause,
@@ -13,8 +15,10 @@ import {
   RotateCcw,
   ShieldAlert,
   Square,
+  Trash2,
   Video,
   VideoOff,
+  X,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 import {
@@ -45,6 +49,7 @@ interface TrackScreenProps {
   snapshot: LiveTrackingSnapshot;
   speedUnit: SpeedUnit;
   onSessionCompleted: (sessionId: string) => void;
+  onOpenMedia?: () => void;
 }
 
 const cameraController = new InTripCameraController();
@@ -53,6 +58,7 @@ export function TrackScreen({
   snapshot,
   speedUnit,
   onSessionCompleted,
+  onOpenMedia,
 }: TrackScreenProps) {
   const [optionalTitle, setOptionalTitle] = useState('');
   const [showTitleInput, setShowTitleInput] = useState(false);
@@ -60,13 +66,19 @@ export function TrackScreen({
 
   // Camera & Video state
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
   const [isRecordingClip, setIsRecordingClip] = useState(false);
+  const [clipElapsedSec, setClipElapsedSec] = useState(0);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [sessionMedia, setSessionMedia] = useState<MediaRecord[]>([]);
+  const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
+  const [lastSavedMediaId, setLastSavedMediaId] = useState<string | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const fileFallbackRef = useRef<HTMLInputElement | null>(null);
+  const mediaUrlCacheRef = useRef<Record<string, string>>({});
 
   const activeSession = snapshot.session;
   const isRecording = snapshot.status === 'RECORDING';
@@ -78,17 +90,80 @@ export function TrackScreen({
     const sid = activeSession?.id;
     if (!sid) {
       setSessionMedia([]);
+      setPreviewMediaId(null);
       return;
     }
-    void idbCache.getMediaForSession(sid).then(setSessionMedia);
+    void idbCache.getMediaForSession(sid).then((records) => {
+      setSessionMedia(records);
+    });
   }, [activeSession?.id, snapshot.pointsCount]);
+
+  // Incrementally manage Object URLs for sessionMedia without recreating unchanged URLs
+  useEffect(() => {
+    const cache = mediaUrlCacheRef.current;
+    const activeIds = new Set(sessionMedia.map((m) => m.id));
+    let changed = false;
+
+    for (const id of Object.keys(cache)) {
+      if (!activeIds.has(id)) {
+        URL.revokeObjectURL(cache[id]);
+        delete cache[id];
+        changed = true;
+      }
+    }
+    for (const item of sessionMedia) {
+      if (!cache[item.id]) {
+        cache[item.id] = URL.createObjectURL(item.blob);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setMediaUrls({...cache});
+    }
+  }, [sessionMedia]);
+
+  // Revoke all remaining Object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const url of Object.values(mediaUrlCacheRef.current)) {
+        URL.revokeObjectURL(url);
+      }
+      mediaUrlCacheRef.current = {};
+    };
+  }, []);
+
+  // Tick live duration while recording a video clip
+  useEffect(() => {
+    if (!isRecordingClip) {
+      setClipElapsedSec(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setClipElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRecordingClip]);
+
+  // Bind active camera stream deterministically after React mounts <video> (fixes iOS 1st-open rAF race)
+  useEffect(() => {
+    const video = videoPreviewRef.current;
+    if (!cameraOpen || !cameraStream || !video) return;
+
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', 'true');
+    if (video.srcObject !== cameraStream) {
+      video.srcObject = cameraStream;
+    }
+    void video.play().catch(() => {});
+  }, [cameraOpen, cameraStream]);
 
   // Clean up camera stream if unmounted or visibility hidden while not recording video
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden' && cameraController.isRecordingVideo()) {
         setCameraNotice(
-          'Browser suspended background tab; in-progress camera clip will stop if OS suspends media capture.'
+          'Tab moved to background; video recording stops if the browser pauses camera capture.'
         );
       }
     };
@@ -139,6 +214,7 @@ export function TrackScreen({
         }
       }
       cameraController.closeCamera();
+      setCameraStream(null);
       setCameraOpen(false);
 
       const completed = await trackingSessionController.completeCurrentSession(false);
@@ -150,30 +226,35 @@ export function TrackScreen({
     }
   };
 
-  const handleOpenCamera = async () => {
+  const markRecentlySaved = (id: string) => {
+    setLastSavedMediaId(id);
+    window.setTimeout(() => {
+      setLastSavedMediaId((cur) => (cur === id ? null : cur));
+    }, 3500);
+  };
+
+  const handleOpenCamera = async (): Promise<boolean> => {
     setCameraError(null);
     setCameraNotice(null);
     try {
       const stream = await cameraController.openCamera(audioEnabled);
+      setCameraStream(stream);
       setCameraOpen(true);
-      window.requestAnimationFrame(() => {
-        if (videoPreviewRef.current) {
-          videoPreviewRef.current.srcObject = stream;
-          void videoPreviewRef.current.play().catch(() => {});
-        }
-      });
+      return true;
     } catch (err) {
       setCameraError(
         err instanceof Error
           ? err.message
-          : 'Camera permission unavailable. Use Attach File below instead.'
+          : 'Camera unavailable. Use Attach Media below instead.'
       );
+      return false;
     }
   };
 
   const handleCloseCamera = () => {
     if (isRecordingClip) return;
     cameraController.closeCamera();
+    setCameraStream(null);
     setCameraOpen(false);
   };
 
@@ -183,8 +264,8 @@ export function TrackScreen({
     if (cameraOpen && !isRecordingClip) {
       try {
         const stream = await cameraController.setAudioEnabled(next);
-        if (stream && videoPreviewRef.current) {
-          videoPreviewRef.current.srcObject = stream;
+        if (stream) {
+          setCameraStream(stream);
         }
       } catch {
         setCameraError('Could not toggle microphone permission on active stream.');
@@ -204,7 +285,8 @@ export function TrackScreen({
         accuracy: snapshot.gpsAccuracyM,
       });
       setSessionMedia((prev) => [...prev, rec]);
-      setCameraNotice('Photo saved locally to this trip.');
+      markRecentlySaved(rec.id);
+      setCameraNotice('Photo saved and added below.');
       window.setTimeout(() => setCameraNotice(null), 2500);
     } catch (err) {
       setCameraError(err instanceof Error ? err.message : 'Failed taking photo.');
@@ -217,9 +299,11 @@ export function TrackScreen({
     if (!isRecordingClip) {
       try {
         if (!cameraOpen) {
-          await handleOpenCamera();
+          const opened = await handleOpenCamera();
+          if (!opened) return;
         }
         cameraController.startVideoRecording(audioEnabled);
+        setClipElapsedSec(0);
         setIsRecordingClip(true);
       } catch (err) {
         setCameraError(err instanceof Error ? err.message : 'Failed starting video.');
@@ -234,7 +318,8 @@ export function TrackScreen({
         });
         setSessionMedia((prev) => [...prev, clip]);
         setIsRecordingClip(false);
-        setCameraNotice(`Video clip saved (${clip.durationSec}s).`);
+        markRecentlySaved(clip.id);
+        setCameraNotice(`Video clip saved (${clip.durationSec}s) and added below.`);
         window.setTimeout(() => setCameraNotice(null), 3000);
       } catch (err) {
         setIsRecordingClip(false);
@@ -253,9 +338,16 @@ export function TrackScreen({
     });
     if (saved.length > 0) {
       setSessionMedia((prev) => [...prev, ...saved]);
-      setCameraNotice(`Attached ${saved.length} file(s) to this trip.`);
+      markRecentlySaved(saved[saved.length - 1].id);
+      setCameraNotice(`Added ${saved.length} file(s) below.`);
       window.setTimeout(() => setCameraNotice(null), 2500);
     }
+  };
+
+  const handleDeleteCapturedMedia = async (id: string) => {
+    await idbCache.deleteMediaRecord(id);
+    setSessionMedia((prev) => prev.filter((item) => item.id !== id));
+    if (previewMediaId === id) setPreviewMediaId(null);
   };
 
   const points = activeSession ? trackingSessionController.getPoints() : [];
@@ -712,12 +804,15 @@ export function TrackScreen({
                     muted
                     playsInline
                     autoPlay
+                    onLoadedMetadata={(e) => {
+                      void e.currentTarget.play().catch(() => {});
+                    }}
                     className="w-full h-full object-cover"
                   />
                   {isRecordingClip && (
-                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-bold text-white shadow">
+                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-bold font-mono text-white shadow">
                       <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                      REC VIDEO
+                      REC {formatElapsedClock(clipElapsedSec).slice(3)}
                     </div>
                   )}
                   {!isRecordingClip && (
@@ -751,8 +846,9 @@ export function TrackScreen({
                 </p>
               )}
               {cameraNotice && (
-                <p className="mt-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
-                  {cameraNotice}
+                <p className="mt-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                  <span>{cameraNotice}</span>
                 </p>
               )}
             </div>
@@ -781,7 +877,7 @@ export function TrackScreen({
                   {isRecordingClip ? (
                     <>
                       <VideoOff className="w-4 h-4" />
-                      Stop Video
+                      Stop ({formatElapsedClock(clipElapsedSec).slice(3)})
                     </>
                   ) : (
                     <>
@@ -815,6 +911,196 @@ export function TrackScreen({
           </section>
         )}
       </div>
+
+      {/* Live Captured Media Files Strip — Immediate confirmation after every photo or video */}
+      {hasActiveOrPaused && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Camera className="w-4 h-4 text-emerald-600" />
+              Captured This Trip ({sessionMedia.length})
+            </h2>
+            <div className="flex items-center gap-3 text-xs">
+              {sessionMedia.length > 0 && (
+                <span className="text-slate-500 hidden sm:inline">Tap to preview</span>
+              )}
+              {sessionMedia.length > 0 && onOpenMedia && (
+                <button
+                  type="button"
+                  onClick={onOpenMedia}
+                  className="font-semibold text-amber-700 hover:underline"
+                >
+                  Open Media Tab
+                </button>
+              )}
+            </div>
+          </div>
+
+          {sessionMedia.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Photos and videos captured during tracking appear right here immediately.
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
+              {[...sessionMedia].reverse().map((item) => {
+                const url = mediaUrls[item.id];
+                const isJustSaved = item.id === lastSavedMediaId;
+                const sizeText =
+                  item.blob.size >= 1024 * 1024
+                    ? `${(item.blob.size / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(item.blob.size / 1024))} KB`;
+                return (
+                  <div
+                    key={item.id}
+                    className={`group rounded-xl border overflow-hidden bg-slate-50 transition-shadow ${
+                      isJustSaved
+                        ? 'border-emerald-500 ring-2 ring-emerald-200 shadow-sm'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPreviewMediaId(item.id)}
+                      className="relative w-full aspect-video bg-slate-200 block text-left overflow-hidden"
+                    >
+                      {url &&
+                        (item.mediaType === 'video' ? (
+                          <video
+                            src={url}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <img
+                            src={url}
+                            alt={item.caption || 'Captured photo'}
+                            className="w-full h-full object-cover"
+                          />
+                        ))}
+                      <span className="absolute bottom-1.5 left-1.5 rounded bg-white/95 px-1.5 py-0.5 text-[10px] font-bold text-slate-800 shadow-sm inline-flex items-center gap-1">
+                        {item.mediaType === 'video' ? (
+                          <>
+                            <Video className="w-2.5 h-2.5 text-amber-600" />
+                            {item.durationSec ? `${item.durationSec}s` : 'Video'}
+                          </>
+                        ) : (
+                          <>
+                            <Camera className="w-2.5 h-2.5 text-sky-600" />
+                            Photo
+                          </>
+                        )}
+                      </span>
+                      {isJustSaved && (
+                        <span className="absolute top-1.5 right-1.5 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm">
+                          Saved
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="px-2 py-1.5 flex items-center justify-between gap-1 text-[11px] text-slate-600">
+                      <span className="truncate font-mono">
+                        {new Date(item.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}{' '}
+                        · {sizeText}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCapturedMedia(item.id)}
+                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                        aria-label="Delete captured media"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Daylight Preview Modal for Instant Verification While Tracking */}
+      {(() => {
+        const previewItem = previewMediaId
+          ? sessionMedia.find((m) => m.id === previewMediaId) ?? null
+          : null;
+        const previewUrl = previewItem ? mediaUrls[previewItem.id] : undefined;
+        if (!previewItem || !previewUrl) return null;
+        const ext = previewItem.mediaType === 'video' ? 'webm' : 'jpg';
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+                <div className="text-sm font-semibold text-slate-900">
+                  {previewItem.caption ||
+                    (previewItem.mediaType === 'video' ? 'Captured Video' : 'Captured Photo')}
+                </div>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={previewUrl}
+                    download={`weekend-pulse-${previewItem.id}.${ext}`}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Save File
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteCapturedMedia(previewItem.id)}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMediaId(null)}
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                    aria-label="Close media preview"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+              <div className="p-4 flex items-center justify-center bg-slate-100">
+                {previewItem.mediaType === 'video' ? (
+                  <video
+                    src={previewUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="max-h-[65vh] w-full rounded-lg bg-slate-950"
+                  />
+                ) : (
+                  <img
+                    src={previewUrl}
+                    alt={previewItem.caption || 'Preview'}
+                    className="max-h-[65vh] w-auto rounded-lg object-contain"
+                  />
+                )}
+              </div>
+              <div className="px-4 py-2.5 border-t border-slate-200 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {new Date(previewItem.timestamp).toLocaleString()}
+                  {previewItem.durationSec ? ` · ${previewItem.durationSec}s` : ''}
+                </span>
+                {previewItem.latitude !== null && previewItem.longitude !== null && (
+                  <span className="inline-flex items-center gap-1 font-mono text-slate-700">
+                    <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                    {previewItem.latitude.toFixed(5)}, {previewItem.longitude.toFixed(5)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Concise Screen-Awake Note */}
       <footer className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500 flex items-center gap-2">

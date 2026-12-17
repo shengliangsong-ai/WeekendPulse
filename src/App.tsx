@@ -194,6 +194,7 @@ export default function App() {
               snapshot={snapshot}
               speedUnit={prefs.unit}
               onSessionCompleted={handleSessionCompleted}
+              onOpenMedia={() => setActiveTab('media')}
             />
           )}
 

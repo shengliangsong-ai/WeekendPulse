@@ -69,16 +69,52 @@ export class InTripCameraController {
     this.closeCamera();
     this.audioEnabled = audioEnabled;
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: {ideal: 'environment'},
-        width: {ideal: 1280},
-        height: {ideal: 720},
+    const attempts: MediaStreamConstraints[] = [
+      {
+        video: {
+          facingMode: {ideal: 'environment'},
+          width: {ideal: 1280},
+          height: {ideal: 720},
+        },
+        audio: audioEnabled,
       },
-      audio: audioEnabled,
-    });
-    this.stream = stream;
-    return stream;
+      {
+        video: {facingMode: 'environment'},
+        audio: audioEnabled,
+      },
+      {
+        video: true,
+        audio: audioEnabled,
+      },
+    ];
+    if (audioEnabled) {
+      attempts.push({video: true, audio: false});
+    }
+
+    let lastErr: unknown = null;
+    for (let i = 0; i < attempts.length; i++) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(attempts[i]);
+        if (attempts[i].audio === false) {
+          this.audioEnabled = false;
+        }
+        this.stream = stream;
+        return stream;
+      } catch (err) {
+        lastErr = err;
+        const name = err instanceof DOMException ? err.name : '';
+        // If user explicitly denied camera permission, fail immediately without retrying.
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          break;
+        }
+        // Brief delay before fallback lets camera hardware finish warming up after first permission grant.
+        await new Promise((r) => window.setTimeout(r, 220));
+      }
+    }
+
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Unable to start camera stream.');
   }
 
   async setAudioEnabled(audioEnabled: boolean): Promise<MediaStream | null> {
@@ -114,8 +150,11 @@ export class InTripCameraController {
     accuracy: number | null;
   }): Promise<MediaRecord> {
     const {trackingId, videoElement, latitude, longitude, accuracy} = params;
-    const width = videoElement.videoWidth || 1280;
-    const height = videoElement.videoHeight || 720;
+    const width = videoElement.videoWidth;
+    const height = videoElement.videoHeight;
+    if (!width || !height) {
+      throw new Error('Camera preview is still warming up. Wait a moment and tap Take Photo again.');
+    }
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -278,3 +317,37 @@ export async function importExternalMediaFiles(params: {
   }
   return saved;
 }
+
+export function getMediaFileExtension(mimeType: string, mediaType: 'photo' | 'video'): string {
+  const lower = mimeType.toLowerCase();
+  if (mediaType === 'photo') {
+    if (lower.includes('png')) return 'png';
+    if (lower.includes('webp')) return 'webp';
+    return 'jpg';
+  }
+  if (lower.includes('mp4')) return 'mp4';
+  if (lower.includes('quicktime') || lower.includes('mov')) return 'mov';
+  return 'webm';
+}
+
+export function formatMediaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function downloadMediaRecord(record: MediaRecord): void {
+  const ext = getMediaFileExtension(record.mimeType, record.mediaType);
+  const stamp = new Date(record.timestamp)
+    .toISOString()
+    .replace(/[:.]/g, '-')
+    .slice(0, 19);
+  const fileName = `weekend-pulse-${record.mediaType}-${stamp}.${ext}`;
+  const url = URL.createObjectURL(record.blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
