@@ -138,6 +138,8 @@ export interface YouTubeUploadOptions {
   title: string;
   description: string;
   privacyStatus: 'unlisted' | 'public' | 'private';
+  tags?: string[];
+  thumbnailBlob?: Blob | null;
   onProgress?: (pct: number) => void;
 }
 
@@ -147,17 +149,23 @@ export async function uploadVideoToYouTube({
   title,
   description,
   privacyStatus,
+  tags,
+  thumbnailBlob,
   onProgress,
 }: YouTubeUploadOptions): Promise<{
   videoId: string;
   youtubeUrl: string;
   title: string;
 }> {
+  const cleanTags =
+    tags && tags.length > 0
+      ? tags.map((t) => t.trim()).filter(Boolean).slice(0, 15)
+      : ['Weekend Pulse', 'GPS Track', 'Outdoor Activity'];
   const metadata = {
     snippet: {
       title: title.slice(0, 100),
       description: description.slice(0, 4500),
-      tags: ['Bay Area Cycling', 'Saturday Peloton', 'Road Cycling', 'Bay Peloton'],
+      tags: cleanTags,
       categoryId: '17', // Sports
     },
     status: {
@@ -227,6 +235,26 @@ export async function uploadVideoToYouTube({
     xhr.onerror = () => reject(new Error('Network error while uploading video to YouTube.'));
     xhr.send(videoBlob);
   });
+
+  if (thumbnailBlob) {
+    try {
+      await fetch(
+        `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+          uploaded.id
+        )}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': thumbnailBlob.type || 'image/jpeg',
+          },
+          body: thumbnailBlob,
+        }
+      );
+    } catch {
+      // Custom thumbnails require a verified YouTube channel; skip gracefully if restricted
+    }
+  }
 
   return {
     videoId: uploaded.id,

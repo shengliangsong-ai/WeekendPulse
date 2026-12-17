@@ -285,6 +285,13 @@ function sanitizeEventPhotos(raw: unknown): EventPhoto[] | undefined {
       : undefined;
     const lat = sanitizeOptionalCoord(p.lat, -90, 90);
     const lng = sanitizeOptionalCoord(p.lng, -180, 180);
+    const gpsSource =
+      p.gpsSource === 'exif-gps' ||
+      p.gpsSource === 'timeline' ||
+      p.gpsSource === 'live-gps' ||
+      p.gpsSource === 'meetpoint'
+        ? p.gpsSource
+        : undefined;
     out.push({
       id,
       dataUrl,
@@ -296,6 +303,7 @@ function sanitizeEventPhotos(raw: unknown): EventPhoto[] | undefined {
       ...(meetPointName ? {meetPointName} : {}),
       ...(lat !== undefined ? {lat} : {}),
       ...(lng !== undefined ? {lng} : {}),
+      ...(gpsSource ? {gpsSource} : {}),
     });
   }
   return out.length > 0 ? out : undefined;
@@ -2806,6 +2814,118 @@ async function startServer() {
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({error: formatted.message});
+    }
+  });
+
+  // Cached, rate-friendly Google Elevation API proxy & diagnostic endpoint
+  const elevationProxyCache = new Map<
+    string,
+    {elevationM: number; resolutionM?: number; expiresAt: number}
+  >();
+
+  app.get('/api/elevation', async (req, res) => {
+    const isDiagnostic = req.query.diagnostic === '1';
+    const rawLat = req.query.lat !== undefined ? Number(req.query.lat) : isDiagnostic ? 37.8267 : NaN;
+    const rawLng = req.query.lng !== undefined ? Number(req.query.lng) : isDiagnostic ? -122.4994 : NaN;
+
+    if (
+      !Number.isFinite(rawLat) ||
+      !Number.isFinite(rawLng) ||
+      rawLat < -90 ||
+      rawLat > 90 ||
+      rawLng < -180 ||
+      rawLng > 180
+    ) {
+      res.status(400).json({
+        ok: false,
+        status: 'INVALID_REQUEST',
+        error: 'Valid lat and lng query parameters are required.',
+      });
+      return;
+    }
+
+    const cacheKey = `${rawLat.toFixed(3)},${rawLng.toFixed(3)}`;
+    const now = Date.now();
+    const cached = elevationProxyCache.get(cacheKey);
+    if (!isDiagnostic && cached && cached.expiresAt > now) {
+      res.json({
+        ok: true,
+        status: 'OK',
+        cached: true,
+        elevationM: cached.elevationM,
+        resolutionM: cached.resolutionM,
+      });
+      return;
+    }
+
+    const apiKey = (
+      process.env.GOOGLE_MAPS_API_KEY ||
+      process.env.VITE_GOOGLE_MAPS_API_KEY ||
+      ''
+    ).trim();
+
+    if (!apiKey) {
+      res.json({
+        ok: false,
+        status: 'MISSING_KEY',
+        error:
+          'No GOOGLE_MAPS_API_KEY or VITE_GOOGLE_MAPS_API_KEY is configured in environment variables.',
+      });
+      return;
+    }
+
+    try {
+      const endpoint =
+        `https://maps.googleapis.com/maps/api/elevation/json?locations=${encodeURIComponent(
+          `${rawLat.toFixed(5)},${rawLng.toFixed(5)}`
+        )}&key=${encodeURIComponent(apiKey)}&solution_id=gmp_git_agentskills_v1`;
+
+      const apiRes = await fetch(endpoint, {
+        headers: {
+          'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+        },
+      });
+
+      const data = (await apiRes.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: Array<{elevation?: number; resolution?: number}>;
+      };
+
+      if (data.status === 'OK' && typeof data.results?.[0]?.elevation === 'number') {
+        const elevationM = Number(data.results[0].elevation.toFixed(1));
+        const resolutionM =
+          typeof data.results[0].resolution === 'number'
+            ? Number(data.results[0].resolution.toFixed(1))
+            : undefined;
+        elevationProxyCache.set(cacheKey, {
+          elevationM,
+          resolutionM,
+          expiresAt: now + 15 * 60 * 1000,
+        });
+        res.json({
+          ok: true,
+          status: 'OK',
+          cached: false,
+          elevationM,
+          resolutionM,
+        });
+        return;
+      }
+
+      res.json({
+        ok: false,
+        status: data.status || 'REQUEST_DENIED',
+        error:
+          data.error_message ||
+          'Google Elevation API denied or returned no elevation results. Check API enablement, billing, or key restrictions.',
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        status: 'NETWORK_ERROR',
+        error: err instanceof Error ? err.message : 'Failed to reach Google Elevation API.',
+      });
     }
   });
 

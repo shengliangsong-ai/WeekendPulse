@@ -1,0 +1,801 @@
+import {
+  formatElevationSourceLabel,
+  resolveElevation,
+} from './elevationService';
+import {resolveOptionalAddress} from './geocodingService';
+import {
+  computeGainLossMeters,
+  evaluateGpsFix,
+  formatElapsedClock,
+} from './gpsFilter';
+import {idbCache} from './indexedDb';
+import type {
+  ElevationSource,
+  GpsPointRecord,
+  LiveTrackingSnapshot,
+  TrackingSession,
+  TrackingStatus,
+} from '../types/tracking';
+
+export const MAX_TRACKING_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours hard limit
+export const SESSION_RECOVERY_MAX_AGE_MS = 1 * 60 * 60 * 1000; // 1 hour auto-recovery window
+export const STALE_GPS_THRESHOLD_MS = 22_000; // mark GPS stale after 22s without update
+
+export function generateDefaultTripTitle(startMs: number): string {
+  const dt = new Date(startMs);
+  const formatted = dt.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  return `Weekend Activity — ${formatted}`;
+}
+
+export function computeElapsedSec(
+  session: Pick<TrackingSession, 'startTime' | 'pausedTotalMs' | 'pauseStartedAt' | 'status' | 'endTime'>,
+  nowMs = Date.now()
+): number {
+  if (session.status === 'COMPLETED' && session.endTime) {
+    return Math.min(
+      Math.floor(MAX_TRACKING_DURATION_MS / 1000),
+      Math.max(
+        0,
+        Math.floor((session.endTime - session.startTime - session.pausedTotalMs) / 1000)
+      )
+    );
+  }
+  const activeEnd =
+    session.status === 'PAUSED' && session.pauseStartedAt
+      ? session.pauseStartedAt
+      : session.status === 'INTERRUPTED'
+        ? Math.min(nowMs, (session as TrackingSession).lastUpdated || nowMs)
+        : nowMs;
+  const elapsedMs = Math.max(0, activeEnd - session.startTime - session.pausedTotalMs);
+  return Math.min(
+    Math.floor(MAX_TRACKING_DURATION_MS / 1000),
+    Math.floor(elapsedMs / 1000)
+  );
+}
+
+/**
+ * Pure helper classifying any unfinished IndexedDB session at startup:
+ *   - Within 1 hour since lastUpdated -> recoverable active/paused session
+ *   - Older than 1 hour -> mark as INTERRUPTED (never auto-merge into new trips)
+ */
+export function classifyStartupSession(
+  unfinished: TrackingSession | null,
+  nowMs = Date.now()
+): {
+  recoverable: TrackingSession | null;
+  interrupted: TrackingSession | null;
+  autoCompletedByCeiling: TrackingSession | null;
+} {
+  if (!unfinished || unfinished.status === 'COMPLETED' || unfinished.status === 'IDLE') {
+    return {recoverable: null, interrupted: null, autoCompletedByCeiling: null};
+  }
+
+  // Check if 3-hour max ceiling already expired while browser was closed
+  const elapsedMs = computeElapsedSec(unfinished, nowMs) * 1000;
+  if (elapsedMs >= MAX_TRACKING_DURATION_MS) {
+    const ceilingEndTime =
+      unfinished.startTime + unfinished.pausedTotalMs + MAX_TRACKING_DURATION_MS;
+    const completed: TrackingSession = {
+      ...unfinished,
+      status: 'COMPLETED',
+      endTime: ceilingEndTime,
+      totalDurationSec: Math.floor(MAX_TRACKING_DURATION_MS / 1000),
+      maxDurationReached: true,
+      lastUpdated: nowMs,
+    };
+    return {recoverable: null, interrupted: null, autoCompletedByCeiling: completed};
+  }
+
+  const ageSinceActivityMs = Math.max(0, nowMs - unfinished.lastUpdated);
+  if (unfinished.status === 'INTERRUPTED' || ageSinceActivityMs > SESSION_RECOVERY_MAX_AGE_MS) {
+    const marked: TrackingSession = {
+      ...unfinished,
+      status: 'INTERRUPTED',
+      lastUpdated: unfinished.lastUpdated,
+    };
+    return {recoverable: null, interrupted: marked, autoCompletedByCeiling: null};
+  }
+
+  return {recoverable: unfinished, interrupted: null, autoCompletedByCeiling: null};
+}
+
+type Listener = (snapshot: LiveTrackingSnapshot) => void;
+
+class TrackingSessionController {
+  private listeners = new Set<Listener>();
+  private status: TrackingStatus = 'IDLE';
+  private session: TrackingSession | null = null;
+  private points: GpsPointRecord[] = [];
+  private currentSpeedMps = 0;
+  private gpsAccuracyM: number | null = null;
+  private gpsStatus: LiveTrackingSnapshot['gpsStatus'] = 'waiting';
+  private lastFixAtMs: number | null = null;
+  private wakeLockActive = false;
+  private wakeLockSentinel: {release: () => Promise<void>; addEventListener?: (t: string, cb: () => void) => void} | null = null;
+  private watchId: number | null = null;
+  private tickIntervalId: number | null = null;
+  private recoverableSession: TrackingSession | null = null;
+  private interruptedSession: TrackingSession | null = null;
+  private maxDurationBanner: string | null = null;
+  private backgroundGapWarning: string | null = null;
+  private hiddenSinceMs: number | null = null;
+  private fixesDuringHidden = 0;
+  private errorMessage: string | null = null;
+  private initialized = false;
+  private allowOnlineGoogleElevation = false;
+  private allowOnlineReverseGeocode = true;
+  private keepScreenAwake = true;
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit() {
+    const snap = this.getSnapshot();
+    for (const cb of this.listeners) {
+      cb(snap);
+    }
+  }
+
+  getSnapshot(): LiveTrackingSnapshot {
+    const now = Date.now();
+    const elapsedSec = this.session ? computeElapsedSec(this.session, now) : 0;
+    const lastPt = this.points.length > 0 ? this.points[this.points.length - 1] : null;
+    const lastFixAgeSec =
+      this.lastFixAtMs !== null ? Math.max(0, Math.floor((now - this.lastFixAtMs) / 1000)) : null;
+    const isStale =
+      this.status === 'RECORDING' &&
+      this.lastFixAtMs !== null &&
+      now - this.lastFixAtMs >= STALE_GPS_THRESHOLD_MS;
+
+    return {
+      status: this.status,
+      session: this.session,
+      pointsCount: this.points.length,
+      lastPoint: lastPt,
+      currentSpeedMps: this.status === 'RECORDING' ? this.currentSpeedMps : 0,
+      averageSpeedMps: this.session?.averageSpeedMps ?? 0,
+      maximumSpeedMps: this.session?.maximumSpeedMps ?? 0,
+      totalDistanceM: this.session?.totalDistanceM ?? 0,
+      elapsedSec,
+      currentElevationM: this.session?.currentElevationM ?? null,
+      elevationGainM: this.session?.elevationGainM ?? 0,
+      elevationLossM: this.session?.elevationLossM ?? 0,
+      elevationSource: this.session?.elevationSource ?? 'unavailable',
+      gpsAccuracyM: this.gpsAccuracyM,
+      gpsStatus: isStale && this.gpsStatus === 'locked' ? 'stale' : this.gpsStatus,
+      lastFixAgeSec,
+      isStale,
+      wakeLockActive: this.wakeLockActive,
+      visibilityState:
+        typeof document !== 'undefined' && document.visibilityState === 'hidden'
+          ? 'hidden'
+          : 'visible',
+      recoverableSession: this.recoverableSession,
+      interruptedSession: this.interruptedSession,
+      maxDurationBanner: this.maxDurationBanner,
+      backgroundGapWarning: this.backgroundGapWarning,
+      errorMessage: this.errorMessage,
+    };
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+
+    const prefs = await idbCache.getPreferences();
+    this.allowOnlineGoogleElevation = prefs.enableOptionalGoogleElevation;
+    this.allowOnlineReverseGeocode = prefs.enableOptionalReverseGeocode;
+    this.keepScreenAwake = prefs.keepScreenAwake;
+
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      this.gpsStatus = 'unsupported';
+    }
+
+    const sessions = await idbCache.getAllTrackingSessions();
+    const unfinished = sessions.find(
+      (s) => s.status === 'RECORDING' || s.status === 'PAUSED' || s.status === 'INTERRUPTED'
+    ) ?? null;
+
+    const result = classifyStartupSession(unfinished, Date.now());
+    if (result.autoCompletedByCeiling) {
+      await idbCache.saveTrackingSession(result.autoCompletedByCeiling);
+      this.maxDurationBanner = `Previous trip reached the 3-hour maximum duration and was automatically saved as completed (${formatElapsedClock(result.autoCompletedByCeiling.totalDurationSec)}).`;
+    } else if (result.interrupted) {
+      if (unfinished?.status !== 'INTERRUPTED') {
+        await idbCache.saveTrackingSession(result.interrupted);
+      }
+      this.interruptedSession = result.interrupted;
+    } else if (result.recoverable) {
+      this.recoverableSession = result.recoverable;
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+
+    this.emit();
+  }
+
+  updatePreferences(opts: {
+    allowOnlineGoogleElevation: boolean;
+    allowOnlineReverseGeocode: boolean;
+    keepScreenAwake: boolean;
+  }) {
+    this.allowOnlineGoogleElevation = opts.allowOnlineGoogleElevation;
+    this.allowOnlineReverseGeocode = opts.allowOnlineReverseGeocode;
+    this.keepScreenAwake = opts.keepScreenAwake;
+  }
+
+  private handleVisibilityChange = () => {
+    if (this.status !== 'RECORDING') {
+      this.hiddenSinceMs = null;
+      this.fixesDuringHidden = 0;
+      this.emit();
+      return;
+    }
+    const now = Date.now();
+    if (document.visibilityState === 'hidden') {
+      this.hiddenSinceMs = now;
+      this.fixesDuringHidden = 0;
+    } else if (document.visibilityState === 'visible') {
+      if (this.hiddenSinceMs !== null) {
+        const hiddenMs = now - this.hiddenSinceMs;
+        if (hiddenMs > 25_000 && this.fixesDuringHidden === 0) {
+          const mins = Math.floor(hiddenMs / 60_000);
+          const secs = Math.floor((hiddenMs % 60_000) / 1000);
+          const durLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+          this.backgroundGapWarning = `No GPS points were recorded during ${durLabel} while the browser was backgrounded/locked. Elapsed clock time continued, so inspect your GPS path for straight-line gaps.`;
+        }
+        this.hiddenSinceMs = null;
+        this.fixesDuringHidden = 0;
+      }
+      // Re-check 3h timeout on resume from OS suspension
+      void this.enforceCeilingAndSyncClock();
+      if (this.keepScreenAwake && !this.wakeLockSentinel) {
+        void this.acquireWakeLock();
+      }
+      // Request fresh immediate fix after screen wake
+      if (typeof navigator !== 'undefined' && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => void this.handlePositionFix(pos),
+          () => {},
+          {enableHighAccuracy: true, maximumAge: 4000, timeout: 8000}
+        );
+      }
+    }
+    this.emit();
+  };
+
+  async startNewSession(optionalTitle?: string): Promise<void> {
+    this.errorMessage = null;
+    this.maxDurationBanner = null;
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      this.gpsStatus = 'unsupported';
+      this.errorMessage = 'Geolocation is not supported in this browser.';
+      this.emit();
+      return;
+    }
+
+    // Request persistent storage silently (non-blocking) so mobile OS doesn't evict trips
+    void idbCache.requestPersistentStorage();
+
+    const now = Date.now();
+    const cleanTitle = optionalTitle?.trim() || generateDefaultTripTitle(now);
+    const id = `trip-${now}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const session: TrackingSession = {
+      id,
+      title: cleanTitle,
+      status: 'RECORDING',
+      startTime: now,
+      pausedTotalMs: 0,
+      lastUpdated: now,
+      totalDurationSec: 0,
+      totalDistanceM: 0,
+      averageSpeedMps: 0,
+      maximumSpeedMps: 0,
+      elevationGainM: 0,
+      elevationLossM: 0,
+      currentElevationM: null,
+      elevationSource: 'unavailable',
+      startCoordinates: null,
+      endCoordinates: null,
+      schemaVersion: 3,
+    };
+
+    this.session = session;
+    this.points = [];
+    this.currentSpeedMps = 0;
+    this.gpsAccuracyM = null;
+    this.gpsStatus = 'waiting';
+    this.lastFixAtMs = null;
+    this.status = 'RECORDING';
+
+    await idbCache.saveTrackingSession(session);
+    this.startTicker();
+    this.startGpsWatcher();
+    if (this.keepScreenAwake) {
+      void this.acquireWakeLock();
+    }
+    this.emit();
+  }
+
+  async pauseSession(): Promise<void> {
+    if (!this.session || this.status !== 'RECORDING') return;
+    const now = Date.now();
+    this.stopGpsWatcher();
+    void this.releaseWakeLock();
+
+    const updated: TrackingSession = {
+      ...this.session,
+      status: 'PAUSED',
+      pauseStartedAt: now,
+      lastUpdated: now,
+      totalDurationSec: computeElapsedSec(this.session, now),
+    };
+    this.session = updated;
+    this.status = 'PAUSED';
+    this.currentSpeedMps = 0;
+    await idbCache.saveTrackingSession(updated);
+    this.emit();
+  }
+
+  async resumeSession(): Promise<void> {
+    if (!this.session || (this.status !== 'PAUSED' && this.status !== 'INTERRUPTED')) {
+      return;
+    }
+    const now = Date.now();
+    const addedPauseMs =
+      this.session.pauseStartedAt != null
+        ? Math.max(0, now - this.session.pauseStartedAt)
+        : 0;
+    const nextPausedTotal = this.session.pausedTotalMs + addedPauseMs;
+
+    const candidate: TrackingSession = {
+      ...this.session,
+      status: 'RECORDING',
+      pausedTotalMs: nextPausedTotal,
+      pauseStartedAt: undefined,
+      lastUpdated: now,
+    };
+
+    // Enforce 3-hour ceiling before resuming
+    const elapsedSec = computeElapsedSec(candidate, now);
+    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
+      await this.completeCurrentSession(true);
+      return;
+    }
+
+    this.session = candidate;
+    this.status = 'RECORDING';
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+    await idbCache.saveTrackingSession(candidate);
+    this.startTicker();
+    this.startGpsWatcher();
+    if (this.keepScreenAwake) {
+      void this.acquireWakeLock();
+    }
+    this.emit();
+  }
+
+  async recoverExistingSession(targetSession: TrackingSession): Promise<void> {
+    const pts = await idbCache.getGpsPointsForSession(targetSession.id);
+    const now = Date.now();
+    // If previous state was RECORDING or INTERRUPTED while app was closed, count gap as paused gap so elapsed stays clean & honest
+    const gapMs = Math.max(0, now - targetSession.lastUpdated);
+    const pausedTotalMs =
+      targetSession.status === 'PAUSED' && targetSession.pauseStartedAt
+        ? targetSession.pausedTotalMs + Math.max(0, now - targetSession.pauseStartedAt)
+        : targetSession.pausedTotalMs + gapMs;
+
+    const resumed: TrackingSession = {
+      ...targetSession,
+      status: 'RECORDING',
+      pausedTotalMs,
+      pauseStartedAt: undefined,
+      lastUpdated: now,
+    };
+
+    const elapsedSec = computeElapsedSec(resumed, now);
+    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
+      this.session = resumed;
+      this.points = pts;
+      await this.completeCurrentSession(true);
+      return;
+    }
+
+    this.session = resumed;
+    this.points = pts;
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+    this.status = 'RECORDING';
+    this.lastFixAtMs = pts.length > 0 ? pts[pts.length - 1].timestamp : null;
+    this.gpsAccuracyM = pts.length > 0 ? pts[pts.length - 1].accuracy : null;
+    this.currentSpeedMps = 0;
+
+    await idbCache.saveTrackingSession(resumed);
+    this.startTicker();
+    this.startGpsWatcher();
+    if (this.keepScreenAwake) {
+      void this.acquireWakeLock();
+    }
+    this.emit();
+  }
+
+  async stopRecoverableOrInterruptedSession(
+    target: TrackingSession
+  ): Promise<TrackingSession> {
+    const pts = await idbCache.getGpsPointsForSession(target.id);
+    this.session = target;
+    this.points = pts;
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+    const completed = await this.completeCurrentSession(false);
+    return completed ?? target;
+  }
+
+  async renameActiveSession(title: string): Promise<void> {
+    if (!this.session) return;
+    const clean = title.trim();
+    if (!clean) return;
+    this.session = {...this.session, title: clean, lastUpdated: Date.now()};
+    await idbCache.saveTrackingSession(this.session);
+    this.emit();
+  }
+
+  async completeCurrentSession(
+    reachedMaxDuration = false
+  ): Promise<TrackingSession | null> {
+    if (!this.session) return null;
+    this.stopGpsWatcher();
+    this.stopTicker();
+    void this.releaseWakeLock();
+
+    const now = Date.now();
+    const firstPt = this.points[0] ?? null;
+    const lastPt = this.points.length > 0 ? this.points[this.points.length - 1] : null;
+    const totalDurationSec = computeElapsedSec(this.session, now);
+    const totalDistanceM = this.session.totalDistanceM;
+    const averageSpeedMps =
+      totalDurationSec > 0 && totalDistanceM > 0
+        ? Number((totalDistanceM / totalDurationSec).toFixed(2))
+        : 0;
+
+    const startCoordinates =
+      this.session.startCoordinates ??
+      (firstPt ? {latitude: firstPt.latitude, longitude: firstPt.longitude} : null);
+    const endCoordinates = lastPt
+      ? {latitude: lastPt.latitude, longitude: lastPt.longitude}
+      : startCoordinates;
+
+    let startAddress = this.session.startAddress;
+    let endAddress = this.session.endAddress;
+    if (!startAddress && startCoordinates) {
+      startAddress = await resolveOptionalAddress(
+        startCoordinates.latitude,
+        startCoordinates.longitude,
+        this.allowOnlineReverseGeocode
+      );
+    }
+    if (!endAddress && endCoordinates) {
+      endAddress = await resolveOptionalAddress(
+        endCoordinates.latitude,
+        endCoordinates.longitude,
+        this.allowOnlineReverseGeocode
+      );
+    }
+
+    const finalEndTime = reachedMaxDuration
+      ? Math.min(now, this.session.startTime + this.session.pausedTotalMs + MAX_TRACKING_DURATION_MS)
+      : now;
+
+    const completed: TrackingSession = {
+      ...this.session,
+      status: 'COMPLETED',
+      endTime: finalEndTime,
+      lastUpdated: now,
+      totalDurationSec,
+      averageSpeedMps,
+      startCoordinates,
+      endCoordinates,
+      ...(startAddress ? {startAddress} : {}),
+      ...(endAddress ? {endAddress} : {}),
+      ...(reachedMaxDuration ? {maxDurationReached: true} : {}),
+    };
+
+    await idbCache.saveTrackingSession(completed);
+
+    this.session = null;
+    this.points = [];
+    this.status = 'IDLE';
+    this.currentSpeedMps = 0;
+    this.lastFixAtMs = null;
+    this.gpsAccuracyM = null;
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+
+    if (reachedMaxDuration) {
+      this.maxDurationBanner =
+        'Maximum 3-hour tracking limit reached. Active GPS collection stopped and your complete trip + media were saved automatically.';
+    }
+
+    this.emit();
+    return completed;
+  }
+
+  private startTicker() {
+    this.stopTicker();
+    this.tickIntervalId = window.setInterval(() => {
+      void this.enforceCeilingAndSyncClock();
+    }, 1000);
+  }
+
+  private stopTicker() {
+    if (this.tickIntervalId !== null) {
+      window.clearInterval(this.tickIntervalId);
+      this.tickIntervalId = null;
+    }
+  }
+
+  private async enforceCeilingAndSyncClock() {
+    if (!this.session || this.status !== 'RECORDING') {
+      this.emit();
+      return;
+    }
+    const elapsedSec = computeElapsedSec(this.session, Date.now());
+    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
+      await this.completeCurrentSession(true);
+      return;
+    }
+    this.emit();
+  }
+
+  private startGpsWatcher() {
+    this.stopGpsWatcher();
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      this.gpsStatus = 'unsupported';
+      return;
+    }
+    this.watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        void this.handlePositionFix(pos);
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          this.gpsStatus = 'denied';
+          this.errorMessage =
+            'Location permission denied. Enable Location Access in Safari/Chrome settings to record GPS.';
+        } else if (err.code === err.POSITION_UNAVAILABLE) {
+          this.gpsStatus = 'weak';
+        }
+        this.emit();
+      },
+      {enableHighAccuracy: true, maximumAge: 3000, timeout: 12000}
+    );
+  }
+
+  private stopGpsWatcher() {
+    if (this.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(this.watchId);
+      this.watchId = null;
+    }
+  }
+
+  private async handlePositionFix(pos: GeolocationPosition): Promise<void> {
+    if (!this.session || this.status !== 'RECORDING') return;
+    const now = Date.now();
+    if (computeElapsedSec(this.session, now) * 1000 >= MAX_TRACKING_DURATION_MS) {
+      await this.completeCurrentSession(true);
+      return;
+    }
+
+    const {latitude, longitude, accuracy, altitude, altitudeAccuracy, speed, heading} =
+      pos.coords;
+
+    this.gpsAccuracyM = Number.isFinite(accuracy) ? Math.round(accuracy) : null;
+    this.lastFixAtMs = now;
+    this.gpsStatus = accuracy > 45 ? 'weak' : 'locked';
+    if (this.hiddenSinceMs !== null) {
+      this.fixesDuringHidden += 1;
+      this.backgroundGapWarning = null;
+    }
+
+    const lastAccepted =
+      this.points.length > 0 ? this.points[this.points.length - 1] : null;
+    const evalResult = evaluateGpsFix({
+      latitude,
+      longitude,
+      accuracy,
+      timestamp: pos.timestamp || now,
+      reportedSpeedMps: speed,
+      lastAcceptedPoint: lastAccepted,
+      previousSmoothedSpeedMps: this.currentSpeedMps,
+    });
+
+    this.currentSpeedMps = evalResult.smoothedSpeedMps;
+
+    if (!evalResult.accepted) {
+      this.emit();
+      return;
+    }
+
+    const resolvedElev = await resolveElevation({
+      latitude,
+      longitude,
+      gpsAltitudeM: altitude,
+      gpsAltitudeAccuracyM: altitudeAccuracy,
+      allowOnlineGoogleElevation: this.allowOnlineGoogleElevation,
+    });
+
+    const nextPoint: GpsPointRecord = {
+      id: `pt-${this.session.id}-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      trackingId: this.session.id,
+      timestamp: pos.timestamp || now,
+      latitude: Number(latitude.toFixed(6)),
+      longitude: Number(longitude.toFixed(6)),
+      altitude: resolvedElev.elevationM,
+      accuracy: Math.round(accuracy),
+      altitudeAccuracy:
+        altitudeAccuracy !== null && Number.isFinite(altitudeAccuracy)
+          ? Math.round(altitudeAccuracy)
+          : null,
+      speed: evalResult.smoothedSpeedMps,
+      heading:
+        heading !== null && Number.isFinite(heading) ? Math.round(heading) : null,
+      elevationSource: resolvedElev.source,
+    };
+
+    this.points.push(nextPoint);
+    await idbCache.appendGpsPoint(nextPoint);
+
+    const nextDistanceM = Number(
+      (this.session.totalDistanceM + evalResult.deltaDistanceM).toFixed(1)
+    );
+    const totalDurationSec = Math.max(1, computeElapsedSec(this.session, now));
+    const averageSpeedMps =
+      nextDistanceM > 0
+        ? Number((nextDistanceM / totalDurationSec).toFixed(2))
+        : 0;
+    const maximumSpeedMps = Number(
+      Math.max(
+        this.session.maximumSpeedMps,
+        evalResult.smoothedSpeedMps
+      ).toFixed(2)
+    );
+
+    const {gainM, lossM} = computeGainLossMeters(
+      this.points.map((p) => p.altitude)
+    );
+
+    const startCoordinates = this.session.startCoordinates ?? {
+      latitude: nextPoint.latitude,
+      longitude: nextPoint.longitude,
+    };
+    const endCoordinates = {
+      latitude: nextPoint.latitude,
+      longitude: nextPoint.longitude,
+    };
+
+    // Opportunistically fetch start address once without blocking tracking
+    if (!this.session.startAddress && this.points.length === 1) {
+      void resolveOptionalAddress(
+        nextPoint.latitude,
+        nextPoint.longitude,
+        this.allowOnlineReverseGeocode
+      ).then((addr) => {
+        if (addr && this.session && this.session.id === nextPoint.trackingId) {
+          this.session = {...this.session, startAddress: addr};
+          void idbCache.saveTrackingSession(this.session);
+          this.emit();
+        }
+      });
+    }
+
+    const elevSrc: ElevationSource =
+      resolvedElev.source !== 'unavailable'
+        ? resolvedElev.source
+        : this.session.elevationSource;
+
+    const updatedSession: TrackingSession = {
+      ...this.session,
+      lastUpdated: now,
+      totalDurationSec,
+      totalDistanceM: nextDistanceM,
+      averageSpeedMps,
+      maximumSpeedMps,
+      elevationGainM: gainM,
+      elevationLossM: lossM,
+      currentElevationM:
+        resolvedElev.elevationM ?? this.session.currentElevationM,
+      elevationSource: elevSrc,
+      startCoordinates,
+      endCoordinates,
+    };
+
+    this.session = updatedSession;
+    await idbCache.saveTrackingSession(updatedSession);
+    this.emit();
+  }
+
+  private async acquireWakeLock() {
+    type NavWake = Navigator & {
+      wakeLock?: {
+        request: (t: 'screen') => Promise<{
+          release: () => Promise<void>;
+          addEventListener?: (t: string, cb: () => void) => void;
+        }>;
+      };
+    };
+    const nav = typeof navigator !== 'undefined' ? (navigator as NavWake) : null;
+    if (!nav?.wakeLock) return;
+    try {
+      const sentinel = await nav.wakeLock.request('screen');
+      if (this.status !== 'RECORDING') {
+        await sentinel.release();
+        return;
+      }
+      this.wakeLockSentinel = sentinel;
+      this.wakeLockActive = true;
+      sentinel.addEventListener?.('release', () => {
+        if (this.wakeLockSentinel === sentinel) {
+          this.wakeLockSentinel = null;
+          this.wakeLockActive = false;
+          this.emit();
+        }
+      });
+      this.emit();
+    } catch {
+      this.wakeLockActive = false;
+    }
+  }
+
+  private async releaseWakeLock() {
+    if (this.wakeLockSentinel) {
+      try {
+        await this.wakeLockSentinel.release();
+      } catch {
+        // ignore
+      }
+      this.wakeLockSentinel = null;
+    }
+    this.wakeLockActive = false;
+  }
+
+  getPoints(): GpsPointRecord[] {
+    return this.points;
+  }
+
+  dismissInterruptedSession(): void {
+    this.interruptedSession = null;
+    this.emit();
+  }
+
+  clearMaxDurationBanner(): void {
+    this.maxDurationBanner = null;
+    this.emit();
+  }
+
+  dismissBackgroundGapWarning(): void {
+    this.backgroundGapWarning = null;
+    this.emit();
+  }
+
+  getElevationSourceLabel(): string {
+    return formatElevationSourceLabel(this.session?.elevationSource ?? 'unavailable');
+  }
+}
+
+export const trackingSessionController = new TrackingSessionController();

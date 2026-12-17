@@ -18,7 +18,7 @@ export default defineConfig(() => {
           name: 'Weekend Pulse',
           short_name: 'WeekendPulse',
           description:
-            'Weekend team sports social app to stay healthier, joyful, and recharged for the work week—GPS routes, elevation, and wearable heart rate & blood pressure.',
+            'Simple offline-first GPS activity tracker with one-tap start, local media capture, portable ZIP sync, and trip memory video studio.',
           theme_color: '#0F172A',
           background_color: '#F8FAFC',
           display: 'standalone',

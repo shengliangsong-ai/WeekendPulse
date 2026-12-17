@@ -138,6 +138,7 @@ export interface EventPhoto {
   meetPointName?: string;
   lat?: number;
   lng?: number;
+  gpsSource?: 'exif-gps' | 'timeline' | 'live-gps' | 'meetpoint';
 }
 
 export interface MeetupRsvp {

@@ -6,12 +6,14 @@ import {
   Clock,
   Compass,
   Download,
+  FileJson,
   Flag,
   Heart,
   Lock,
   MapPin,
   Pause,
   Pencil,
+  Radio,
   Route as RouteIcon,
   Share2,
   Square,
@@ -39,6 +41,10 @@ import type {
   RiderMember,
 } from '../types/cycling';
 import {
+  extractExifFromPhotoFile,
+  matchPhotoTimestampToTrack,
+} from '../services/exifGps';
+import {
   buildElevationSamplesFromPoints,
   computeElevationGainFt,
   computeRouteProgressAndGrade,
@@ -54,6 +60,11 @@ import {idbCache} from '../services/indexedDb';
 import {getMeetPointWindowState, resolveMeetPoints} from '../services/meetupTime';
 import {isLikelyOfflineError} from '../services/offlineSync';
 import {OwnerAuthRequiredError, ownerFetch} from '../services/ownerSession';
+import {
+  buildStructuredTripRecording,
+  downloadStructuredTripRecording,
+  parseUploadedStructuredTrip,
+} from '../services/tripRecording';
 import {
   type BleHeartRateSession,
   connectBleHeartRateMonitor,
@@ -213,6 +224,8 @@ export function LiveRideTracker({
   const [autoPauseEnabled, setAutoPauseEnabled] = useState(true);
   const [autoPaused, setAutoPaused] = useState(false);
   const [voiceCuesEnabled, setVoiceCuesEnabled] = useState(false);
+  const [movingModeEnabled, setMovingModeEnabled] = useState(true);
+  const [backgroundSyncCount, setBackgroundSyncCount] = useState(0);
 
   // Wearable Biometrics (Live BLE Heart Rate + Timestamped HR & Blood Pressure Check-Ins)
   const [liveHeartRateBpm, setLiveHeartRateBpm] = useState<number | null>(null);
@@ -301,6 +314,11 @@ export function LiveRideTracker({
   const lastClimbAlertDistRef = useRef<number>(-1);
   const bleSessionRef = useRef<BleHeartRateSession | null>(null);
   const liveHeartRateRef = useRef<number | null>(null);
+  const rideStartedAtMsRef = useRef<number | null>(null);
+  const pausedTotalMsRef = useRef<number>(0);
+  const pauseStartedAtMsRef = useRef<number | null>(null);
+  const gpsPointsRef = useRef<LatLngPoint[]>([]);
+  const currentElevFtRef = useRef<number | null>(null);
 
   const {
     computeCyclingRoute,
@@ -337,6 +355,15 @@ export function LiveRideTracker({
     }
   }, [initialActivity, activeRoute?.id, activeRoute?.activityType, trackingState, gpsPoints.length]);
 
+  // Keep refs mirrored for background visibility & BLE callbacks
+  useEffect(() => {
+    gpsPointsRef.current = gpsPoints;
+  }, [gpsPoints]);
+
+  useEffect(() => {
+    currentElevFtRef.current = currentElevFt;
+  }, [currentElevFt]);
+
   // Restore any interrupted live track from IndexedDB
   useEffect(() => {
     void idbCache.getDraftTrack().then((draft) => {
@@ -357,21 +384,134 @@ export function LiveRideTracker({
         if (draft.activityType) setActivityType(draft.activityType);
         if (draft.biometricSamples?.length) setBiometricSamples(draft.biometricSamples);
         if (draft.photos?.length) setTripPhotos(draft.photos);
-        setElevSourceNote('Restored draft track from IndexedDB');
+        if (draft.movingMode !== undefined) setMovingModeEnabled(draft.movingMode);
+        rideStartedAtMsRef.current = draft.startedAt;
+        pausedTotalMsRef.current = draft.pausedTotalMs ?? 0;
+        pauseStartedAtMsRef.current = draft.pauseStartedAtMs ?? null;
+        if (draft.elapsedSec !== undefined) {
+          setElapsedSec(draft.elapsedSec);
+        } else if (draft.points.length >= 2) {
+          const first = draft.points[0].timestamp;
+          const last = draft.points[draft.points.length - 1].timestamp;
+          if (first && last && last > first) {
+            setElapsedSec(Math.round((last - first) / 1000));
+          }
+        }
+        setElevSourceNote('Restored draft Moving Mode track from IndexedDB');
       }
     });
   }, []);
 
-  // Elapsed timer (respects Auto-Pause at stops)
+  // Wall-clock elapsed timer (stays exact across screen locks & backgrounding)
   useEffect(() => {
     if (trackingState !== 'active' || autoPaused) return;
-    const id = window.setInterval(() => {
-      setElapsedSec((prev) => prev + 1);
-    }, 1000);
+    if (rideStartedAtMsRef.current === null) {
+      rideStartedAtMsRef.current = Date.now() - elapsedSec * 1000 - pausedTotalMsRef.current;
+    }
+    const syncClock = () => {
+      if (rideStartedAtMsRef.current === null) return;
+      const wallSec = Math.max(
+        0,
+        Math.floor(
+          (Date.now() - rideStartedAtMsRef.current - pausedTotalMsRef.current) / 1000
+        )
+      );
+      setElapsedSec(wallSec);
+    };
+    syncClock();
+    const id = window.setInterval(syncClock, 1000);
     return () => window.clearInterval(id);
-  }, [trackingState, autoPaused]);
+  }, [trackingState, autoPaused, elapsedSec]);
 
-  // Persist draft points, wearable biometric samples, and photos to IndexedDB
+  // Auto-sample BLE Heartbeat every 12s during Moving Mode so wearable HR is saved even at stops
+  useEffect(() => {
+    if (trackingState !== 'active' || liveHeartRateBpm === null) return;
+    const captureHrSample = () => {
+      const hr = liveHeartRateRef.current;
+      if (hr === null) return;
+      const pts = gpsPointsRef.current;
+      const latestPt = pts[pts.length - 1] ?? activeRoute?.path[0];
+      if (!latestPt) return;
+      const elevFt =
+        currentElevFtRef.current ??
+        (latestPt && 'elevationM' in latestPt && latestPt.elevationM != null
+          ? Math.round(metersToFeet(latestPt.elevationM))
+          : 0);
+      const dist = computeTrackDistanceMi(pts);
+      setBiometricSamples((prev) => [
+        ...prev.slice(-240),
+        {
+          timestamp: new Date().toISOString(),
+          lat: latestPt.lat,
+          lng: latestPt.lng,
+          elevationFt: Math.round(elevFt),
+          distanceMi: Number(dist.toFixed(2)),
+          heartRateBpm: hr,
+          source: bleDeviceName ? `BLE Auto (${bleDeviceName})` : 'Wearable BLE Stream',
+        },
+      ]);
+    };
+    const id = window.setInterval(captureHrSample, 12_000);
+    return () => window.clearInterval(id);
+  }, [trackingState, liveHeartRateBpm, bleDeviceName, activeRoute?.path]);
+
+  // Background visibility GPS recovery + MediaSession lock-screen ticker for Moving Mode
+  useEffect(() => {
+    if (trackingState !== 'active' || !movingModeEnabled) return;
+
+    const handleVisibilityRecovery = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (rideStartedAtMsRef.current !== null && !autoPaused) {
+        const wallSec = Math.max(
+          0,
+          Math.floor(
+            (Date.now() - rideStartedAtMsRef.current - pausedTotalMsRef.current) / 1000
+          )
+        );
+        setElapsedSec(wallSec);
+      }
+      if (sourceType === 'gps' && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const {latitude, longitude, altitude, speed, accuracy} = pos.coords;
+            const hr = liveHeartRateRef.current;
+            setGpsPoints((prev) => {
+              const last = prev[prev.length - 1];
+              if (last) {
+                const dLat = Math.abs(last.lat - latitude);
+                const dLng = Math.abs(last.lng - longitude);
+                if (dLat < 0.00003 && dLng < 0.00003) return prev;
+              }
+              return [
+                ...prev,
+                {
+                  lat: latitude,
+                  lng: longitude,
+                  elevationM: altitude ?? undefined,
+                  timestamp: pos.timestamp,
+                  speedMps: speed ?? undefined,
+                  accuracyM: accuracy,
+                  ...(hr !== null ? {heartRateBpm: hr} : {}),
+                },
+              ];
+            });
+            setBackgroundSyncCount((c) => c + 1);
+          },
+          () => {
+            // Best-effort foreground wake sync
+          },
+          {enableHighAccuracy: true, maximumAge: 5000, timeout: 8000}
+        );
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityRecovery);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityRecovery);
+    };
+  }, [trackingState, movingModeEnabled, sourceType, autoPaused]);
+
+  // Persist draft points, wearable biometric samples, timer anchors, and photos to IndexedDB
   useEffect(() => {
     if (
       (gpsPoints.length === 0 && biometricSamples.length === 0 && tripPhotos.length === 0) ||
@@ -384,12 +524,26 @@ export function LiveRideTracker({
       routeId: activeRoute.id,
       routeName: activeRoute.name,
       activityType,
-      startedAt: gpsPoints[0]?.timestamp ?? Date.now(),
+      startedAt: rideStartedAtMsRef.current ?? gpsPoints[0]?.timestamp ?? Date.now(),
+      elapsedSec,
+      paused: trackingState === 'paused',
+      pausedTotalMs: pausedTotalMsRef.current,
+      pauseStartedAtMs: pauseStartedAtMsRef.current ?? undefined,
+      movingMode: movingModeEnabled,
       points: gpsPoints,
       biometricSamples,
       photos: tripPhotos,
     });
-  }, [gpsPoints, biometricSamples, tripPhotos, activeRoute, activityType]);
+  }, [
+    gpsPoints,
+    biometricSamples,
+    tripPhotos,
+    activeRoute,
+    activityType,
+    elapsedSec,
+    trackingState,
+    movingModeEnabled,
+  ]);
 
   const releaseWakeLock = async () => {
     if (wakeLockRef.current) {
@@ -520,18 +674,26 @@ export function LiveRideTracker({
   const handleStartGps = async () => {
     setGpsError(null);
     if (!locationConsent) {
-      setGpsError('Please confirm location tracking consent before starting GPS.');
+      setGpsError('Please confirm location tracking consent before starting Moving Mode GPS.');
       return;
     }
     if (!('geolocation' in navigator)) {
-      setGpsError('Geolocation is not supported in this browser. Try Ride Simulator mode.');
+      setGpsError('Geolocation is not supported in this browser. Try Simulate Ride or Upload Recording.');
       return;
     }
 
     stopAllWatchers();
+    setMovingModeEnabled(true);
+    if (rideStartedAtMsRef.current === null) {
+      rideStartedAtMsRef.current = Date.now();
+      pausedTotalMsRef.current = 0;
+    } else if (pauseStartedAtMsRef.current !== null) {
+      pausedTotalMsRef.current += Date.now() - pauseStartedAtMsRef.current;
+      pauseStartedAtMsRef.current = null;
+    }
     setSourceType('gps');
     setTrackingState('active');
-    setElevSourceNote('Reading iPhone/Device GPS & Google Elevation API...');
+    setElevSourceNote('Moving Mode: Recording Time, GPS, Elevation & Heartbeat...');
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       async (pos) => {
@@ -627,9 +789,16 @@ export function LiveRideTracker({
     if (!activeRoute || activeRoute.path.length < 2) return;
     stopAllWatchers();
     setGpsError(null);
+    if (rideStartedAtMsRef.current === null) {
+      rideStartedAtMsRef.current = Date.now();
+      pausedTotalMsRef.current = 0;
+    } else if (pauseStartedAtMsRef.current !== null) {
+      pausedTotalMsRef.current += Date.now() - pauseStartedAtMsRef.current;
+      pauseStartedAtMsRef.current = null;
+    }
     setSourceType('sim');
     setTrackingState('active');
-    setElevSourceNote('Simulated Bay Area GPS + Google Elevation Profile');
+    setElevSourceNote('Simulated Moving Mode GPS + Google Elevation Profile');
 
     if (gpsPoints.length === 0) {
       simIndexRef.current = 0;
@@ -671,6 +840,9 @@ export function LiveRideTracker({
 
   const handlePause = () => {
     stopAllWatchers();
+    if (trackingState === 'active' && pauseStartedAtMsRef.current === null) {
+      pauseStartedAtMsRef.current = Date.now();
+    }
     setTrackingState('paused');
     setAutoPaused(false);
     lowSpeedSinceRef.current = null;
@@ -683,6 +855,10 @@ export function LiveRideTracker({
     lowSpeedSinceRef.current = null;
     lastAnnouncedMileRef.current = 0;
     lastClimbAlertDistRef.current = -1;
+    rideStartedAtMsRef.current = null;
+    pausedTotalMsRef.current = 0;
+    pauseStartedAtMsRef.current = null;
+    setBackgroundSyncCount(0);
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -854,69 +1030,128 @@ export function LiveRideTracker({
   const handleTripPhotoSelected = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
-    if (tripPhotos.length >= 16) {
+    if (fileList.length === 0) return;
+
+    const remainingSlots = Math.max(0, 16 - tripPhotos.length);
+    if (remainingSlots === 0) {
       setPhotoError('Maximum 16 photos per trip.');
       return;
     }
+
+    const files = fileList.slice(0, remainingSlots);
     setCapturingPhoto(true);
     setPhotoError(null);
     setPhotoStatusMsg(null);
+
     try {
-      const dataUrl = await resizeTripPhotoToDataUrl(file);
       const tag = pendingPhotoTagRef.current;
+      const addedPhotos: EventPhoto[] = [];
+      let exifGpsCount = 0;
+      let timelineMatchCount = 0;
 
-      const latestGps =
-        gpsPoints.length > 0 ? gpsPoints[gpsPoints.length - 1] : undefined;
-      let lat: number | undefined = latestGps?.lat ?? tag.lat;
-      let lng: number | undefined = latestGps?.lng ?? tag.lng;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const [dataUrl, exifMeta] = await Promise.all([
+          resizeTripPhotoToDataUrl(file),
+          extractExifFromPhotoFile(file),
+        ]);
 
-      if (
-        (lat === undefined || lng === undefined) &&
-        typeof navigator !== 'undefined' &&
-        'geolocation' in navigator
-      ) {
-        const pos = await new Promise<{lat: number; lng: number} | null>((resolve) => {
-          navigator.geolocation.getCurrentPosition(
-            (p) => resolve({lat: p.coords.latitude, lng: p.coords.longitude}),
-            () => resolve(null),
-            {enableHighAccuracy: true, timeout: 2500, maximumAge: 60_000}
+        let lat: number | undefined;
+        let lng: number | undefined;
+        let gpsSource: EventPhoto['gpsSource'] = undefined;
+
+        // Priority 1: Embedded EXIF GPS coordinates from phone / camera
+        if (exifMeta.lat !== undefined && exifMeta.lng !== undefined) {
+          lat = exifMeta.lat;
+          lng = exifMeta.lng;
+          gpsSource = 'exif-gps';
+          exifGpsCount += 1;
+        } else {
+          // Priority 2: Timestamp interpolation against recorded structured {time, GPS} track
+          const timelineMatch = matchPhotoTimestampToTrack(
+            exifMeta.takenAtIso,
+            gpsPoints
           );
-        });
-        if (pos) {
-          lat = pos.lat;
-          lng = pos.lng;
+          if (timelineMatch) {
+            lat = timelineMatch.lat;
+            lng = timelineMatch.lng;
+            gpsSource = 'timeline';
+            timelineMatchCount += 1;
+          }
         }
+
+        // Priority 3: Active live GPS or Meet Point or route midpoint
+        if (lat === undefined || lng === undefined) {
+          const latestGps =
+            gpsPoints.length > 0 ? gpsPoints[gpsPoints.length - 1] : undefined;
+          if (tag.photoType === 'meetpoint' && tag.lat !== undefined && tag.lng !== undefined) {
+            lat = tag.lat;
+            lng = tag.lng;
+            gpsSource = 'meetpoint';
+          } else if (latestGps) {
+            lat = latestGps.lat;
+            lng = latestGps.lng;
+            gpsSource = 'live-gps';
+          } else if (tag.lat !== undefined && tag.lng !== undefined) {
+            lat = tag.lat;
+            lng = tag.lng;
+            gpsSource = tag.photoType === 'meetpoint' ? 'meetpoint' : 'live-gps';
+          } else if (
+            files.length === 1 &&
+            typeof navigator !== 'undefined' &&
+            'geolocation' in navigator
+          ) {
+            const pos = await new Promise<{lat: number; lng: number} | null>((resolve) => {
+              navigator.geolocation.getCurrentPosition(
+                (p) => resolve({lat: p.coords.latitude, lng: p.coords.longitude}),
+                () => resolve(null),
+                {enableHighAccuracy: true, timeout: 2500, maximumAge: 60_000}
+              );
+            });
+            if (pos) {
+              lat = pos.lat;
+              lng = pos.lng;
+              gpsSource = 'live-gps';
+            }
+          }
+        }
+
+        if ((lat === undefined || lng === undefined) && activeRoute?.path.length) {
+          const mid =
+            activeRoute.path[Math.floor(activeRoute.path.length * 0.5)] ??
+            activeRoute.path[0];
+          lat = mid.lat;
+          lng = mid.lng;
+          gpsSource = tag.photoType === 'meetpoint' ? 'meetpoint' : 'live-gps';
+        }
+
+        const nextPhoto: EventPhoto = {
+          id: `photo-${Date.now()}-${i}`,
+          dataUrl,
+          caption:
+            photoCaption.trim() ||
+            (tag.meetPointName
+              ? `${tag.meetPointName} group photo`
+              : gpsSource === 'exif-gps'
+                ? `Photo GPS mark${exifMeta.elevationFt ? ` (${exifMeta.elevationFt} ft)` : ''}`
+                : gpsSource === 'timeline'
+                  ? 'Timeline-matched route photo'
+                  : `En-route GPS snap (${liveDistanceMi.toFixed(1)} mi)`),
+          takenAt: exifMeta.takenAtIso ?? new Date().toISOString(),
+          photoType: tag.photoType,
+          ...(tag.meetPointId ? {meetPointId: tag.meetPointId} : {}),
+          ...(tag.meetPointName ? {meetPointName: tag.meetPointName} : {}),
+          ...(lat !== undefined && lng !== undefined
+            ? {lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6))}
+            : {}),
+          ...(gpsSource ? {gpsSource} : {}),
+        };
+        addedPhotos.push(nextPhoto);
       }
 
-      if ((lat === undefined || lng === undefined) && activeRoute?.path.length) {
-        const mid =
-          activeRoute.path[Math.floor(activeRoute.path.length * 0.5)] ??
-          activeRoute.path[0];
-        lat = mid.lat;
-        lng = mid.lng;
-      }
-
-      const nextPhoto: EventPhoto = {
-        id: `photo-${Date.now()}`,
-        dataUrl,
-        caption:
-          photoCaption.trim() ||
-          (tag.meetPointName
-            ? `${tag.meetPointName} group photo`
-            : `En-route GPS snap (${liveDistanceMi.toFixed(1)} mi)`),
-        takenAt: new Date().toISOString(),
-        photoType: tag.photoType,
-        ...(tag.meetPointId ? {meetPointId: tag.meetPointId} : {}),
-        ...(tag.meetPointName ? {meetPointName: tag.meetPointName} : {}),
-        ...(lat !== undefined && lng !== undefined
-          ? {lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5))}
-          : {}),
-      };
-
-      setTripPhotos((prev) => [...prev, nextPhoto].slice(0, 16));
+      setTripPhotos((prev) => [...prev, ...addedPhotos].slice(0, 16));
       setPhotoCaption('');
 
       const matchingUpcomingEvent =
@@ -925,7 +1160,7 @@ export function LiveRideTracker({
           ? events.find((ev) => ev.routeId === activeRoute?.id)
           : undefined);
 
-      let postedToEvent = false;
+      let postedCount = 0;
       if (
         sharePhotoToEvent &&
         matchingUpcomingEvent &&
@@ -934,46 +1169,58 @@ export function LiveRideTracker({
         navigator.onLine
       ) {
         try {
-          const res = isOwner
-            ? await ownerFetch(
-                `/api/events/${encodeURIComponent(matchingUpcomingEvent.id)}`,
-                {
-                  method: 'PATCH',
-                  headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({
-                    photos: [...(matchingUpcomingEvent.photos ?? []), nextPhoto],
-                  }),
-                }
-              )
-            : await fetch(
+          if (isOwner) {
+            const combined = [...(matchingUpcomingEvent.photos ?? []), ...addedPhotos].slice(
+              0,
+              16
+            );
+            const res = await ownerFetch(
+              `/api/events/${encodeURIComponent(matchingUpcomingEvent.id)}`,
+              {
+                method: 'PATCH',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({photos: combined}),
+              }
+            );
+            if (res.ok) {
+              const updatedEv = (await res.json()) as RideEvent;
+              await idbCache.saveEvent(updatedEv);
+              onEventUpdated?.(updatedEv);
+              postedCount = addedPhotos.length;
+            }
+          } else {
+            let latestEv = matchingUpcomingEvent;
+            for (const photo of addedPhotos) {
+              const res = await fetch(
                 `/api/events/${encodeURIComponent(matchingUpcomingEvent.id)}/photos`,
                 {
                   method: 'POST',
                   headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify(nextPhoto),
+                  body: JSON.stringify(photo),
                 }
               );
-          if (res.ok) {
-            const updatedEv = (await res.json()) as RideEvent;
-            await idbCache.saveEvent(updatedEv);
-            onEventUpdated?.(updatedEv);
-            postedToEvent = true;
+              if (res.ok) {
+                latestEv = (await res.json()) as RideEvent;
+                postedCount += 1;
+              }
+            }
+            if (postedCount > 0) {
+              await idbCache.saveEvent(latestEv);
+              onEventUpdated?.(latestEv);
+            }
           }
         } catch {
-          // Keep locally cached trip photo even if network upload fails
+          // Keep locally cached trip photos even if network upload fails
         }
       }
 
+      const methodSummary: string[] = [];
+      if (exifGpsCount > 0) methodSummary.push(`${exifGpsCount} from EXIF GPS`);
+      if (timelineMatchCount > 0) methodSummary.push(`${timelineMatchCount} matched by timestamp`);
       setPhotoStatusMsg(
-        `${
-          tag.meetPointName
-            ? `Saved group photo for ${tag.meetPointName}`
-            : `Saved en-route GPS photo${
-                nextPhoto.lat !== undefined && nextPhoto.lng !== undefined
-                  ? ` (${nextPhoto.lat.toFixed(4)}, ${nextPhoto.lng.toFixed(4)})`
-                  : ''
-              }`
-        }${postedToEvent ? ' · shared to Weekend Event Gallery.' : '.'}`
+        `Pinned ${addedPhotos.length} photo marker${addedPhotos.length === 1 ? '' : 's'} onto Google Map${
+          methodSummary.length > 0 ? ` (${methodSummary.join(', ')})` : ''
+        }${postedCount > 0 ? ` · synced ${postedCount} to Weekend Event.` : '.'}`
       );
     } catch (err) {
       setPhotoError(
@@ -1215,37 +1462,97 @@ export function LiveRideTracker({
     }
   };
 
-  const handleImportGpx = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Update Mobile Lock-Screen MediaSession ticker during Moving Mode
+  useEffect(() => {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      typeof MediaMetadata === 'undefined'
+    ) {
+      return;
+    }
+    if (trackingState !== 'active' && trackingState !== 'paused') {
+      navigator.mediaSession.playbackState = 'none';
+      return;
+    }
+    const hrLabel = liveHeartRateBpm ? `${liveHeartRateBpm} bpm` : `${currentSpeedMph.toFixed(1)} mph`;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: `Moving Mode · ${activeRoute?.name ?? 'Bay Area Ride'}`,
+      artist: `${liveDistanceMi.toFixed(2)} mi · +${liveElevationGainFt.toLocaleString()} ft · ${hrLabel}`,
+      album: 'Weekend Pulse Riding Mode',
+    });
+    navigator.mediaSession.playbackState =
+      trackingState === 'active' && !autoPaused ? 'playing' : 'paused';
+  }, [
+    trackingState,
+    autoPaused,
+    activeRoute?.name,
+    liveDistanceMi,
+    liveElevationGainFt,
+    liveHeartRateBpm,
+    currentSpeedMph,
+  ]);
+
+  const handleDownloadStructuredRecording = () => {
+    if (gpsPoints.length === 0 && biometricSamples.length === 0) return;
+    const recording = buildStructuredTripRecording({
+      activityType,
+      routeId: activeRoute?.id,
+      routeName: activeRoute?.name,
+      points: gpsPoints,
+      biometricSamples,
+      elapsedSec,
+    });
+    downloadStructuredTripRecording(
+      recording,
+      `${activeRoute?.id ?? 'moving-mode'}-${new Date().toISOString().slice(0, 10)}`
+    );
+    setBioStatusMsg(
+      `Downloaded structured recording JSON (${recording.points.length} GPS+HR samples).`
+    );
+  };
+
+  const handleImportStructuredTrip = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setGpsError(null);
     try {
-      const parsed = parseGpxText(await file.text());
+      const parsed = parseUploadedStructuredTrip(await file.text(), file.name);
       stopAllWatchers();
       setSourceType('gps');
       setTrackingState('paused');
       setGpsPoints(parsed.points);
       setElapsedSec(parsed.durationMin * 60);
-      setCurrentSpeedMph(
-        Number((parsed.distanceMi / Math.max(0.1, parsed.durationMin / 60)).toFixed(1))
-      );
+      rideStartedAtMsRef.current = null;
+      pausedTotalMsRef.current = 0;
+      pauseStartedAtMsRef.current = null;
+      setCurrentSpeedMph(parsed.avgSpeedMph);
+      if (parsed.activityType) {
+        setActivityType(parsed.activityType);
+      }
       const lastWithElev = [...parsed.points]
         .reverse()
         .find((pt) => pt.elevationM != null);
       if (lastWithElev?.elevationM != null) {
         setCurrentElevFt(Math.round(metersToFeet(lastWithElev.elevationM)));
       }
-      if (parsed.biometricSamples?.length) {
+      if (parsed.biometricSamples.length > 0) {
         setBiometricSamples(parsed.biometricSamples);
       }
       setElevSourceNote(
-        parsed.avgHeartRateBpm
-          ? `Imported GPX: ${parsed.name} · Avg ${parsed.avgHeartRateBpm} bpm`
-          : `Imported GPX: ${parsed.name}`
+        `Overlaid ${parsed.sourceFormat.toUpperCase()} on Google Map: ${parsed.name}${
+          parsed.avgHeartRateBpm ? ` · Avg ${parsed.avgHeartRateBpm} bpm` : ''
+        }`
       );
       setTripTitle(parsed.name);
     } catch (err) {
-      setGpsError(err instanceof Error ? err.message : 'Unable to parse GPX file.');
+      setGpsError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to parse uploaded recording (.json, .gpx, or .csv).'
+      );
     } finally {
       if (gpxInputRef.current) gpxInputRef.current.value = '';
     }
@@ -1254,7 +1561,10 @@ export function LiveRideTracker({
   const openFinishModal = () => {
     handlePause();
     setTripTitle(
-      tripTitle.trim() && gpsPoints.length > 0 && elevSourceNote.startsWith('Imported GPX:')
+      tripTitle.trim() &&
+        gpsPoints.length > 0 &&
+        (elevSourceNote.startsWith('Imported GPX:') ||
+          elevSourceNote.startsWith('Overlaid '))
         ? tripTitle
         : `${activeRoute?.name ?? 'Bay Area Route'} — ${activityType}`
     );
@@ -2058,19 +2368,24 @@ export function LiveRideTracker({
               </div>
             </div>
 
-            {/* Real-time Telemetry Cockpit */}
+            {/* Moving Mode (Riding Mode) Real-time Telemetry Cockpit */}
             <div className="rounded-xl border border-slate-200 bg-slate-900 text-white p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-amber-400">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-400">
+                  <Radio
+                    className={`w-3.5 h-3.5 ${
+                      trackingState === 'active' && !autoPaused ? 'animate-pulse text-emerald-400' : ''
+                    }`}
+                  />
                   {trackingState === 'active'
                     ? autoPaused
-                      ? 'AUTO-PAUSED (AT STOP)'
+                      ? 'MOVING MODE · AUTO-PAUSED'
                       : sourceType === 'gps'
-                        ? 'LIVE IPHONE GPS'
-                        : 'SIMULATED BAY AREA RIDE'
+                        ? 'MOVING MODE · BACKGROUND GPS'
+                        : 'SIMULATED MOVING MODE'
                     : trackingState === 'paused'
-                      ? 'RIDE PAUSED'
-                      : 'READY TO TRACK'}
+                      ? 'MOVING MODE · PAUSED'
+                      : 'MOVING MODE READY'}
                 </span>
                 <button
                   type="button"
@@ -2177,11 +2492,25 @@ export function LiveRideTracker({
                     {wakeLockActive && (
                       <span className="text-emerald-400">Screen Awake ·</span>
                     )}
+                    {backgroundSyncCount > 0 && (
+                      <span className="text-sky-400">Bg Sync {backgroundSyncCount}x ·</span>
+                    )}
                     <span>{gpsPoints.length} GPS pts</span>
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setMovingModeEnabled((v) => !v)}
+                    className={`min-h-[34px] rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                      movingModeEnabled
+                        ? 'bg-slate-800 text-sky-300 border border-sky-500/40'
+                        : 'bg-slate-800/50 text-slate-400 border border-slate-700'
+                    }`}
+                  >
+                    Bg Sync: {movingModeEnabled ? 'On' : 'Off'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2193,7 +2522,7 @@ export function LiveRideTracker({
                         return !v;
                       });
                     }}
-                    className={`min-h-[34px] rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    className={`min-h-[34px] rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
                       autoPauseEnabled
                         ? 'bg-slate-800 text-emerald-300 border border-emerald-500/40'
                         : 'bg-slate-800/50 text-slate-400 border border-slate-700'
@@ -2204,7 +2533,7 @@ export function LiveRideTracker({
                   <button
                     type="button"
                     onClick={toggleVoiceCues}
-                    className={`min-h-[34px] rounded-lg px-2.5 py-1 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                    className={`min-h-[34px] rounded-lg px-2 py-1 text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
                       voiceCuesEnabled
                         ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
                         : 'bg-slate-800/50 text-slate-400 border border-slate-700'
@@ -2215,7 +2544,7 @@ export function LiveRideTracker({
                     ) : (
                       <VolumeX className="w-3.5 h-3.5" />
                     )}
-                    Voice Splits: {voiceCuesEnabled ? 'On' : 'Off'}
+                    Voice: {voiceCuesEnabled ? 'On' : 'Off'}
                   </button>
                 </div>
               </div>
@@ -2380,7 +2709,7 @@ export function LiveRideTracker({
                 ref={tripPhotoInputRef}
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
-                capture="environment"
+                multiple
                 onChange={(e) => void handleTripPhotoSelected(e)}
                 className="hidden"
               />
@@ -2515,9 +2844,12 @@ export function LiveRideTracker({
                     className="min-h-[34px] rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Camera className="w-3.5 h-3.5 text-amber-600" />
-                    En-Route GPS Photo
+                    {capturingPhoto ? 'Reading EXIF GPS...' : 'Pin Photos (EXIF GPS)'}
                   </button>
                 </div>
+                <p className="text-[11px] text-slate-500">
+                  Pick one or multiple ride photos — embedded EXIF GPS or capture timestamps automatically pin photo marks onto Google Map.
+                </p>
                 {events.some(
                   (ev) =>
                     ev.routeId === activeRoute?.id &&
@@ -2543,7 +2875,7 @@ export function LiveRideTracker({
 
                 {tripPhotos.length > 0 && (
                   <div className="grid grid-cols-2 gap-2 pt-1">
-                    {tripPhotos.map((photo) => (
+                    {tripPhotos.map((photo, pIdx) => (
                       <div
                         key={photo.id}
                         className="relative overflow-hidden rounded-lg border border-slate-200 bg-slate-50"
@@ -2553,6 +2885,9 @@ export function LiveRideTracker({
                           alt={photo.caption || 'Trip photo'}
                           className="aspect-video w-full object-cover"
                         />
+                        <span className="absolute top-1.5 left-1.5 rounded bg-slate-900/80 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-white">
+                          P{pIdx + 1}
+                        </span>
                         <button
                           type="button"
                           onClick={() => handleRemoveTripPhoto(photo.id)}
@@ -2562,9 +2897,30 @@ export function LiveRideTracker({
                           <Trash2 className="w-3 h-3" />
                         </button>
                         <div className="p-1.5 space-y-0.5">
-                          <p className="text-[10px] font-mono font-semibold text-slate-800 truncate">
-                            {photo.meetPointName ?? 'En-Route GPS'}
-                          </p>
+                          <div className="flex items-center justify-between gap-1">
+                            <p className="text-[10px] font-mono font-semibold text-slate-800 truncate">
+                              {photo.meetPointName ?? 'En-Route Mark'}
+                            </p>
+                            {photo.gpsSource && (
+                              <span
+                                className={`text-[9px] font-mono font-semibold px-1 rounded ${
+                                  photo.gpsSource === 'exif-gps'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : photo.gpsSource === 'timeline'
+                                      ? 'bg-sky-100 text-sky-800'
+                                      : 'bg-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {photo.gpsSource === 'exif-gps'
+                                  ? 'EXIF'
+                                  : photo.gpsSource === 'timeline'
+                                    ? 'TIME'
+                                    : photo.gpsSource === 'meetpoint'
+                                      ? 'STOP'
+                                      : 'GPS'}
+                              </span>
+                            )}
+                          </div>
                           {photo.lat !== undefined && photo.lng !== undefined && (
                             <p className="text-[9px] font-mono text-slate-500">
                               {photo.lat.toFixed(4)}, {photo.lng.toFixed(4)}
@@ -2597,22 +2953,22 @@ export function LiveRideTracker({
               </div>
             )}
 
-            {/* Primary Ride Controls */}
+            {/* Primary Moving Mode & End-of-Trip Upload Controls */}
             <div className="space-y-2.5">
               {trackingState !== 'active' ? (
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={() => void handleStartGps()}
-                    className="min-h-[46px] rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors inline-flex items-center justify-center gap-2"
+                    className="min-h-[46px] rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors inline-flex items-center justify-center gap-1.5"
                   >
                     <Navigation className="w-4 h-4" />
-                    Start Live GPS
+                    Start Moving Mode
                   </button>
                   <button
                     type="button"
                     onClick={handleStartSimulation}
-                    className="min-h-[46px] rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2"
+                    className="min-h-[46px] rounded-xl bg-slate-900 px-3 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5"
                   >
                     <Compass className="w-4 h-4" />
                     Simulate Ride
@@ -2625,7 +2981,7 @@ export function LiveRideTracker({
                   className="w-full min-h-[46px] rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   <Pause className="w-4 h-4" />
-                  Pause Tracking
+                  Pause Moving Mode
                 </button>
               )}
 
@@ -2649,13 +3005,24 @@ export function LiveRideTracker({
                 </button>
               </div>
 
+              {(gpsPoints.length >= 2 || biometricSamples.length > 0) && (
+                <button
+                  type="button"
+                  onClick={handleDownloadStructuredRecording}
+                  className="w-full min-h-[40px] rounded-xl border border-emerald-300 bg-emerald-50/70 px-4 py-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 transition-colors inline-flex items-center justify-center gap-2"
+                >
+                  <FileJson className="w-3.5 h-3.5 text-emerald-700" />
+                  Download Structured Data (.json)
+                </button>
+              )}
+
               {trackingState !== 'active' && (
                 <div>
                   <input
                     ref={gpxInputRef}
                     type="file"
-                    accept=".gpx,application/gpx+xml"
-                    onChange={(e) => void handleImportGpx(e)}
+                    accept=".json,.gpx,.csv,application/json,application/gpx+xml,text/csv"
+                    onChange={(e) => void handleImportStructuredTrip(e)}
                     className="hidden"
                   />
                   <button
@@ -2664,7 +3031,7 @@ export function LiveRideTracker({
                     className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors inline-flex items-center justify-center gap-2"
                   >
                     <Upload className="w-3.5 h-3.5 text-amber-600" />
-                    Import GPX Track (Apple Watch / Garmin / Strava)
+                    Upload Recording to Google Map (.json / .gpx / .csv)
                   </button>
                 </div>
               )}

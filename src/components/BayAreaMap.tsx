@@ -447,6 +447,17 @@ function InteractiveGoogleMap({
       });
       livePoly.setMap(map);
       livePolylineRef.current = livePoly;
+
+      if (!followCurrentPosition) {
+        const bounds = new google.maps.LatLngBounds();
+        for (const pt of liveTrackPath) {
+          bounds.extend(pt);
+        }
+        for (const p of photoPins) {
+          bounds.extend({lat: p.lat, lng: p.lng});
+        }
+        map.fitBounds(bounds, 40);
+      }
     }
 
     return () => {
@@ -455,7 +466,7 @@ function InteractiveGoogleMap({
         livePolylineRef.current = null;
       }
     };
-  }, [map, liveTrackPath]);
+  }, [map, liveTrackPath, photoPins, followCurrentPosition]);
 
   // Follow live GPS position smoothly
   const curLat = currentPosition?.lat;
@@ -694,34 +705,74 @@ export function useGoogleRouteBuilder() {
           sampledVertices.push(rawPath[rawPath.length - 1]);
         }
 
-        const elevator = new elevationLib.ElevationService();
-        const elevResponse = await elevator.getElevationAlongPath({
-          path: sampledVertices,
-          samples: 96,
-        });
-
-        const results = elevResponse.results ?? [];
         let elevationGainFt = 0;
-        const elevationProfile: ElevationSample[] = results.map((res, idx) => {
-          const elevFt = Math.round(metersToFeet(res.elevation));
-          const distMi = Number(
-            ((idx / Math.max(1, results.length - 1)) * distanceMi).toFixed(2)
-          );
-          const lat = res.location?.lat() ?? sampledVertices[0].lat;
-          const lng = res.location?.lng() ?? sampledVertices[0].lng;
-          let gradePct = 0;
-          if (idx > 0) {
-            const prevFt = Math.round(metersToFeet(results[idx - 1].elevation));
-            const diff = elevFt - prevFt;
-            if (diff > 2.5) elevationGainFt += diff;
-            const segFt = Math.max(
-              100,
-              (distanceMi / Math.max(1, results.length - 1)) * 5280
+        let elevationProfile: ElevationSample[] = [];
+        try {
+          const elevator = new elevationLib.ElevationService();
+          const elevResponse = await elevator.getElevationAlongPath({
+            path: sampledVertices,
+            samples: 96,
+          });
+
+          const results = elevResponse.results ?? [];
+          elevationProfile = results.map((res, idx) => {
+            const elevFt = Math.round(metersToFeet(res.elevation));
+            const distMi = Number(
+              ((idx / Math.max(1, results.length - 1)) * distanceMi).toFixed(2)
             );
-            gradePct = Number(((diff / segFt) * 100).toFixed(1));
+            const lat = res.location?.lat() ?? sampledVertices[0].lat;
+            const lng = res.location?.lng() ?? sampledVertices[0].lng;
+            let gradePct = 0;
+            if (idx > 0) {
+              const prevFt = Math.round(metersToFeet(results[idx - 1].elevation));
+              const diff = elevFt - prevFt;
+              if (diff > 2.5) elevationGainFt += diff;
+              const segFt = Math.max(
+                100,
+                (distanceMi / Math.max(1, results.length - 1)) * 5280
+              );
+              gradePct = Number(((diff / segFt) * 100).toFixed(1));
+            }
+            return {distanceMi: distMi, elevationFt: elevFt, lat, lng, gradePct};
+          });
+        } catch (elevErr: unknown) {
+          const elevMsg = elevErr instanceof Error ? elevErr.message : String(elevErr);
+          if (
+            elevMsg.includes('OVER_QUERY_LIMIT') ||
+            elevMsg.includes('RESOURCE_EXHAUSTED') ||
+            elevMsg.includes('429')
+          ) {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
           }
-          return {distanceMi: distMi, elevationFt: elevFt, lat, lng, gradePct};
-        });
+          // Fall back cleanly without failing route calculation on REQUEST_DENIED
+          const {resolveElevation} = await import('../services/elevationService');
+          const sampledProfile: ElevationSample[] = [];
+          const pickStep = Math.max(1, Math.floor(sampledVertices.length / 24));
+          const demPts = sampledVertices.filter((_, idx) => idx % pickStep === 0);
+          for (let i = 0; i < demPts.length; i++) {
+            const pt = demPts[i];
+            const res = await resolveElevation({
+              latitude: pt.lat,
+              longitude: pt.lng,
+              gpsAltitudeM: null,
+              gpsAltitudeAccuracyM: null,
+              allowOnlineGoogleElevation: false,
+            });
+            const elevFt = res.elevationM !== null ? Math.round(res.elevationM * 3.28084) : 0;
+            if (i > 0 && sampledProfile[i - 1]) {
+              const diff = elevFt - sampledProfile[i - 1].elevationFt;
+              if (diff > 2.5) elevationGainFt += diff;
+            }
+            sampledProfile.push({
+              distanceMi: Number(((i / Math.max(1, demPts.length - 1)) * distanceMi).toFixed(2)),
+              elevationFt: elevFt,
+              lat: pt.lat,
+              lng: pt.lng,
+              gradePct: 0,
+            });
+          }
+          elevationProfile = sampledProfile;
+        }
 
         return {
           path: rawPath,

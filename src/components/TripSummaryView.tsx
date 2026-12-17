@@ -1,0 +1,1151 @@
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Edit3,
+  FileJson,
+  FileSpreadsheet,
+  Film,
+  FolderPlus,
+  Globe,
+  MapPin,
+  Music,
+  PackageCheck,
+  Trash2,
+  Upload,
+  Youtube,
+} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {resolveOptionalAddress} from '../services/geocodingService';
+import {
+  distanceUnitLabel,
+  formatDistance,
+  formatElapsedClock,
+  formatElevation,
+  formatSpeed,
+  speedUnitLabel,
+} from '../services/gpsFilter';
+import {idbCache} from '../services/indexedDb';
+import {importExternalMediaFiles} from '../services/mediaCaptureService';
+import {
+  downloadGpxForSession,
+  exportSessionsToZipArchive,
+} from '../services/syncArchiveService';
+import {
+  generateSessionMemoryVideo,
+  type GeneratedVideoResult,
+} from '../services/videoGenerator';
+import {
+  getYouTubeAccessToken,
+  getYouTubeUserInfo,
+  isYouTubeAuthConfigured,
+  signInForYouTube,
+  signOutYouTube,
+  uploadVideoToYouTube,
+} from '../services/youtubeAuth';
+import type {ElevationSample} from '../types/cycling';
+import type {
+  GpsPointRecord,
+  MediaRecord,
+  SpeedUnit,
+  TrackingSession,
+  VideoExportConfig,
+} from '../types/tracking';
+import {ElevationProfileChart} from './ElevationProfileChart';
+import {OfflineTrailMap} from './OfflineTrailMap';
+
+interface TripSummaryViewProps {
+  sessionId: string;
+  speedUnit: SpeedUnit;
+  onBack: () => void;
+  onSessionUpdated: (updated: TrackingSession) => void;
+}
+
+export function TripSummaryView({
+  sessionId,
+  speedUnit,
+  onBack,
+  onSessionUpdated,
+}: TripSummaryViewProps) {
+  const [session, setSession] = useState<TrackingSession | null>(null);
+  const [points, setPoints] = useState<GpsPointRecord[]>([]);
+  const [mediaList, setMediaList] = useState<MediaRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [highlightCoord, setHighlightCoord] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
+  const [showGpsTable, setShowGpsTable] = useState(false);
+  const [addressBusy, setAddressBusy] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Media object URLs keyed by media ID
+  const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const addMediaInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Customizable Video Studio State
+  const [videoConfig, setVideoConfig] = useState<VideoExportConfig>({
+    durationSec: 20,
+    aspectRatio: '16:9',
+    mapStyle: 'dark-topo',
+    showStatsOverlay: true,
+    showDateTitleOverlay: true,
+    photoHoldSec: 3,
+    includeSoundtrack: true,
+    audioFile: null,
+    preferMp4: true,
+  });
+  const [generatingVideo, setGeneratingVideo] = useState(false);
+  const [videoProgress, setVideoProgress] = useState(0);
+  const [generatedVideo, setGeneratedVideo] =
+    useState<GeneratedVideoResult | null>(null);
+  const [generatedVideoUrl, setGeneratedVideoUrl] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
+
+  // YouTube Publishing State
+  const [ytUser, setYtUser] = useState(getYouTubeUserInfo());
+  const [ytToken, setYtToken] = useState(getYouTubeAccessToken());
+  const [ytTitle, setYtTitle] = useState('');
+  const [ytDesc, setYtDesc] = useState('');
+  const [ytTagsText, setYtTagsText] = useState('Weekend Pulse, GPS Activity, Outdoor');
+  const [ytPrivacy, setYtPrivacy] = useState<'unlisted' | 'public' | 'private'>('unlisted');
+  const [ytThumbFile, setYtThumbFile] = useState<File | null>(null);
+  const [ytUploading, setYtUploading] = useState(false);
+  const [ytConfirmOpen, setYtConfirmOpen] = useState(false);
+  const [ytProgress, setYtProgress] = useState(0);
+  const [ytError, setYtError] = useState<string | null>(null);
+
+  const loadSessionBundle = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [s, pts, media] = await Promise.all([
+        idbCache.getTrackingSession(sessionId),
+        idbCache.getGpsPointsForSession(sessionId),
+        idbCache.getMediaForSession(sessionId),
+      ]);
+      setSession(s);
+      setPoints(pts);
+      setMediaList(media);
+      if (s) {
+        setDraftTitle(s.title);
+        setYtTitle(s.title);
+        setYtDesc(
+          `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
+            speedUnit
+          )} in ${formatElapsedClock(s.totalDurationSec)} (Avg ${formatSpeed(
+            s.averageSpeedMps,
+            speedUnit
+          )} ${speedUnitLabel(speedUnit)})`
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [sessionId, speedUnit]);
+
+  useEffect(() => {
+    void loadSessionBundle();
+  }, [loadSessionBundle]);
+
+  // Create and cleanly revoke ObjectURLs for session media items
+  useEffect(() => {
+    const nextUrls: Record<string, string> = {};
+    for (const item of mediaList) {
+      nextUrls[item.id] = URL.createObjectURL(item.blob);
+    }
+    setMediaUrls(nextUrls);
+    return () => {
+      Object.values(nextUrls).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [mediaList]);
+
+  useEffect(() => {
+    return () => {
+      if (generatedVideoUrl) {
+        URL.revokeObjectURL(generatedVideoUrl);
+      }
+    };
+  }, [generatedVideoUrl]);
+
+  const elevationSamples: ElevationSample[] = useMemo(() => {
+    if (points.length < 2) return [];
+    const totalM = Math.max(1, session?.totalDistanceM ?? 1);
+    const out: ElevationSample[] = [];
+    let accDistM = 0;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (i > 0) {
+        const prev = points[i - 1];
+        const dx = Math.hypot(
+          (pt.latitude - prev.latitude) * 111_111,
+          (pt.longitude - prev.longitude) * 88_000
+        );
+        accDistM += dx;
+      }
+      if (pt.altitude !== null && Number.isFinite(pt.altitude)) {
+        const distMi =
+          speedUnit === 'mph'
+            ? Number(((accDistM / 1609.344) || (i / (points.length - 1)) * (totalM / 1609.344)).toFixed(2))
+            : Number(((accDistM / 1000) || (i / (points.length - 1)) * (totalM / 1000)).toFixed(2));
+        const elevDisplay =
+          speedUnit === 'mph'
+            ? Math.round(pt.altitude * 3.28084)
+            : Math.round(pt.altitude);
+        out.push({
+          distanceMi: distMi,
+          elevationFt: elevDisplay,
+          lat: pt.latitude,
+          lng: pt.longitude,
+          gradePct: 0,
+        });
+      }
+    }
+    return out;
+  }, [points, session?.totalDistanceM, speedUnit]);
+
+  const handleSaveTitle = async () => {
+    if (!session) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed) return;
+    const updated: TrackingSession = {
+      ...session,
+      title: trimmed,
+      lastUpdated: Date.now(),
+    };
+    await idbCache.saveTrackingSession(updated);
+    setSession(updated);
+    setYtTitle(trimmed);
+    setEditingTitle(false);
+    onSessionUpdated(updated);
+  };
+
+  const handleLookupAddresses = async () => {
+    if (!session) return;
+    setAddressBusy(true);
+    try {
+      const [startAddr, endAddr] = await Promise.all([
+        session.startCoordinates
+          ? resolveOptionalAddress(
+              session.startCoordinates.latitude,
+              session.startCoordinates.longitude,
+              true
+            )
+          : Promise.resolve(undefined),
+        session.endCoordinates
+          ? resolveOptionalAddress(
+              session.endCoordinates.latitude,
+              session.endCoordinates.longitude,
+              true
+            )
+          : Promise.resolve(undefined),
+      ]);
+      const updated: TrackingSession = {
+        ...session,
+        startAddress: startAddr ?? session.startAddress,
+        endAddress: endAddr ?? session.endAddress,
+        lastUpdated: Date.now(),
+      };
+      await idbCache.saveTrackingSession(updated);
+      setSession(updated);
+      onSessionUpdated(updated);
+      setStatusNotice(
+        startAddr || endAddr
+          ? 'Addresses resolved and saved locally.'
+          : 'Reverse geocoding unavailable right now; GPS coordinates remain saved.'
+      );
+      window.setTimeout(() => setStatusNotice(null), 3500);
+    } finally {
+      setAddressBusy(false);
+    }
+  };
+
+  const handleAddExternalMedia = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !session) return;
+    const saved = await importExternalMediaFiles({
+      files: Array.from(files),
+      trackingId: session.id,
+      fallbackLat: session.startCoordinates?.latitude ?? null,
+      fallbackLng: session.startCoordinates?.longitude ?? null,
+    });
+    if (saved.length > 0) {
+      setMediaList((prev) => [...prev, ...saved]);
+      setStatusNotice(`Added ${saved.length} photo/video file(s) to this trip.`);
+      window.setTimeout(() => setStatusNotice(null), 3000);
+    }
+  };
+
+  const handleDeleteMedia = async (mediaId: string) => {
+    await idbCache.deleteMediaRecord(mediaId);
+    setMediaList((prev) => prev.filter((m) => m.id !== mediaId));
+  };
+
+  const handleExportZip = async () => {
+    if (!session) return;
+    const res = await exportSessionsToZipArchive([session.id]);
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatusNotice(`Exported portable ZIP (${res.totalFiles} files with SHA-256 manifest).`);
+    window.setTimeout(() => setStatusNotice(null), 3500);
+  };
+
+  const handleExportJson = () => {
+    if (!session) return;
+    const payload = JSON.stringify({session, points}, null, 2);
+    const blob = new Blob([payload], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${session.id}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleGenerateVideo = async () => {
+    if (!session || generatingVideo) return;
+    setGeneratingVideo(true);
+    setVideoProgress(0);
+    setVideoError(null);
+    try {
+      const result = await generateSessionMemoryVideo(
+        session,
+        points,
+        mediaList,
+        videoConfig,
+        speedUnit,
+        setVideoProgress
+      );
+      if (generatedVideoUrl) {
+        URL.revokeObjectURL(generatedVideoUrl);
+      }
+      const nextUrl = URL.createObjectURL(result.blob);
+      setGeneratedVideo(result);
+      setGeneratedVideoUrl(nextUrl);
+    } catch (err) {
+      setVideoError(
+        err instanceof Error ? err.message : 'Failed generating trip memory video.'
+      );
+    } finally {
+      setGeneratingVideo(false);
+    }
+  };
+
+  const handleDownloadGeneratedVideo = () => {
+    if (!generatedVideo || !generatedVideoUrl || !session) return;
+    const ext = generatedVideo.isMp4 ? 'mp4' : 'webm';
+    const a = document.createElement('a');
+    a.href = generatedVideoUrl;
+    a.download = `${session.id}-memory.${ext}`;
+    a.click();
+  };
+
+  const handleYouTubeSignIn = async () => {
+    setYtError(null);
+    try {
+      const res = await signInForYouTube();
+      setYtToken(res.accessToken);
+      setYtUser({
+        email: res.user.email,
+        displayName: res.user.displayName,
+      });
+    } catch (err) {
+      setYtError(err instanceof Error ? err.message : 'YouTube sign-in failed.');
+    }
+  };
+
+  const handleYouTubeUpload = async () => {
+    if (!session || !generatedVideo || !ytToken) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setYtError('You are offline. Reconnect to upload or download the video locally below.');
+      return;
+    }
+    setYtUploading(true);
+    setYtProgress(0);
+    setYtError(null);
+    try {
+      const tags = ytTagsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const uploaded = await uploadVideoToYouTube({
+        accessToken: ytToken,
+        videoBlob: generatedVideo.blob,
+        title: ytTitle || session.title,
+        description: ytDesc || session.title,
+        privacyStatus: ytPrivacy,
+        tags,
+        thumbnailBlob: ytThumbFile,
+        onProgress: setYtProgress,
+      });
+      const updated: TrackingSession = {
+        ...session,
+        youtubeUrl: uploaded.youtubeUrl,
+        youtubeVideoId: uploaded.videoId,
+        youtubeTitle: uploaded.title,
+        lastUpdated: Date.now(),
+      };
+      await idbCache.saveTrackingSession(updated);
+      setSession(updated);
+      setYtConfirmOpen(false);
+      onSessionUpdated(updated);
+    } catch (err) {
+      setYtError(err instanceof Error ? err.message : 'YouTube upload failed.');
+    } finally {
+      setYtUploading(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+        Loading trip telemetry from IndexedDB...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center space-y-3">
+        <p className="text-sm text-slate-600">Trip session could not be found.</p>
+        <button
+          type="button"
+          onClick={onBack}
+          className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold"
+        >
+          Back to Trips
+        </button>
+      </div>
+    );
+  }
+
+  const hasElevSamples = elevationSamples.length >= 2;
+
+  return (
+    <div className="space-y-5">
+      {/* Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-2"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          All Trips
+        </button>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExportZip()}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
+          >
+            <PackageCheck className="w-3.5 h-3.5 text-amber-400" />
+            Export ZIP (Phone → Laptop)
+          </button>
+          <button
+            type="button"
+            onClick={() => downloadGpxForSession(session, points)}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+            GPX
+          </button>
+          <button
+            type="button"
+            onClick={handleExportJson}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <FileJson className="w-3.5 h-3.5 text-sky-600" />
+            JSON
+          </button>
+        </div>
+      </div>
+
+      {statusNotice && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
+          {statusNotice}
+        </div>
+      )}
+
+      {/* Header & Rename Card */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex-1 min-w-[220px]">
+            <p className="text-xs font-mono text-slate-500">
+              {new Date(session.startTime).toLocaleString()} · {session.status}
+              {session.maxDurationReached ? ' · 3h Ceiling Reached' : ''}
+            </p>
+            {editingTitle ? (
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="text"
+                  value={draftTitle}
+                  onChange={(e) => setDraftTitle(e.target.value)}
+                  maxLength={80}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 px-3 text-base font-bold text-slate-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveTitle()}
+                  className="min-h-[44px] px-4 rounded-xl bg-emerald-600 text-white text-sm font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Check className="w-4 h-4" /> Save
+                </button>
+              </div>
+            ) : (
+              <div className="mt-1 flex items-center gap-2.5">
+                <h1 className="text-2xl font-bold text-slate-900">{session.title}</h1>
+                <button
+                  type="button"
+                  onClick={() => setEditingTitle(true)}
+                  className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  aria-label="Rename trip"
+                >
+                  <Edit3 className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Summary Stats Grid */}
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Distance</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {formatDistance(session.totalDistanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Duration</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {formatElapsedClock(session.totalDurationSec)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Avg Speed</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {formatSpeed(session.averageSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Max Speed</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {formatSpeed(session.maximumSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Elev Gain</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {session.elevationSource === 'unavailable' && session.elevationGainM === 0
+                ? 'Unavailable'
+                : `+${formatElevation(session.elevationGainM, speedUnit)}`}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Elev Loss</div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {session.elevationSource === 'unavailable' && session.elevationLossM === 0
+                ? 'Unavailable'
+                : `-${formatElevation(session.elevationLossM, speedUnit)}`}
+            </div>
+          </div>
+        </div>
+
+        {/* Authoritative Coordinates + Optional Reverse Geocoded Addresses */}
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs border-t border-slate-100 pt-3">
+          <div className="flex items-start gap-2">
+            <MapPin className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-slate-800">Start:</span>{' '}
+              <span className="font-mono text-slate-600">
+                {session.startCoordinates
+                  ? `${session.startCoordinates.latitude.toFixed(5)}, ${session.startCoordinates.longitude.toFixed(5)}`
+                  : 'No start GPS fix'}
+              </span>
+              {session.startAddress && (
+                <div className="text-slate-600 mt-0.5">{session.startAddress}</div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <MapPin className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold text-slate-800">End:</span>{' '}
+                <span className="font-mono text-slate-600">
+                  {session.endCoordinates
+                    ? `${session.endCoordinates.latitude.toFixed(5)}, ${session.endCoordinates.longitude.toFixed(5)}`
+                    : 'No end GPS fix'}
+                </span>
+                {session.endAddress && (
+                  <div className="text-slate-600 mt-0.5">{session.endAddress}</div>
+                )}
+              </div>
+            </div>
+            {(session.startCoordinates || session.endCoordinates) && (
+              <button
+                type="button"
+                disabled={addressBusy}
+                onClick={() => void handleLookupAddresses()}
+                className="shrink-0 px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+              >
+                <Globe className="w-3 h-3" />
+                {addressBusy ? 'Looking up...' : 'Lookup Addresses'}
+              </button>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Map + Elevation Chart */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-7">
+          <OfflineTrailMap
+            points={points}
+            mediaList={mediaList}
+            highlightCoord={highlightCoord}
+            heightClassName="h-72 sm:h-80"
+          />
+        </div>
+        <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col justify-between">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">Elevation Profile</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Source: {session.elevationSource}
+            </p>
+          </div>
+          {hasElevSamples ? (
+            <div className="mt-3">
+              <ElevationProfileChart
+                samples={elevationSamples}
+                height={220}
+                onHoverSample={(sample) =>
+                  setHighlightCoord(
+                    sample?.lat !== undefined && sample?.lng !== undefined
+                      ? {lat: sample.lat, lng: sample.lng}
+                      : null
+                  )
+                }
+              />
+            </div>
+          ) : (
+            <div className="my-auto py-12 text-center text-sm text-slate-500">
+              Elevation unavailable for this session
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Session Photos & Videos */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 className="text-base font-bold text-slate-900">
+            Trip Media ({mediaList.length})
+          </h2>
+          <button
+            type="button"
+            onClick={() => addMediaInputRef.current?.click()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <FolderPlus className="w-4 h-4 text-amber-600" />
+            Add Photos / Videos
+          </button>
+          <input
+            ref={addMediaInputRef}
+            type="file"
+            accept="image/*,video/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              void handleAddExternalMedia(e.target.files);
+              e.currentTarget.value = '';
+            }}
+          />
+        </div>
+
+        {mediaList.length === 0 ? (
+          <p className="text-sm text-slate-500 py-4">
+            No photos or videos attached yet. Capture live during tracking or add external media above.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {mediaList.map((m) => {
+              const url = mediaUrls[m.id];
+              return (
+                <div
+                  key={m.id}
+                  className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50"
+                >
+                  {url &&
+                    (m.mediaType === 'video' ? (
+                      <video
+                        src={url}
+                        controls
+                        playsInline
+                        className="w-full h-44 object-cover bg-black"
+                      />
+                    ) : (
+                      <img
+                        src={url}
+                        alt={m.caption || 'Trip photo'}
+                        className="w-full h-44 object-cover bg-slate-200"
+                      />
+                    ))}
+                  <div className="p-2.5 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 truncate">
+                        {m.mediaType === 'video' ? 'Video Clip' : 'Photo'}{' '}
+                        {m.durationSec ? `(${m.durationSec}s)` : ''}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate">
+                        {new Date(m.timestamp).toLocaleTimeString()}
+                        {m.latitude !== null && m.longitude !== null
+                          ? ` · ${m.latitude.toFixed(4)}, ${m.longitude.toFixed(4)}`
+                          : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteMedia(m.id)}
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"
+                      aria-label="Remove media"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Customizable Video Memory Studio */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+            <Film className="w-5 h-5 text-amber-600" />
+            Trip Memory Video Studio
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Render an animated GPS route + photo/video reel completely offline inside your browser.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Aspect Ratio</span>
+            <select
+              value={videoConfig.aspectRatio}
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  aspectRatio: e.target.value as VideoExportConfig['aspectRatio'],
+                }))
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value="16:9">16:9 Landscape (YouTube / Desktop)</option>
+              <option value="9:16">9:16 Portrait (Reels / Shorts)</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Video Length</span>
+            <select
+              value={videoConfig.durationSec}
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  durationSec: Number(e.target.value) as VideoExportConfig['durationSec'],
+                }))
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value={12}>12 seconds</option>
+              <option value={20}>20 seconds</option>
+              <option value={30}>30 seconds</option>
+              <option value={45}>45 seconds</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Map Theme</span>
+            <select
+              value={videoConfig.mapStyle}
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  mapStyle: e.target.value as VideoExportConfig['mapStyle'],
+                }))
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value="dark-topo">Dark Topo Amber</option>
+              <option value="midnight-slate">Midnight Slate Cyan</option>
+              <option value="light-trail">Daylight Clean</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Media Slide Hold</span>
+            <select
+              value={videoConfig.photoHoldSec}
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  photoHoldSec: Number(e.target.value) as VideoExportConfig['photoHoldSec'],
+                }))
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value={2}>2s per finale slide</option>
+              <option value={3}>3s per finale slide</option>
+              <option value={4}>4s per finale slide</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={videoConfig.showStatsOverlay}
+              onChange={(e) =>
+                setVideoConfig((c) => ({...c, showStatsOverlay: e.target.checked}))
+              }
+            />
+            Show Stats Overlay
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={videoConfig.showDateTitleOverlay}
+              onChange={(e) =>
+                setVideoConfig((c) => ({...c, showDateTitleOverlay: e.target.checked}))
+              }
+            />
+            Show Date &amp; Title
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={videoConfig.includeSoundtrack}
+              onChange={(e) =>
+                setVideoConfig((c) => ({...c, includeSoundtrack: e.target.checked}))
+              }
+            />
+            Include Audio Track
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <Music className="w-3.5 h-3.5 text-slate-500" />
+            <span>Custom MP3:</span>
+            <input
+              type="file"
+              accept="audio/mpeg,audio/mp3,audio/*"
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  audioFile: e.target.files?.[0] ?? null,
+                  includeSoundtrack: true,
+                }))
+              }
+              className="text-[11px]"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={generatingVideo}
+            onClick={() => void handleGenerateVideo()}
+            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
+          >
+            <Film className="w-4 h-4" />
+            {generatingVideo
+              ? `Rendering Video (${videoProgress}%)...`
+              : 'GENERATE VIDEO'}
+          </button>
+
+          {generatedVideo && generatedVideoUrl && (
+            <button
+              type="button"
+              onClick={handleDownloadGeneratedVideo}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
+            >
+              <Download className="w-4 h-4 text-emerald-600" />
+              Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
+            </button>
+          )}
+        </div>
+
+        {videoError && (
+          <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
+            {videoError}
+          </p>
+        )}
+
+        {generatedVideoUrl && generatedVideo && (
+          <div className="space-y-2 pt-2">
+            <video
+              src={generatedVideoUrl}
+              controls
+              playsInline
+              className="w-full max-h-[420px] rounded-xl bg-black"
+            />
+            <p className="text-[11px] text-slate-500">
+              Encoded format: {generatedVideo.mimeType} ·{' '}
+              {(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB
+              {!generatedVideo.isMp4
+                ? ' (MP4 MediaRecorder unavailable in this browser; WebM fallback produced automatically.)'
+                : ''}
+            </p>
+          </div>
+        )}
+      </section>
+
+      {/* Optional YouTube Publishing Panel */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Youtube className="w-5 h-5 text-rose-600" />
+              Publish to YouTube (Optional)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Offline trips never touch YouTube until you generate a video and click Publish.
+            </p>
+          </div>
+
+          {isYouTubeAuthConfigured() && (
+            <div>
+              {ytToken && ytUser ? (
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="text-slate-700 font-medium">
+                    Signed in: {ytUser.email || ytUser.displayName}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void signOutYouTube();
+                      setYtToken(null);
+                      setYtUser(null);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50"
+                  >
+                    Sign Out
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleYouTubeSignIn()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                >
+                  Connect Google / YouTube
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {session.youtubeUrl && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+            <span>Published to YouTube:</span>
+            <a
+              href={session.youtubeUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono font-semibold text-emerald-800 underline"
+            >
+              {session.youtubeUrl}
+            </a>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">YouTube Title</span>
+            <input
+              type="text"
+              value={ytTitle}
+              onChange={(e) => setYtTitle(e.target.value)}
+              maxLength={100}
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Visibility</span>
+            <select
+              value={ytPrivacy}
+              onChange={(e) =>
+                setYtPrivacy(e.target.value as 'unlisted' | 'public' | 'private')
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 bg-white text-slate-900"
+            >
+              <option value="unlisted">Unlisted (link only)</option>
+              <option value="private">Private</option>
+              <option value="public">Public</option>
+            </select>
+          </label>
+          <label className="block space-y-1 sm:col-span-2">
+            <span className="font-semibold text-slate-700">Description</span>
+            <textarea
+              rows={2}
+              value={ytDesc}
+              onChange={(e) => setYtDesc(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Tags (comma-separated)</span>
+            <input
+              type="text"
+              value={ytTagsText}
+              onChange={(e) => setYtTagsText(e.target.value)}
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Optional Thumbnail Image</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg"
+              onChange={(e) => setYtThumbFile(e.target.files?.[0] ?? null)}
+              className="w-full text-[11px] pt-1.5"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {isYouTubeAuthConfigured() ? (
+            ytConfirmOpen ? (
+              <div className="w-full rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs space-y-2.5">
+                <div className="font-bold text-slate-900">
+                  Confirm YouTube Upload
+                </div>
+                <p className="text-slate-700">
+                  Title: <strong>{ytTitle || session.title}</strong> · Visibility:{' '}
+                  <strong>{ytPrivacy}</strong> · Size:{' '}
+                  <strong>
+                    {generatedVideo
+                      ? `${(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB`
+                      : '—'}
+                  </strong>
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={ytUploading}
+                    onClick={() => void handleYouTubeUpload()}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {ytUploading
+                      ? `Uploading (${ytProgress}%)...`
+                      : 'Confirm & Publish Now'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ytUploading}
+                    onClick={() => setYtConfirmOpen(false)}
+                    className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={!generatedVideo || !ytToken || ytUploading}
+                onClick={() => setYtConfirmOpen(true)}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2"
+              >
+                <Upload className="w-4 h-4" />
+                {generatedVideo
+                  ? 'Review & Publish to YouTube'
+                  : 'Generate Video Above First'}
+              </button>
+            )
+          ) : (
+            <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+              YouTube OAuth keys are not configured for direct browser upload. Generate &amp; download the video file above and upload manually to YouTube anytime.
+            </div>
+          )}
+        </div>
+
+        {ytError && (
+          <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
+            {ytError}
+          </p>
+        )}
+      </section>
+
+      {/* Expandable GPS Points Inspector */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setShowGpsTable((v) => !v)}
+          className="w-full flex items-center justify-between text-sm font-bold text-slate-900"
+        >
+          <span>GPS Points Data ({points.length} stored fixes)</span>
+          {showGpsTable ? (
+            <ChevronUp className="w-4 h-4 text-slate-500" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-500" />
+          )}
+        </button>
+
+        {showGpsTable && (
+          <div className="mt-3 overflow-x-auto max-h-72 border-t border-slate-100 pt-2">
+            <table className="w-full text-left text-xs font-mono tabular-nums">
+              <thead className="text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="py-1.5 pr-3">#</th>
+                  <th className="py-1.5 pr-3">Time</th>
+                  <th className="py-1.5 pr-3">Coordinates</th>
+                  <th className="py-1.5 pr-3">Acc</th>
+                  <th className="py-1.5 pr-3">Elev</th>
+                  <th className="py-1.5">Speed</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-slate-800">
+                {points.slice(0, 250).map((pt, idx) => (
+                  <tr key={pt.id}>
+                    <td className="py-1 pr-3 text-slate-400">{idx + 1}</td>
+                    <td className="py-1 pr-3">
+                      {new Date(pt.timestamp).toLocaleTimeString()}
+                    </td>
+                    <td className="py-1 pr-3">
+                      {pt.latitude.toFixed(5)}, {pt.longitude.toFixed(5)}
+                    </td>
+                    <td className="py-1 pr-3">±{Math.round(pt.accuracy)}m</td>
+                    <td className="py-1 pr-3">
+                      {pt.altitude !== null ? formatElevation(pt.altitude, speedUnit) : '—'}
+                    </td>
+                    <td className="py-1">
+                      {pt.speed !== null
+                        ? `${formatSpeed(pt.speed, speedUnit)} ${speedUnitLabel(speedUnit)}`
+                        : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

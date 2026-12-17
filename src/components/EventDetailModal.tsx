@@ -9,6 +9,7 @@ import {
   ImageDown,
   Link2,
   MapPin,
+  Music,
   Pencil,
   Play,
   Share2,
@@ -24,10 +25,15 @@ import type {
   BayAreaRegion,
   EventPhoto,
   ExternalPhotoLink,
+  LatLngPoint,
   OwnerProfile,
   RideEvent,
 } from '../types/cycling';
 import {downloadEventPdf} from '../services/eventPdf';
+import {
+  extractExifFromPhotoFile,
+  matchPhotoTimestampToTrack,
+} from '../services/exifGps';
 import {
   downloadEventGpx,
   downloadEventJson,
@@ -35,6 +41,7 @@ import {
   parseHealthCsvText,
 } from '../services/geoUtils';
 import {idbCache} from '../services/indexedDb';
+import {parseUploadedStructuredTrip} from '../services/tripRecording';
 import {downloadEventSummaryPng, generateEventRecapVideo} from '../services/videoGenerator';
 import {isLikelyOfflineError} from '../services/offlineSync';
 import {
@@ -170,8 +177,13 @@ export function EventDetailModal({
   );
 
   const csvAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const trackOverlayInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const [attachingCsv, setAttachingCsv] = useState(false);
+  const [attachingTrack, setAttachingTrack] = useState(false);
+  const [recapAudioFile, setRecapAudioFile] = useState<File | null>(null);
+  const [includeSoundtrack, setIncludeSoundtrack] = useState(true);
   const [photoCaption, setPhotoCaption] = useState('');
   const [photoUploadedBy, setPhotoUploadedBy] = useState('');
   const [selectedPhotoTag, setSelectedPhotoTag] = useState<string>('enroute');
@@ -264,7 +276,11 @@ export function EventDetailModal({
     setIsGenerating(true);
     setGenProgress(0);
     try {
-      const result = await generateEventRecapVideo(event, setGenProgress);
+      const result = await generateEventRecapVideo(event, setGenProgress, {
+        audioFile: recapAudioFile,
+        includeSoundtrack,
+        preferMp4: true,
+      });
       await idbCache.saveVideo({
         eventId: event.id,
         blob: result.blob,
@@ -277,7 +293,11 @@ export function EventDetailModal({
       setVideoBlob(result.blob);
       setVideoMime(result.mimeType);
       setVideoUrl(nextUrl);
-      setStatusMessage('Recap video generated and cached in IndexedDB.');
+      setStatusMessage(
+        `Trip memory video rendered (${result.mimeType.includes('mp4') ? 'MP4' : 'WebM'}${
+          result.hasAudio ? ' with synchronized audio' : ''
+        }) and cached in IndexedDB.`
+      );
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to generate recap video.'
@@ -575,96 +595,232 @@ export function EventDetailModal({
     }
   };
 
-  const handleAddMemoryPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOverlayStructuredTrack = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if ((event.photos?.length ?? 0) >= 16) {
-      setErrorMessage('Maximum 16 photos per weekend event.');
-      return;
-    }
-    setUploadingPhoto(true);
+    setAttachingTrack(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const dataUrl = await resizeImageToDataUrl(file);
+      const parsed = parseUploadedStructuredTrip(await file.text(), file.name);
+      const combinedBios = [
+        ...(event.biometricSamples ?? []),
+        ...parsed.biometricSamples,
+      ].slice(0, 160);
+      const payload: Record<string, unknown> = {
+        path: parsed.points.map((p) => ({lat: p.lat, lng: p.lng})),
+        elevationProfile: parsed.elevationProfile,
+        distanceMi: Math.max(0.2, parsed.distanceMi),
+        elevationGainFt: parsed.elevationGainFt,
+        durationMin: parsed.durationMin,
+        ...(parsed.avgSpeedMph > 0 ? {avgSpeedMph: parsed.avgSpeedMph} : {}),
+        ...(combinedBios.length > 0 ? {biometricSamples: combinedBios} : {}),
+        ...(parsed.avgHeartRateBpm !== undefined
+          ? {avgHeartRateBpm: parsed.avgHeartRateBpm}
+          : {}),
+        ...(parsed.maxHeartRateBpm !== undefined
+          ? {maxHeartRateBpm: parsed.maxHeartRateBpm}
+          : {}),
+      };
+      const res = await ownerFetch(`/api/events/${encodeURIComponent(event.id)}`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      const updated = (await res.json()) as RideEvent & {error?: string};
+      if (!res.ok) {
+        throw new Error(updated.error ?? 'Failed to overlay uploaded recording.');
+      }
+      await idbCache.saveEvent(updated);
+      onEventUpdated(updated);
+      setStatusMessage(
+        `Overlaid ${parsed.sourceFormat.toUpperCase()} trip (${parsed.distanceMi} mi · +${parsed.elevationGainFt.toLocaleString()} ft${
+          parsed.avgHeartRateBpm ? ` · Avg ${parsed.avgHeartRateBpm} bpm` : ''
+        }) onto Google Map.`
+      );
+    } catch (err) {
+      if (err instanceof OwnerAuthRequiredError) {
+        onRequireOwnerAuth();
+      } else {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Unable to overlay recorded file (.json / .gpx / .csv).'
+        );
+      }
+    } finally {
+      setAttachingTrack(false);
+    }
+  };
+
+  const handleAddMemoryPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (fileList.length === 0) return;
+
+    const currentCount = event.photos?.length ?? 0;
+    const remainingSlots = Math.max(0, 16 - currentCount);
+    if (remainingSlots === 0) {
+      setErrorMessage('Maximum 16 photos per weekend event.');
+      return;
+    }
+
+    const files = fileList.slice(0, remainingSlots);
+    setUploadingPhoto(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
       const matchedMp =
         selectedPhotoTag !== 'enroute'
           ? event.meetPoints?.find((mp) => mp.id === selectedPhotoTag)
           : undefined;
 
-      let photoLat: number | undefined = matchedMp?.lat;
-      let photoLng: number | undefined = matchedMp?.lng;
+      // Reconstruct approximate timeline from event date/startTime + durationMin for timeline-matching fallback
+      const startMs = Date.parse(`${event.date}T08:00:00`) || Date.now();
+      const durationMs = Math.max(15, event.durationMin) * 60_000;
+      const syntheticTimedTrack: LatLngPoint[] = event.path.map((pt, idx) => ({
+        lat: pt.lat,
+        lng: pt.lng,
+        timestamp: Math.round(
+          startMs +
+            (event.path.length > 1 ? idx / (event.path.length - 1) : 0) * durationMs
+        ),
+      }));
 
-      if (
-        (photoLat === undefined || photoLng === undefined) &&
-        typeof navigator !== 'undefined' &&
-        'geolocation' in navigator
-      ) {
-        const pos = await new Promise<{lat: number; lng: number} | null>((resolve) => {
-          navigator.geolocation.getCurrentPosition(
-            (p) => resolve({lat: p.coords.latitude, lng: p.coords.longitude}),
-            () => resolve(null),
-            {enableHighAccuracy: true, timeout: 2500, maximumAge: 60_000}
+      const newPhotos: EventPhoto[] = [];
+      let exifGpsCount = 0;
+      let timelineCount = 0;
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const [dataUrl, exifMeta] = await Promise.all([
+          resizeImageToDataUrl(file),
+          extractExifFromPhotoFile(file),
+        ]);
+
+        let photoLat: number | undefined;
+        let photoLng: number | undefined;
+        let gpsSource: EventPhoto['gpsSource'] = undefined;
+
+        if (exifMeta.lat !== undefined && exifMeta.lng !== undefined) {
+          photoLat = exifMeta.lat;
+          photoLng = exifMeta.lng;
+          gpsSource = 'exif-gps';
+          exifGpsCount += 1;
+        } else {
+          const timeMatch = matchPhotoTimestampToTrack(
+            exifMeta.takenAtIso,
+            syntheticTimedTrack
           );
-        });
-        if (pos) {
-          photoLat = pos.lat;
-          photoLng = pos.lng;
+          if (timeMatch) {
+            photoLat = timeMatch.lat;
+            photoLng = timeMatch.lng;
+            gpsSource = 'timeline';
+            timelineCount += 1;
+          }
         }
+
+        if (photoLat === undefined || photoLng === undefined) {
+          if (matchedMp?.lat !== undefined && matchedMp?.lng !== undefined) {
+            photoLat = matchedMp.lat;
+            photoLng = matchedMp.lng;
+            gpsSource = 'meetpoint';
+          } else if (
+            files.length === 1 &&
+            typeof navigator !== 'undefined' &&
+            'geolocation' in navigator
+          ) {
+            const pos = await new Promise<{lat: number; lng: number} | null>((resolve) => {
+              navigator.geolocation.getCurrentPosition(
+                (p) => resolve({lat: p.coords.latitude, lng: p.coords.longitude}),
+                () => resolve(null),
+                {enableHighAccuracy: true, timeout: 2500, maximumAge: 60_000}
+              );
+            });
+            if (pos) {
+              photoLat = pos.lat;
+              photoLng = pos.lng;
+              gpsSource = 'live-gps';
+            }
+          }
+        }
+
+        if ((photoLat === undefined || photoLng === undefined) && event.path.length > 0) {
+          const fallbackIdx = Math.min(
+            event.path.length - 1,
+            Math.floor(event.path.length * 0.5)
+          );
+          photoLat = event.path[fallbackIdx]?.lat;
+          photoLng = event.path[fallbackIdx]?.lng;
+          gpsSource = matchedMp ? 'meetpoint' : 'live-gps';
+        }
+
+        newPhotos.push({
+          id: `photo-${Date.now()}-${i}`,
+          dataUrl,
+          caption:
+            photoCaption.trim() ||
+            (matchedMp
+              ? `${matchedMp.name} group photo`
+              : gpsSource === 'exif-gps'
+                ? `EXIF GPS photo mark${exifMeta.elevationFt ? ` (${exifMeta.elevationFt} ft)` : ''}`
+                : undefined),
+          ...(photoUploadedBy.trim()
+            ? {uploadedBy: photoUploadedBy.trim().slice(0, 50)}
+            : {}),
+          takenAt: exifMeta.takenAtIso ?? new Date().toISOString(),
+          photoType: matchedMp ? 'meetpoint' : 'enroute',
+          ...(matchedMp ? {meetPointId: matchedMp.id, meetPointName: matchedMp.name} : {}),
+          ...(photoLat !== undefined && photoLng !== undefined
+            ? {lat: Number(photoLat.toFixed(6)), lng: Number(photoLng.toFixed(6))}
+            : {}),
+          ...(gpsSource ? {gpsSource} : {}),
+        });
       }
 
-      if ((photoLat === undefined || photoLng === undefined) && event.path.length > 0) {
-        const fallbackIdx = Math.min(
-          event.path.length - 1,
-          Math.floor(event.path.length * 0.5)
-        );
-        photoLat = event.path[fallbackIdx]?.lat;
-        photoLng = event.path[fallbackIdx]?.lng;
-      }
-
-      const newPhoto: EventPhoto = {
-        id: `photo-${Date.now()}`,
-        dataUrl,
-        caption:
-          photoCaption.trim() ||
-          (matchedMp ? `${matchedMp.name} group photo` : undefined),
-        ...(photoUploadedBy.trim()
-          ? {uploadedBy: photoUploadedBy.trim().slice(0, 50)}
-          : {}),
-        takenAt: new Date().toISOString(),
-        photoType: matchedMp ? 'meetpoint' : 'enroute',
-        ...(matchedMp ? {meetPointId: matchedMp.id, meetPointName: matchedMp.name} : {}),
-        ...(photoLat !== undefined && photoLng !== undefined
-          ? {lat: Number(photoLat.toFixed(5)), lng: Number(photoLng.toFixed(5))}
-          : {}),
-      };
-      let res: Response;
+      let updated: RideEvent = event;
       if (isOwner) {
-        const nextPhotos = [...(event.photos ?? []), newPhoto];
-        res = await ownerFetch(`/api/events/${encodeURIComponent(event.id)}`, {
+        const nextPhotos = [...(event.photos ?? []), ...newPhotos].slice(0, 16);
+        const res = await ownerFetch(`/api/events/${encodeURIComponent(event.id)}`, {
           method: 'PATCH',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({photos: nextPhotos}),
         });
+        const body = (await res.json()) as RideEvent & {error?: string};
+        if (!res.ok) {
+          throw new Error(body.error ?? 'Failed to save memory photos.');
+        }
+        updated = body;
       } else {
-        res = await fetch(`/api/events/${encodeURIComponent(event.id)}/photos`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(newPhoto),
-        });
+        for (const photo of newPhotos) {
+          const res = await fetch(`/api/events/${encodeURIComponent(event.id)}/photos`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(photo),
+          });
+          const body = (await res.json()) as RideEvent & {error?: string};
+          if (!res.ok) {
+            throw new Error(body.error ?? 'Failed to save memory photo.');
+          }
+          updated = body;
+        }
       }
-      const updated = (await res.json()) as RideEvent & {error?: string};
-      if (!res.ok) {
-        throw new Error(updated.error ?? 'Failed to save memory photo.');
-      }
+
       await idbCache.saveEvent(updated);
       onEventUpdated(updated);
       setPhotoCaption('');
+
+      const gpsNotes: string[] = [];
+      if (exifGpsCount > 0) gpsNotes.push(`${exifGpsCount} from EXIF GPS`);
+      if (timelineCount > 0) gpsNotes.push(`${timelineCount} matched by time`);
       setStatusMessage(
-        matchedMp
-          ? `Group photo saved for ${matchedMp.name}! Regenerate the recap video to include it.`
-          : 'En-route GPS memory photo added! Regenerate the recap video to include it.'
+        `Added ${newPhotos.length} photo mark${newPhotos.length === 1 ? '' : 's'} onto Google Map${
+          gpsNotes.length > 0 ? ` (${gpsNotes.join(', ')})` : ''
+        }. Regenerate the recap video to include them.`
       );
     } catch (err) {
       if (err instanceof OwnerAuthRequiredError) {
@@ -1228,6 +1384,34 @@ export function EventDetailModal({
 
           {/* Map & Elevation Profile */}
           <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-amber-600" />
+                Google Map Track &amp; Photo Marks ({event.photos?.filter((p) => p.lat !== undefined).length ?? 0} pinned)
+              </span>
+              {isOwner && (
+                <div>
+                  <input
+                    ref={trackOverlayInputRef}
+                    type="file"
+                    accept=".json,.gpx,.csv,application/json,application/gpx+xml,text/csv"
+                    onChange={(e) => void handleOverlayStructuredTrack(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={attachingTrack}
+                    onClick={() => trackOverlayInputRef.current?.click()}
+                    className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-amber-600" />
+                    {attachingTrack
+                      ? 'Overlaying Track...'
+                      : 'Overlay Recorded Data (.json / .gpx / .csv)'}
+                  </button>
+                </div>
+              )}
+            </div>
             <BayAreaMap
               routePath={event.path}
               waypoints={
@@ -1554,7 +1738,11 @@ export function EventDetailModal({
                             >
                               {photo.meetPointName
                                 ? `Meet Point: ${photo.meetPointName}`
-                                : 'En-Route GPS'}
+                                : photo.gpsSource === 'exif-gps'
+                                  ? 'EXIF GPS Mark'
+                                  : photo.gpsSource === 'timeline'
+                                    ? 'Timeline GPS'
+                                    : 'En-Route GPS'}
                             </span>
                             {photo.lat !== undefined && photo.lng !== undefined && (
                               <span className="text-slate-500 inline-flex items-center gap-0.5">
@@ -1616,6 +1804,7 @@ export function EventDetailModal({
                     ref={photoInputRef}
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
+                    multiple
                     onChange={(e) => void handleAddMemoryPhoto(e)}
                     className="hidden"
                   />
@@ -1626,7 +1815,7 @@ export function EventDetailModal({
                     className="min-h-[38px] rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                    {uploadingPhoto ? 'Saving Photo...' : 'Add Photo'}
+                    {uploadingPhoto ? 'Pinning EXIF GPS...' : 'Add Photos (Auto EXIF GPS)'}
                   </button>
                 </div>
               )}
@@ -2105,6 +2294,59 @@ export function EventDetailModal({
               </div>
             )}
 
+            {/* Audio / MP3 Soundtrack Selector */}
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3 min-w-0">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeSoundtrack}
+                    onChange={(e) => setIncludeSoundtrack(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  <Music className="w-3.5 h-3.5 text-amber-600" />
+                  <span>
+                    {recapAudioFile
+                      ? `MP3 Soundtrack: ${recapAudioFile.name}`
+                      : includeSoundtrack
+                        ? 'Include Built-In Cycling Soundtrack'
+                        : 'Silent Video (No Audio)'}
+                  </span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <input
+                  ref={audioInputRef}
+                  type="file"
+                  accept="audio/mpeg,audio/mp3,audio/mp4,audio/wav,.mp3,.m4a,.wav"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    setRecapAudioFile(f);
+                    if (f) setIncludeSoundtrack(true);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  className="min-h-[34px] rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 inline-flex items-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5 text-amber-600" />
+                  {recapAudioFile ? 'Change .MP3' : 'Upload .MP3 Track'}
+                </button>
+                {recapAudioFile && (
+                  <button
+                    type="button"
+                    onClick={() => setRecapAudioFile(null)}
+                    className="min-h-[34px] rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                  >
+                    Use Built-In
+                  </button>
+                )}
+              </div>
+            </div>
+
             {/* Step 1: Generate Recap Video */}
             <div className="flex flex-wrap items-center gap-3">
               <button
@@ -2117,8 +2359,8 @@ export function EventDetailModal({
                 {isGenerating
                   ? `Rendering Video (${genProgress}%)...`
                   : videoUrl
-                    ? 'Regenerate Recap Video'
-                    : 'Generate Recap Video'}
+                    ? 'Regenerate Memory Video'
+                    : 'Generate Memory Video'}
               </button>
 
               <button
@@ -2148,7 +2390,7 @@ export function EventDetailModal({
                   className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 inline-flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" />
-                  Download Video
+                  Download Video ({videoMime.includes('mp4') ? 'MP4' : 'WebM'})
                 </button>
               )}
             </div>
