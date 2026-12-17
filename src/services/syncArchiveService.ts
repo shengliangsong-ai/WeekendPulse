@@ -296,3 +296,183 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
 
   return {importedSessions, totalPoints, totalMedia};
 }
+
+/**
+ * Parses a standard .gpx file (Apple Watch, Garmin, Strava, Komoot, or Weekend Pulse GPX)
+ * into a TrackingSession + GpsPointRecord array and stores it locally in IndexedDB.
+ */
+export async function importGpxFileToTrackingSession(file: File): Promise<{
+  session: TrackingSession;
+  pointsCount: number;
+}> {
+  const xmlText = await file.text();
+  if (typeof DOMParser === 'undefined') {
+    throw new Error('GPX import requires a browser DOMParser.');
+  }
+  const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+  if (doc.querySelector('parsererror')) {
+    throw new Error('Invalid GPX XML file.');
+  }
+
+  const trkName =
+    doc.querySelector('trk > name')?.textContent?.trim() ||
+    doc.querySelector('metadata > name')?.textContent?.trim() ||
+    file.name.replace(/\.gpx$/i, '');
+
+  const trkpts = Array.from(doc.querySelectorAll('trkpt'));
+  if (trkpts.length === 0) {
+    throw new Error('No <trkpt> GPS trackpoints found in this GPX file.');
+  }
+
+  const now = Date.now();
+  const sessionId = `gpx-${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const points: GpsPointRecord[] = [];
+  let totalDistanceM = 0;
+  let maxSpeedMps = 0;
+  let hrSum = 0;
+  let hrCount = 0;
+  let maxHr: number | null = null;
+
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const distMeters = (lat1: number, lon1: number, lat2: number, lon2: number) => {
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) *
+        Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) *
+        Math.sin(dLon / 2);
+    return 2 * 6_371_000 * Math.asin(Math.sqrt(a));
+  };
+
+  let prevLat: number | null = null;
+  let prevLon: number | null = null;
+  let prevTs: number | null = null;
+
+  trkpts.forEach((node, idx) => {
+    const lat = Number(node.getAttribute('lat'));
+    const lon = Number(node.getAttribute('lon'));
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+    const eleText = node.querySelector('ele')?.textContent;
+    const alt =
+      eleText !== null && eleText !== undefined && Number.isFinite(Number(eleText))
+        ? Number(Number(eleText).toFixed(1))
+        : null;
+
+    const timeText = node.querySelector('time')?.textContent;
+    const parsedTs = timeText ? Date.parse(timeText) : NaN;
+    const timestamp = Number.isFinite(parsedTs) ? parsedTs : now + idx * 5000;
+
+    // Parse optional Garmin/Strava HR extensions (<hr> or <gpxtpx:hr>)
+    const hrNode = node.querySelector('hr, gpxtpx\\:hr');
+    const hrRaw = hrNode?.textContent ? Number(hrNode.textContent) : NaN;
+    const heartRateBpm =
+      Number.isFinite(hrRaw) && hrRaw >= 30 && hrRaw <= 240
+        ? Math.round(hrRaw)
+        : null;
+    if (heartRateBpm !== null) {
+      hrSum += heartRateBpm;
+      hrCount += 1;
+      maxHr = maxHr === null ? heartRateBpm : Math.max(maxHr, heartRateBpm);
+    }
+
+    let speed: number | null = 0;
+    if (prevLat !== null && prevLon !== null && prevTs !== null) {
+      const segM = distMeters(prevLat, prevLon, lat, lon);
+      totalDistanceM += segM;
+      const dtSec = Math.max(1, (timestamp - prevTs) / 1000);
+      const v = segM / dtSec;
+      if (v <= 58) {
+        speed = Number(v.toFixed(2));
+        if (speed > maxSpeedMps) maxSpeedMps = speed;
+      }
+    }
+
+    prevLat = lat;
+    prevLon = lon;
+    prevTs = timestamp;
+
+    points.push({
+      id: `pt-${sessionId}-${idx}`,
+      trackingId: sessionId,
+      timestamp,
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lon.toFixed(6)),
+      altitude: alt,
+      accuracy: 10,
+      altitudeAccuracy: null,
+      speed,
+      heading: null,
+      elevationSource: alt !== null ? 'cached-profile' : 'unavailable',
+      ...(heartRateBpm !== null ? {heartRateBpm} : {}),
+    });
+  });
+
+  if (points.length === 0) {
+    throw new Error('No valid coordinates found in GPX file.');
+  }
+
+  const startTime = points[0].timestamp;
+  const endTime = points[points.length - 1].timestamp;
+  const totalDurationSec = Math.max(1, Math.round((endTime - startTime) / 1000));
+  const avgSpeedMps =
+    totalDistanceM > 0 ? Number((totalDistanceM / totalDurationSec).toFixed(2)) : 0;
+
+  let gainM = 0;
+  let lossM = 0;
+  let lastElev: number | null = null;
+  for (const pt of points) {
+    if (pt.altitude === null) continue;
+    if (lastElev === null) {
+      lastElev = pt.altitude;
+      continue;
+    }
+    const diff = pt.altitude - lastElev;
+    if (diff >= 1.8) {
+      gainM += diff;
+      lastElev = pt.altitude;
+    } else if (diff <= -1.8) {
+      lossM += Math.abs(diff);
+      lastElev = pt.altitude;
+    }
+  }
+
+  const lastPointWithElev = [...points].reverse().find((p) => p.altitude !== null);
+  const session: TrackingSession = {
+    id: sessionId,
+    title: trkName || 'Imported GPX Trip',
+    status: 'COMPLETED',
+    startTime,
+    endTime,
+    pausedTotalMs: 0,
+    lastUpdated: now,
+    totalDurationSec,
+    totalDistanceM: Number(totalDistanceM.toFixed(1)),
+    averageSpeedMps: avgSpeedMps,
+    maximumSpeedMps: Number(maxSpeedMps.toFixed(2)),
+    elevationGainM: Number(gainM.toFixed(1)),
+    elevationLossM: Number(lossM.toFixed(1)),
+    currentElevationM: lastPointWithElev?.altitude ?? null,
+    elevationSource: lastPointWithElev ? 'cached-profile' : 'unavailable',
+    startCoordinates: {
+      latitude: points[0].latitude,
+      longitude: points[0].longitude,
+    },
+    endCoordinates: {
+      latitude: points[points.length - 1].latitude,
+      longitude: points[points.length - 1].longitude,
+    },
+    ...(hrCount > 0 ? {avgHeartRateBpm: Math.round(hrSum / hrCount), maxHeartRateBpm: maxHr} : {}),
+    schemaVersion: 3,
+  };
+
+  await idbCache.importSessionBundle({
+    session,
+    points,
+    media: [],
+  });
+
+  return {session, pointsCount: points.length};
+}

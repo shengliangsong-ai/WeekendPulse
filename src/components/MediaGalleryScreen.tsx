@@ -73,7 +73,7 @@ export function MediaGalleryScreen() {
           <div>
             <h1 className="text-xl font-bold text-slate-900">Captured Media</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              All photos and videos saved locally in IndexedDB linked to GPS sessions.
+              Photos and videos saved locally per trip.
             </p>
           </div>
 
@@ -137,7 +137,7 @@ export function MediaGalleryScreen() {
 
       {filtered.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-          No captured photos or video clips yet. Start a tracking session to capture media directly into IndexedDB.
+          No captured photos or video clips yet. Start a trip to capture media.
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -152,7 +152,7 @@ export function MediaGalleryScreen() {
                 <button
                   type="button"
                   onClick={() => setActivePreview(item)}
-                  className="relative w-full h-52 bg-slate-950 text-left"
+                  className="relative w-full h-52 bg-slate-100 text-left"
                 >
                   {url &&
                     (item.mediaType === 'video' ? (
@@ -169,7 +169,7 @@ export function MediaGalleryScreen() {
                         className="w-full h-full object-cover"
                       />
                     ))}
-                  <div className="absolute top-2.5 left-2.5 rounded-md bg-slate-900/80 px-2 py-1 text-[11px] font-semibold text-white inline-flex items-center gap-1">
+                  <div className="absolute top-2.5 left-2.5 rounded-md bg-white/90 border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-900 inline-flex items-center gap-1 shadow-sm">
                     {item.mediaType === 'video' ? (
                       <>
                         <Video className="w-3 h-3 text-rose-400" />
@@ -216,20 +216,20 @@ export function MediaGalleryScreen() {
 
       {activePreview && objectUrls[activePreview.id] && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl">
             <div className="flex items-center justify-between mb-3">
-              <div className="text-sm font-semibold text-white">
+              <div className="text-sm font-semibold text-slate-900">
                 {sessionMap.get(activePreview.trackingId) || 'Trip Media'} ·{' '}
                 {new Date(activePreview.timestamp).toLocaleString()}
               </div>
               <button
                 type="button"
                 onClick={() => setActivePreview(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                 aria-label="Close modal"
               >
                 <X className="w-4 h-4" />
@@ -241,13 +241,13 @@ export function MediaGalleryScreen() {
                 controls
                 playsInline
                 autoPlay
-                className="w-full max-h-[70vh] rounded-xl bg-black"
+                className="w-full max-h-[70vh] rounded-xl bg-slate-100"
               />
             ) : (
               <img
                 src={objectUrls[activePreview.id]}
                 alt={activePreview.caption || 'Trip capture'}
-                className="w-full max-h-[70vh] object-contain rounded-xl bg-black"
+                className="w-full max-h-[70vh] object-contain rounded-xl bg-slate-100"
               />
             )}
           </div>

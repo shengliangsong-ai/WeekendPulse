@@ -1,8 +1,10 @@
 import {
+  distanceUnitLabel,
   formatDistance,
   formatElevation,
   formatElapsedClock,
   formatSpeed,
+  speedUnitLabel,
 } from './gpsFilter';
 import type {EventPhoto,RideEvent} from '../types/cycling';
 import type {
@@ -1605,15 +1607,23 @@ export async function generateSessionMemoryVideo(
             ? (rawPts[curPtIdx].speed as number)
             : session.averageSpeedMps;
 
+        const distUnit = distanceUnitLabel(speedUnit);
+        const speedUnitText = speedUnitLabel(speedUnit);
         const stats: Array<[string, string]> = [
-          ['DISTANCE', formatDistance(liveDistM, speedUnit)],
+          ['DISTANCE', `${formatDistance(liveDistM, speedUnit)} ${distUnit}`],
           ['ELAPSED TIME', formatElapsedClock(liveElapsedSec)],
-          ['SPEED / AVG', `${formatSpeed(liveSpeedMps, speedUnit)} · Avg ${formatSpeed(session.averageSpeedMps, speedUnit)}`],
+          [
+            'SPEED / AVG',
+            `${formatSpeed(liveSpeedMps, speedUnit)} ${speedUnitText} · Avg ${formatSpeed(
+              session.averageSpeedMps,
+              speedUnit
+            )}`,
+          ],
           [
             'ELEVATION GAIN',
             hasRealElevation || session.elevationGainM > 0
               ? `+${formatElevation(session.elevationGainM, speedUnit)}`
-              : 'Elevation unavailable',
+              : 'Unavailable',
           ],
         ];
 
@@ -1629,7 +1639,7 @@ export async function generateSessionMemoryVideo(
             ctx.font = '600 13px sans-serif';
             ctx.fillText(label, sx, sy);
             ctx.fillStyle = palette.textPrimary;
-            ctx.font = '700 24px monospace';
+            ctx.font = val.length > 14 ? '700 20px monospace' : '700 24px monospace';
             ctx.fillText(val, sx, sy + 36);
           });
         } else {
@@ -1639,7 +1649,7 @@ export async function generateSessionMemoryVideo(
             ctx.font = '600 14px sans-serif';
             ctx.fillText(label, statsBox.x + 28, sy);
             ctx.fillStyle = palette.textPrimary;
-            ctx.font = '700 30px monospace';
+            ctx.font = val.length > 15 ? '700 22px monospace' : '700 28px monospace';
             ctx.fillText(val, statsBox.x + 28, sy + 42);
           });
         }

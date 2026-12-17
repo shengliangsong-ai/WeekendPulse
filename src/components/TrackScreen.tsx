@@ -427,18 +427,22 @@ export function TrackScreen({
             YOUR WEEKEND, YOUR JOURNEY
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-            {isRecording
+            {isRecording && !snapshot.isAutoPaused
               ? "You're on the move."
-              : isPaused
-                ? 'Tracking paused.'
-                : 'Ready to explore?'}
+              : snapshot.isAutoPaused
+                ? 'Auto-paused while stopped.'
+                : isPaused
+                  ? 'Tracking paused.'
+                  : 'Ready to explore?'}
           </h1>
           <p className="text-sm text-slate-500">
-            {isRecording
-              ? 'Your journey is being recorded.'
-              : isPaused
-                ? 'Your trip is safely paused.'
-                : "One tap. We'll take care of the rest."}
+            {isRecording && !snapshot.isAutoPaused
+              ? 'Recording GPS route and stats.'
+              : snapshot.isAutoPaused
+                ? 'Will resume automatically when you move.'
+                : isPaused
+                  ? 'Trip paused.'
+                  : 'One tap to start recording.'}
           </p>
         </div>
 
@@ -613,7 +617,7 @@ export function TrackScreen({
                   {gpsStatusLabel}
                 </div>
                 <div className="text-[11px] text-slate-500 truncate">
-                  GPS coordinates automatically capture route &amp; locations.
+                  Auto-records route &amp; coordinates.
                 </div>
               </div>
             </div>
@@ -634,18 +638,27 @@ export function TrackScreen({
         </div>
 
         {/* Compact Secondary Telemetry Strip */}
-        {hasActiveOrPaused && (
+        {(hasActiveOrPaused || snapshot.heartRateBpm !== null) && (
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-xs font-mono tabular-nums text-slate-600 border-t border-slate-100 pt-3">
-            <span>
-              AVG {formatSpeed(snapshot.averageSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
-            </span>
-            <span>
-              MAX {formatSpeed(snapshot.maximumSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
-            </span>
-            <span>GAIN +{formatElevation(snapshot.elevationGainM, speedUnit)}</span>
-            <span>PTS {snapshot.pointsCount}</span>
+            {hasActiveOrPaused && (
+              <>
+                <span>
+                  AVG {formatSpeed(snapshot.averageSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+                </span>
+                <span>
+                  MAX {formatSpeed(snapshot.maximumSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+                </span>
+                <span>GAIN +{formatElevation(snapshot.elevationGainM, speedUnit)}</span>
+                <span>PTS {snapshot.pointsCount}</span>
+              </>
+            )}
+            {snapshot.heartRateBpm !== null && (
+              <span className="text-rose-600 font-semibold">
+                HR {snapshot.heartRateBpm} bpm
+              </span>
+            )}
             {snapshot.wakeLockActive && (
-              <span className="text-emerald-700 font-semibold">Screen Awake On</span>
+              <span className="text-emerald-700 font-semibold">Screen Awake</span>
             )}
           </div>
         )}
@@ -720,14 +733,14 @@ export function TrackScreen({
               ) : (
                 <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-center">
                   <p className="text-xs text-slate-600">
-                    Capture photos or video clips directly into this trip (stored offline in IndexedDB).
+                    Capture photos or video clips directly into this trip.
                   </p>
                   <button
                     type="button"
                     onClick={() => void handleOpenCamera()}
                     className="mt-3 min-h-[44px] w-full rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors"
                   >
-                    Open Camera Preview
+                    Open Camera
                   </button>
                 </div>
               )}
@@ -785,7 +798,7 @@ export function TrackScreen({
                 className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 inline-flex items-center justify-center gap-1.5"
               >
                 <FolderPlus className="w-3.5 h-3.5 text-slate-500" />
-                Attach Photo / Video from Device ({sessionMedia.length} saved)
+                Attach Media ({sessionMedia.length} saved)
               </button>
               <input
                 ref={fileFallbackRef}
@@ -803,13 +816,12 @@ export function TrackScreen({
         )}
       </div>
 
-      {/* Honest Background Location Platform Disclosure */}
-      <footer className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600 flex items-start gap-2.5">
-        <Clock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
-        <div>
-          <span className="font-semibold text-slate-800">Background Tracking Note:</span>{' '}
-          Browser PWAs save every GPS fix immediately to IndexedDB and survive accidental tab reloads, but iOS Safari &amp; iOS Home Screen web apps pause JavaScript GPS when the phone screen locks. Keep the screen awake for continuous browser tracking (or see Settings for our optional Capacitor iOS CoreLocation native build guide).
-        </div>
+      {/* Concise Screen-Awake Note */}
+      <footer className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500 flex items-center gap-2">
+        <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <span>
+          Keep the app open while recording—iOS pauses browser GPS when the screen locks.
+        </span>
       </footer>
     </div>
   );

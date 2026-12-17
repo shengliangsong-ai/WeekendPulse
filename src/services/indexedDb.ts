@@ -30,6 +30,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   enableOptionalReverseGeocode: true,
   preferMp4Video: true,
   keepScreenAwake: true,
+  autoPause: false,
 };
 
 export interface StoredRideVideo {

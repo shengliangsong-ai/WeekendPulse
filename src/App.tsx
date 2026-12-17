@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import {useEffect, useState} from 'react';
 import {MediaGalleryScreen} from './components/MediaGalleryScreen';
+import {PWAInstallButton} from './components/PWAInstallButton';
 import {SettingsScreen} from './components/SettingsScreen';
 import {TrackScreen} from './components/TrackScreen';
 import {TripsScreen} from './components/TripsScreen';
@@ -29,6 +30,7 @@ const DEFAULT_PREFS: UserPreferences = {
   enableOptionalReverseGeocode: true,
   preferMp4Video: true,
   keepScreenAwake: true,
+  autoPause: false,
 };
 
 export default function App() {
@@ -51,6 +53,7 @@ export default function App() {
         allowOnlineGoogleElevation: savedPrefs.enableOptionalGoogleElevation,
         allowOnlineReverseGeocode: savedPrefs.enableOptionalReverseGeocode,
         keepScreenAwake: savedPrefs.keepScreenAwake,
+        autoPause: savedPrefs.autoPause,
       });
       await trackingSessionController.init();
     })();
@@ -124,12 +127,15 @@ export default function App() {
               })}
             </nav>
 
-            {!isOnline && (
-              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800">
-                <WifiOff className="w-3.5 h-3.5" />
-                <span>Offline</span>
-              </div>
-            )}
+            <div className="flex items-center gap-2.5 shrink-0">
+              {!isOnline && (
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 whitespace-nowrap">
+                  <WifiOff className="w-3.5 h-3.5" />
+                  <span>Offline</span>
+                </div>
+              )}
+              <PWAInstallButton compact />
+            </div>
           </div>
 
           {/* Persistent Recording Status Strip across all tabs */}
@@ -138,16 +144,21 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab('track')}
               className={`w-full border-t px-4 py-1.5 text-xs font-mono tabular-nums flex items-center justify-between gap-3 transition-colors ${
-                snapshot.status === 'RECORDING'
+                snapshot.status === 'RECORDING' && !snapshot.isAutoPaused
                   ? 'border-rose-200 bg-rose-950 text-white hover:bg-rose-900'
                   : 'border-amber-200 bg-amber-100 text-amber-950 hover:bg-amber-200'
               }`}
             >
               <span className="inline-flex items-center gap-2 font-sans font-bold">
-                {snapshot.status === 'RECORDING' ? (
+                {snapshot.status === 'RECORDING' && !snapshot.isAutoPaused ? (
                   <>
                     <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
                     RECORDING
+                  </>
+                ) : snapshot.isAutoPaused ? (
+                  <>
+                    <span className="w-2.5 h-2.5 rounded-sm bg-amber-600" />
+                    AUTO-PAUSED
                   </>
                 ) : (
                   <>

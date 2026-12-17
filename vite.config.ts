@@ -18,8 +18,8 @@ export default defineConfig(() => {
           name: 'Weekend Pulse',
           short_name: 'WeekendPulse',
           description:
-            'Simple offline-first GPS activity tracker with one-tap start, local media capture, portable ZIP sync, and trip memory video studio.',
-          theme_color: '#0F172A',
+            'One-tap GPS activity tracker with local media capture, ZIP export, and trip recap videos.',
+          theme_color: '#F8FAFC',
           background_color: '#F8FAFC',
           display: 'standalone',
           start_url: '/',
@@ -55,25 +55,10 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/(summary|routes|events|riders|rsvps|owner\/profile|owner\/status|teammates|team\/feed).*$/i,
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'bay-peloton-api-cache',
-                networkTimeoutSeconds: 3,
-                expiration: {
-                  maxEntries: 60,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
               urlPattern: /^\/src\/assets\/images\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'bay-peloton-images-cache',
+                cacheName: 'weekend-pulse-images-cache',
                 expiration: {
                   maxEntries: 30,
                   maxAgeSeconds: 60 * 60 * 24 * 365,

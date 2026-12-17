@@ -19,6 +19,7 @@ import {
 import {idbCache} from '../services/indexedDb';
 import {
   exportSessionsToZipArchive,
+  importGpxFileToTrackingSession,
   importSessionsFromZipArchive,
 } from '../services/syncArchiveService';
 import type {SpeedUnit, SyncJobRecord, TrackingSession} from '../types/tracking';
@@ -48,6 +49,7 @@ export function TripsScreen({
   const [busyZip, setBusyZip] = useState(false);
 
   const importZipRef = useRef<HTMLInputElement | null>(null);
+  const importGpxRef = useRef<HTMLInputElement | null>(null);
 
   const loadTrips = useCallback(async () => {
     setLoading(true);
@@ -123,6 +125,24 @@ export function TripsScreen({
     }
   };
 
+  const handleImportGpx = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setBusyZip(true);
+    setSyncError(null);
+    try {
+      const res = await importGpxFileToTrackingSession(file);
+      await loadTrips();
+      onSelectSession(res.session.id);
+      setSyncNotice(`Imported "${res.session.title}" (${res.pointsCount} GPS points).`);
+      window.setTimeout(() => setSyncNotice(null), 5000);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'GPX import failed.');
+    } finally {
+      setBusyZip(false);
+    }
+  };
+
   const handleDeleteTrip = async (id: string) => {
     await idbCache.deleteTrackingSessionCascade(id);
     setConfirmDeleteId(null);
@@ -161,7 +181,7 @@ export function TripsScreen({
           <div>
             <h1 className="text-xl font-bold text-slate-900">Recorded Trips</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              Stored offline in IndexedDB · Export ZIP archives to transfer from phone to laptop.
+              Saved locally · Export ZIP or GPX anytime.
             </p>
           </div>
 
@@ -174,8 +194,8 @@ export function TripsScreen({
             >
               <Download className="w-3.5 h-3.5 text-amber-400" />
               {checkedIds.size > 0
-                ? `Export ${checkedIds.size} Selected ZIP`
-                : 'Export All Trips ZIP'}
+                ? `Export ${checkedIds.size} ZIP`
+                : 'Export All ZIP'}
             </button>
 
             <button
@@ -185,7 +205,7 @@ export function TripsScreen({
               className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
               <FileUp className="w-3.5 h-3.5 text-emerald-600" />
-              Import ZIP Archive
+              Import ZIP
             </button>
             <input
               ref={importZipRef}
@@ -194,6 +214,26 @@ export function TripsScreen({
               className="hidden"
               onChange={(e) => {
                 void handleImportZip(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={busyZip}
+              onClick={() => importGpxRef.current?.click()}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <FileUp className="w-3.5 h-3.5 text-sky-600" />
+              Import GPX
+            </button>
+            <input
+              ref={importGpxRef}
+              type="file"
+              accept=".gpx,application/gpx+xml"
+              className="hidden"
+              onChange={(e) => {
+                void handleImportGpx(e.target.files);
                 e.currentTarget.value = '';
               }}
             />

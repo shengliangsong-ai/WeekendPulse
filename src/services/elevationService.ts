@@ -315,3 +315,108 @@ export async function runElevationDiagnostic(
     };
   }
 }
+
+export async function backfillPointsElevation(
+  points: import('../types/tracking').GpsPointRecord[],
+  allowOnlineProxy: boolean
+): Promise<{
+  updatedCount: number;
+  points: import('../types/tracking').GpsPointRecord[];
+  source: ElevationSource;
+  notice: string;
+}> {
+  if (points.length === 0) {
+    return {
+      updatedCount: 0,
+      points,
+      source: 'unavailable',
+      notice: 'No GPS points to backfill.',
+    };
+  }
+
+  let updatedCount = 0;
+  let lastSource: ElevationSource = 'unavailable';
+  const nextPoints = points.map((p) => ({...p}));
+
+  // Sample up to 20 evenly spaced indices if using online proxy to stay rate-friendly
+  const step = Math.max(1, Math.floor(nextPoints.length / 20));
+  let proxyDenied = false;
+
+  for (let i = 0; i < nextPoints.length; i++) {
+    const pt = nextPoints[i];
+    if (pt.altitude !== null && Number.isFinite(pt.altitude)) continue;
+
+    // Try local DEM first for every point
+    for (const tile of loadedOfflineDemTiles) {
+      const demElev = interpolateDemTile(pt.latitude, pt.longitude, tile);
+      if (demElev !== null) {
+        pt.altitude = demElev;
+        pt.elevationSource = 'offline-dem';
+        lastSource = 'offline-dem';
+        updatedCount += 1;
+        break;
+      }
+    }
+
+    if (
+      pt.altitude === null &&
+      allowOnlineProxy &&
+      !proxyDenied &&
+      (i % step === 0 || i === nextPoints.length - 1) &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine
+    ) {
+      try {
+        const res = await fetch(
+          `/api/elevation?lat=${encodeURIComponent(
+            pt.latitude.toFixed(5)
+          )}&lng=${encodeURIComponent(pt.longitude.toFixed(5))}`
+        );
+        const body = (await res.json()) as {
+          ok?: boolean;
+          status?: string;
+          elevationM?: number;
+        };
+        if (res.ok && body.ok && typeof body.elevationM === 'number') {
+          pt.altitude = Number(body.elevationM.toFixed(1));
+          pt.elevationSource = 'google-elevation-api';
+          lastSource = 'google-elevation-api';
+          updatedCount += 1;
+        } else if (body.status === 'REQUEST_DENIED' || body.status === 'MISSING_KEY') {
+          proxyDenied = true;
+        }
+      } catch {
+        proxyDenied = true;
+      }
+    }
+  }
+
+  // Fill any unsampled gaps linearly between resolved proxy points
+  let prevIdx = -1;
+  for (let i = 0; i < nextPoints.length; i++) {
+    if (nextPoints[i].altitude !== null) {
+      if (prevIdx !== -1 && i - prevIdx > 1 && nextPoints[prevIdx].altitude !== null) {
+        const startAlt = nextPoints[prevIdx].altitude as number;
+        const endAlt = nextPoints[i].altitude as number;
+        for (let k = prevIdx + 1; k < i; k++) {
+          const frac = (k - prevIdx) / (i - prevIdx);
+          nextPoints[k].altitude = Number(
+            (startAlt + (endAlt - startAlt) * frac).toFixed(1)
+          );
+          nextPoints[k].elevationSource = lastSource;
+          updatedCount += 1;
+        }
+      }
+      prevIdx = i;
+    }
+  }
+
+  const notice =
+    updatedCount > 0
+      ? `Resolved elevation for ${updatedCount} GPS points (${formatElevationSourceLabel(lastSource)}).`
+      : proxyDenied
+        ? 'Elevation API unavailable for this area and outside offline DEM bounds.'
+        : 'No additional elevation samples could be resolved.';
+
+  return {updatedCount, points: nextPoints, source: lastSource, notice};
+}

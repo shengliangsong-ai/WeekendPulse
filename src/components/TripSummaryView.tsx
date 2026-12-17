@@ -7,10 +7,12 @@ import {
   Edit3,
   FileJson,
   FileSpreadsheet,
+  FileText,
   Film,
   FolderPlus,
   Globe,
   MapPin,
+  Mountain,
   Music,
   PackageCheck,
   Trash2,
@@ -18,8 +20,10 @@ import {
   Youtube,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {backfillPointsElevation} from '../services/elevationService';
 import {resolveOptionalAddress} from '../services/geocodingService';
 import {
+  computeGainLossMeters,
   distanceUnitLabel,
   formatDistance,
   formatElapsedClock,
@@ -33,6 +37,7 @@ import {
   downloadGpxForSession,
   exportSessionsToZipArchive,
 } from '../services/syncArchiveService';
+import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
@@ -55,6 +60,7 @@ import type {
 } from '../types/tracking';
 import {ElevationProfileChart} from './ElevationProfileChart';
 import {OfflineTrailMap} from './OfflineTrailMap';
+import {SpeedProfileChart, type SpeedSample} from './SpeedProfileChart';
 
 interface TripSummaryViewProps {
   sessionId: string;
@@ -81,18 +87,20 @@ export function TripSummaryView({
     lng: number;
   } | null>(null);
   const [showGpsTable, setShowGpsTable] = useState(false);
+  const [chartTab, setChartTab] = useState<'elevation' | 'speed'>('elevation');
   const [addressBusy, setAddressBusy] = useState(false);
+  const [elevBusy, setElevBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   // Media object URLs keyed by media ID
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const addMediaInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Customizable Video Studio State
+  // Customizable Video Studio State (default matches light daylight theme)
   const [videoConfig, setVideoConfig] = useState<VideoExportConfig>({
     durationSec: 20,
     aspectRatio: '16:9',
-    mapStyle: 'dark-topo',
+    mapStyle: 'light-trail',
     showStatsOverlay: true,
     showDateTitleOverlay: true,
     photoHoldSec: 3,
@@ -202,11 +210,37 @@ export function TripSummaryView({
           lat: pt.latitude,
           lng: pt.longitude,
           gradePct: 0,
+          ...(pt.heartRateBpm != null ? {heartRateBpm: pt.heartRateBpm} : {}),
         });
       }
     }
     return out;
   }, [points, session?.totalDistanceM, speedUnit]);
+
+  const speedSamples: SpeedSample[] = useMemo(() => {
+    if (points.length < 2) return [];
+    const out: SpeedSample[] = [];
+    let accDistM = 0;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (i > 0) {
+        const prev = points[i - 1];
+        accDistM += Math.hypot(
+          (pt.latitude - prev.latitude) * 111_111,
+          (pt.longitude - prev.longitude) * 88_000
+        );
+      }
+      out.push({
+        distanceM: accDistM,
+        speedMps: pt.speed ?? 0,
+        timestamp: pt.timestamp,
+        lat: pt.latitude,
+        lng: pt.longitude,
+        ...(pt.heartRateBpm != null ? {heartRateBpm: pt.heartRateBpm} : {}),
+      });
+    }
+    return out;
+  }, [points]);
 
   const handleSaveTitle = async () => {
     if (!session) return;
@@ -261,6 +295,39 @@ export function TripSummaryView({
       window.setTimeout(() => setStatusNotice(null), 3500);
     } finally {
       setAddressBusy(false);
+    }
+  };
+
+  const handleBackfillElevation = async () => {
+    if (!session || points.length === 0 || elevBusy) return;
+    setElevBusy(true);
+    try {
+      const res = await backfillPointsElevation(points, true);
+      if (res.updatedCount > 0) {
+        await idbCache.saveGpsPoints(res.points);
+        const {gainM, lossM} = computeGainLossMeters(
+          res.points.map((p) => p.altitude)
+        );
+        const lastAlt =
+          [...res.points].reverse().find((p) => p.altitude !== null)?.altitude ??
+          session.currentElevationM;
+        const updated: TrackingSession = {
+          ...session,
+          elevationGainM: gainM,
+          elevationLossM: lossM,
+          currentElevationM: lastAlt,
+          elevationSource: res.source !== 'unavailable' ? res.source : session.elevationSource,
+          lastUpdated: Date.now(),
+        };
+        await idbCache.saveTrackingSession(updated);
+        setPoints(res.points);
+        setSession(updated);
+        onSessionUpdated(updated);
+      }
+      setStatusNotice(res.notice);
+      window.setTimeout(() => setStatusNotice(null), 4000);
+    } finally {
+      setElevBusy(false);
     }
   };
 
@@ -406,7 +473,7 @@ export function TripSummaryView({
   if (loading) {
     return (
       <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading trip telemetry from IndexedDB...
+        Loading trip...
       </div>
     );
   }
@@ -448,7 +515,17 @@ export function TripSummaryView({
             className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
           >
             <PackageCheck className="w-3.5 h-3.5 text-amber-400" />
-            Export ZIP (Phone → Laptop)
+            Export ZIP
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void downloadTripSummaryPdf({session, points, mediaList, speedUnit})
+            }
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <FileText className="w-3.5 h-3.5 text-amber-600" />
+            PDF
           </button>
           <button
             type="button"
@@ -560,6 +637,13 @@ export function TripSummaryView({
           </div>
         </div>
 
+        {session.avgHeartRateBpm != null && (
+          <div className="mt-3 text-xs font-mono text-rose-700">
+            Heart Rate: {session.avgHeartRateBpm} bpm avg
+            {session.maxHeartRateBpm != null ? ` · ${session.maxHeartRateBpm} bpm max` : ''}
+          </div>
+        )}
+
         {/* Authoritative Coordinates + Optional Reverse Geocoded Addresses */}
         <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs border-t border-slate-100 pt-3">
           <div className="flex items-start gap-2">
@@ -606,7 +690,7 @@ export function TripSummaryView({
         </div>
       </section>
 
-      {/* Map + Elevation Chart */}
+      {/* Map + Elevation / Speed Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7">
           <OfflineTrailMap
@@ -617,29 +701,90 @@ export function TripSummaryView({
           />
         </div>
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col justify-between">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">Elevation Profile</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Source: {session.elevationSource}
-            </p>
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                {chartTab === 'elevation' ? 'Elevation Profile' : 'Speed Profile'}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {chartTab === 'elevation'
+                  ? `Source: ${session.elevationSource}`
+                  : `Avg ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+              <button
+                type="button"
+                onClick={() => setChartTab('elevation')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                  chartTab === 'elevation'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Elevation
+              </button>
+              <button
+                type="button"
+                onClick={() => setChartTab('speed')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                  chartTab === 'speed'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Speed
+              </button>
+            </div>
           </div>
-          {hasElevSamples ? (
+
+          {chartTab === 'elevation' ? (
+            hasElevSamples ? (
+              <div className="mt-3">
+                <ElevationProfileChart
+                  samples={elevationSamples}
+                  speedUnit={speedUnit}
+                  height={220}
+                  onHoverSample={(sample) =>
+                    setHighlightCoord(
+                      sample?.lat !== undefined && sample?.lng !== undefined
+                        ? {lat: sample.lat, lng: sample.lng}
+                        : null
+                    )
+                  }
+                />
+              </div>
+            ) : (
+              <div className="my-auto py-8 text-center space-y-3">
+                <p className="text-sm text-slate-500">
+                  Elevation unavailable for this session
+                </p>
+                {points.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={elevBusy}
+                    onClick={() => void handleBackfillElevation()}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                  >
+                    <Mountain className="w-3.5 h-3.5 text-emerald-600" />
+                    {elevBusy ? 'Fetching Elevation...' : 'Backfill Elevation'}
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
             <div className="mt-3">
-              <ElevationProfileChart
-                samples={elevationSamples}
+              <SpeedProfileChart
+                samples={speedSamples}
+                speedUnit={speedUnit}
                 height={220}
                 onHoverSample={(sample) =>
                   setHighlightCoord(
-                    sample?.lat !== undefined && sample?.lng !== undefined
-                      ? {lat: sample.lat, lng: sample.lng}
-                      : null
+                    sample ? {lat: sample.lat, lng: sample.lng} : null
                   )
                 }
               />
-            </div>
-          ) : (
-            <div className="my-auto py-12 text-center text-sm text-slate-500">
-              Elevation unavailable for this session
             </div>
           )}
         </div>
@@ -734,10 +879,10 @@ export function TripSummaryView({
         <div>
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <Film className="w-5 h-5 text-amber-600" />
-            Trip Memory Video Studio
+            Trip Video Studio
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Render an animated GPS route + photo/video reel completely offline inside your browser.
+            Create an animated route and media recap video.
           </p>
         </div>
 
@@ -920,10 +1065,10 @@ export function TripSummaryView({
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Youtube className="w-5 h-5 text-rose-600" />
-              Publish to YouTube (Optional)
+              Publish to YouTube
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Offline trips never touch YouTube until you generate a video and click Publish.
+              Generate a video above, then review before uploading.
             </p>
           </div>
 
@@ -1080,7 +1225,7 @@ export function TripSummaryView({
             )
           ) : (
             <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-              YouTube OAuth keys are not configured for direct browser upload. Generate &amp; download the video file above and upload manually to YouTube anytime.
+              YouTube upload isn&apos;t configured here. Download the video above to upload manually.
             </div>
           )}
         </div>

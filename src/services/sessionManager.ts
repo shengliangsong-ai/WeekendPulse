@@ -9,6 +9,10 @@ import {
   formatElapsedClock,
 } from './gpsFilter';
 import {idbCache} from './indexedDb';
+import {
+  connectBleHeartRateMonitor,
+  type BleHeartRateSession,
+} from './wearableBluetooth';
 import type {
   ElevationSource,
   GpsPointRecord,
@@ -45,7 +49,7 @@ export function computeElapsedSec(
     );
   }
   const activeEnd =
-    session.status === 'PAUSED' && session.pauseStartedAt
+    session.pauseStartedAt != null
       ? session.pauseStartedAt
       : session.status === 'INTERRUPTED'
         ? Math.min(nowMs, (session as TrackingSession).lastUpdated || nowMs)
@@ -129,6 +133,12 @@ class TrackingSessionController {
   private allowOnlineGoogleElevation = false;
   private allowOnlineReverseGeocode = true;
   private keepScreenAwake = true;
+  private autoPause = false;
+  private isAutoPaused = false;
+  private lastMovingAtMs: number | null = null;
+  private bleHrSession: BleHeartRateSession | null = null;
+  private heartRateBpm: number | null = null;
+  private hrDeviceName: string | null = null;
 
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -161,7 +171,8 @@ class TrackingSessionController {
       session: this.session,
       pointsCount: this.points.length,
       lastPoint: lastPt,
-      currentSpeedMps: this.status === 'RECORDING' ? this.currentSpeedMps : 0,
+      currentSpeedMps:
+        this.status === 'RECORDING' && !this.isAutoPaused ? this.currentSpeedMps : 0,
       averageSpeedMps: this.session?.averageSpeedMps ?? 0,
       maximumSpeedMps: this.session?.maximumSpeedMps ?? 0,
       totalDistanceM: this.session?.totalDistanceM ?? 0,
@@ -174,6 +185,9 @@ class TrackingSessionController {
       gpsStatus: isStale && this.gpsStatus === 'locked' ? 'stale' : this.gpsStatus,
       lastFixAgeSec,
       isStale,
+      isAutoPaused: this.isAutoPaused,
+      heartRateBpm: this.heartRateBpm,
+      hrDeviceName: this.hrDeviceName,
       wakeLockActive: this.wakeLockActive,
       visibilityState:
         typeof document !== 'undefined' && document.visibilityState === 'hidden'
@@ -195,6 +209,7 @@ class TrackingSessionController {
     this.allowOnlineGoogleElevation = prefs.enableOptionalGoogleElevation;
     this.allowOnlineReverseGeocode = prefs.enableOptionalReverseGeocode;
     this.keepScreenAwake = prefs.keepScreenAwake;
+    this.autoPause = prefs.autoPause;
 
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
       this.gpsStatus = 'unsupported';
@@ -229,10 +244,28 @@ class TrackingSessionController {
     allowOnlineGoogleElevation: boolean;
     allowOnlineReverseGeocode: boolean;
     keepScreenAwake: boolean;
+    autoPause?: boolean;
   }) {
     this.allowOnlineGoogleElevation = opts.allowOnlineGoogleElevation;
     this.allowOnlineReverseGeocode = opts.allowOnlineReverseGeocode;
     this.keepScreenAwake = opts.keepScreenAwake;
+    if (opts.autoPause !== undefined) {
+      this.autoPause = opts.autoPause;
+      if (!opts.autoPause && this.isAutoPaused && this.session) {
+        const now = Date.now();
+        const extra =
+          this.session.pauseStartedAt != null
+            ? Math.max(0, now - this.session.pauseStartedAt)
+            : 0;
+        this.session = {
+          ...this.session,
+          pausedTotalMs: this.session.pausedTotalMs + extra,
+          pauseStartedAt: undefined,
+        };
+        this.isAutoPaused = false;
+        this.emit();
+      }
+    }
   }
 
   private handleVisibilityChange = () => {
@@ -321,6 +354,8 @@ class TrackingSessionController {
     this.gpsAccuracyM = null;
     this.gpsStatus = 'waiting';
     this.lastFixAtMs = null;
+    this.lastMovingAtMs = now;
+    this.isAutoPaused = false;
     this.status = 'RECORDING';
 
     await idbCache.saveTrackingSession(session);
@@ -341,12 +376,13 @@ class TrackingSessionController {
     const updated: TrackingSession = {
       ...this.session,
       status: 'PAUSED',
-      pauseStartedAt: now,
+      pauseStartedAt: this.session.pauseStartedAt ?? now,
       lastUpdated: now,
       totalDurationSec: computeElapsedSec(this.session, now),
     };
     this.session = updated;
     this.status = 'PAUSED';
+    this.isAutoPaused = false;
     this.currentSpeedMps = 0;
     await idbCache.saveTrackingSession(updated);
     this.emit();
@@ -502,15 +538,35 @@ class TrackingSessionController {
       ? Math.min(now, this.session.startTime + this.session.pausedTotalMs + MAX_TRACKING_DURATION_MS)
       : now;
 
+    // Consolidate any active auto-pause before marking COMPLETED
+    const finalizedPausedTotal =
+      this.session.pauseStartedAt != null
+        ? this.session.pausedTotalMs + Math.max(0, finalEndTime - this.session.pauseStartedAt)
+        : this.session.pausedTotalMs;
+
+    const hrValues = this.points
+      .map((p) => p.heartRateBpm)
+      .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
+    const avgHeartRateBpm =
+      hrValues.length > 0
+        ? Math.round(hrValues.reduce((a, b) => a + b, 0) / hrValues.length)
+        : this.session.avgHeartRateBpm ?? null;
+    const maxHeartRateBpm =
+      hrValues.length > 0 ? Math.max(...hrValues) : this.session.maxHeartRateBpm ?? null;
+
     const completed: TrackingSession = {
       ...this.session,
       status: 'COMPLETED',
       endTime: finalEndTime,
+      pausedTotalMs: finalizedPausedTotal,
+      pauseStartedAt: undefined,
       lastUpdated: now,
       totalDurationSec,
       averageSpeedMps,
       startCoordinates,
       endCoordinates,
+      ...(avgHeartRateBpm !== null ? {avgHeartRateBpm} : {}),
+      ...(maxHeartRateBpm !== null ? {maxHeartRateBpm} : {}),
       ...(startAddress ? {startAddress} : {}),
       ...(endAddress ? {endAddress} : {}),
       ...(reachedMaxDuration ? {maxDurationReached: true} : {}),
@@ -521,6 +577,8 @@ class TrackingSessionController {
     this.session = null;
     this.points = [];
     this.status = 'IDLE';
+    this.isAutoPaused = false;
+    this.lastMovingAtMs = null;
     this.currentSpeedMps = 0;
     this.lastFixAtMs = null;
     this.gpsAccuracyM = null;
@@ -627,6 +685,43 @@ class TrackingSessionController {
 
     this.currentSpeedMps = evalResult.smoothedSpeedMps;
 
+    // Auto-Pause logic when enabled: freeze elapsed time after 25s stationary; resume automatically on movement
+    const isMovingNow =
+      evalResult.deltaDistanceM > 0 || evalResult.smoothedSpeedMps >= 0.7;
+    if (isMovingNow) {
+      this.lastMovingAtMs = now;
+      if (this.isAutoPaused && this.session.pauseStartedAt != null) {
+        const added = Math.max(0, now - this.session.pauseStartedAt);
+        this.session = {
+          ...this.session,
+          pausedTotalMs: this.session.pausedTotalMs + added,
+          pauseStartedAt: undefined,
+        };
+        this.isAutoPaused = false;
+      }
+    } else if (
+      this.autoPause &&
+      this.points.length >= 2 &&
+      !this.isAutoPaused &&
+      this.lastMovingAtMs !== null &&
+      now - this.lastMovingAtMs >= 25_000
+    ) {
+      this.isAutoPaused = true;
+      this.session = {
+        ...this.session,
+        pauseStartedAt: now,
+        lastUpdated: now,
+      };
+      await idbCache.saveTrackingSession(this.session);
+      this.emit();
+      return;
+    }
+
+    if (this.isAutoPaused) {
+      this.emit();
+      return;
+    }
+
     if (!evalResult.accepted) {
       this.emit();
       return;
@@ -656,6 +751,7 @@ class TrackingSessionController {
       heading:
         heading !== null && Number.isFinite(heading) ? Math.round(heading) : null,
       elevationSource: resolvedElev.source,
+      ...(this.heartRateBpm !== null ? {heartRateBpm: this.heartRateBpm} : {}),
     };
 
     this.points.push(nextPoint);
@@ -790,6 +886,36 @@ class TrackingSessionController {
 
   dismissBackgroundGapWarning(): void {
     this.backgroundGapWarning = null;
+    this.emit();
+  }
+
+  async connectHeartRateSensor(): Promise<string> {
+    this.disconnectHeartRateSensor();
+    const hrSession = await connectBleHeartRateMonitor(
+      (bpm) => {
+        this.heartRateBpm = bpm;
+        this.emit();
+      },
+      () => {
+        this.bleHrSession = null;
+        this.heartRateBpm = null;
+        this.hrDeviceName = null;
+        this.emit();
+      }
+    );
+    this.bleHrSession = hrSession;
+    this.hrDeviceName = hrSession.deviceName;
+    this.emit();
+    return hrSession.deviceName;
+  }
+
+  disconnectHeartRateSensor(): void {
+    if (this.bleHrSession) {
+      this.bleHrSession.disconnect();
+      this.bleHrSession = null;
+    }
+    this.heartRateBpm = null;
+    this.hrDeviceName = null;
     this.emit();
   }
 

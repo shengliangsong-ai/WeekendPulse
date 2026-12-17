@@ -42,6 +42,8 @@ export interface TrackingSession {
   startAddress?: string;
   endAddress?: string;
   maxDurationReached?: boolean;
+  avgHeartRateBpm?: number | null;
+  maxHeartRateBpm?: number | null;
   youtubeUrl?: string;
   youtubeVideoId?: string;
   youtubeTitle?: string;
@@ -61,6 +63,7 @@ export interface GpsPointRecord {
   speed: number | null; // m/s smoothed
   heading: number | null;
   elevationSource?: ElevationSource;
+  heartRateBpm?: number | null;
 }
 
 export type MediaType = 'photo' | 'video';
@@ -145,6 +148,7 @@ export interface UserPreferences {
   enableOptionalReverseGeocode: boolean;
   preferMp4Video: boolean;
   keepScreenAwake: boolean;
+  autoPause: boolean;
 }
 
 export interface StorageQuotaInfo {
@@ -184,6 +188,9 @@ export interface LiveTrackingSnapshot {
   gpsStatus: 'waiting' | 'locked' | 'weak' | 'stale' | 'denied' | 'unsupported';
   lastFixAgeSec: number | null;
   isStale: boolean;
+  isAutoPaused: boolean;
+  heartRateBpm: number | null;
+  hrDeviceName: string | null;
   wakeLockActive: boolean;
   visibilityState: 'visible' | 'hidden';
   recoverableSession: TrackingSession | null;

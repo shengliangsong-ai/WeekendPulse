@@ -1,8 +1,10 @@
 import {useState} from 'react';
 import type {ElevationSample} from '../types/cycling';
+import type {SpeedUnit} from '../types/tracking';
 
 interface ElevationProfileChartProps {
   samples: ElevationSample[];
+  speedUnit?: SpeedUnit;
   height?: number;
   highlightProgress?: number; // 0..1 optional live progress marker
   onHoverSample?: (sample: ElevationSample | null) => void;
@@ -10,11 +12,14 @@ interface ElevationProfileChartProps {
 
 export function ElevationProfileChart({
   samples,
+  speedUnit = 'mph',
   height = 160,
   highlightProgress,
   onHoverSample,
 }: ElevationProfileChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const elevUnit = speedUnit === 'mph' ? 'ft' : 'm';
+  const distUnit = speedUnit === 'mph' ? 'mi' : 'km';
 
   if (!samples || samples.length < 2) {
     return (
@@ -127,7 +132,7 @@ export function ElevationProfileChart({
         <div className="mb-1 flex items-center justify-end gap-4 text-[11px] font-medium text-slate-600 px-1">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-amber-600 inline-block" />
-            Elevation (ft)
+            Elevation ({elevUnit})
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-rose-600 inline-block" />
@@ -188,7 +193,8 @@ export function ElevationProfileChart({
               textAnchor="end"
               className="fill-slate-400 text-[10px] font-mono"
             >
-              {Math.round(tick.val)}ft
+              {Math.round(tick.val)}
+              {elevUnit}
             </text>
           </g>
         ))}
@@ -225,7 +231,7 @@ export function ElevationProfileChart({
           textAnchor="middle"
           className="fill-slate-700 text-[10px] font-mono font-semibold"
         >
-          Peak {peakPt.sample.elevationFt.toLocaleString()} ft
+          Peak {peakPt.sample.elevationFt.toLocaleString()} {elevUnit}
         </text>
 
         {/* Interactive scrubber */}
@@ -270,16 +276,18 @@ export function ElevationProfileChart({
             textAnchor={idx === 0 ? 'start' : idx === 4 ? 'end' : 'middle'}
             className="fill-slate-400 text-[10px] font-mono"
           >
-            {(maxDist * frac).toFixed(1)} mi
+            {(maxDist * frac).toFixed(1)} {distUnit}
           </text>
         ))}
       </svg>
 
       {activePt && (
         <div className="mt-1 flex items-center justify-between text-xs text-slate-600 font-mono tabular-nums px-1">
-          <span>Mile {activePt.sample.distanceMi.toFixed(1)}</span>
           <span>
-            {activePt.sample.elevationFt.toLocaleString()} ft
+            {activePt.sample.distanceMi.toFixed(1)} {distUnit}
+          </span>
+          <span>
+            {activePt.sample.elevationFt.toLocaleString()} {elevUnit}
             {activePt.sample.gradePct !== undefined
               ? ` · ${activePt.sample.gradePct > 0 ? '+' : ''}${activePt.sample.gradePct}% grade`
               : ''}

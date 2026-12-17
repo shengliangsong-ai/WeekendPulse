@@ -209,10 +209,10 @@ export function OfflineTrailMap({
           <Layers className="w-3.5 h-3.5 text-amber-600 shrink-0" />
           <span className="font-semibold">
             {canShowGoogle
-              ? 'Google Maps Live Layer'
+              ? 'Google Map'
               : offlineFeatures.length > 0
-                ? 'Offline Vector Map Pack + GPS'
-                : 'Offline GPS Vector Grid ($0 API Cost)'}
+                ? 'Offline Map'
+                : 'Offline Route'}
           </span>
         </div>
 
@@ -453,20 +453,20 @@ export function OfflineTrailMap({
       {/* Media Lightbox Preview */}
       {previewItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl">
             <div className="flex items-center justify-between mb-3">
-              <div className="text-sm font-semibold text-white">
-                {previewItem.record.mediaType === 'video' ? 'Recorded Video' : 'Captured Photo'}{' '}
+              <div className="text-sm font-semibold text-slate-900">
+                {previewItem.record.mediaType === 'video' ? 'Video Clip' : 'Photo'}{' '}
                 · {new Date(previewItem.record.timestamp).toLocaleTimeString()}
               </div>
               <button
                 type="button"
                 onClick={() => setPreviewItem(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                 aria-label="Close media preview"
               >
                 <X className="w-4 h-4" />
@@ -478,18 +478,18 @@ export function OfflineTrailMap({
                 controls
                 playsInline
                 autoPlay
-                className="w-full max-h-[65vh] rounded-xl bg-black"
+                className="w-full max-h-[65vh] rounded-xl bg-slate-100"
               />
             ) : (
               <img
                 src={previewItem.url}
                 alt={previewItem.record.caption || 'Captured trip photo'}
-                className="w-full max-h-[65vh] object-contain rounded-xl bg-black"
+                className="w-full max-h-[65vh] object-contain rounded-xl bg-slate-100"
               />
             )}
             {previewItem.record.latitude !== null && previewItem.record.longitude !== null && (
-              <p className="mt-2 text-xs font-mono text-slate-400">
-                Location: {previewItem.record.latitude.toFixed(5)},{' '}
+              <p className="mt-2 text-xs font-mono text-slate-500">
+                {previewItem.record.latitude.toFixed(5)},{' '}
                 {previewItem.record.longitude.toFixed(5)}
               </p>
             )}

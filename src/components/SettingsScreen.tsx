@@ -5,9 +5,9 @@ import {
   Download,
   FileUp,
   HardDrive,
+  Heart,
   Layers,
   Mountain,
-  ShieldAlert,
   Smartphone,
   Trash2,
 } from 'lucide-react';
@@ -23,6 +23,7 @@ import {
 } from '../services/offlineMapPackService';
 import {trackingSessionController} from '../services/sessionManager';
 import {exportSessionsToZipArchive} from '../services/syncArchiveService';
+import {isWebBluetoothSupported} from '../services/wearableBluetooth';
 import type {
   MapAssetRecord,
   StorageQuotaInfo,
@@ -42,6 +43,10 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [runningDiag, setRunningDiag] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [hrDevice, setHrDevice] = useState<string | null>(
+    trackingSessionController.getSnapshot().hrDeviceName
+  );
+  const [hrBusy, setHrBusy] = useState(false);
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
@@ -55,6 +60,10 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
 
   useEffect(() => {
     void refreshSystemState();
+    const unsub = trackingSessionController.subscribe((snap) => {
+      setHrDevice(snap.hrDeviceName);
+    });
+    return unsub;
   }, [refreshSystemState]);
 
   const updatePrefField = async <K extends keyof UserPreferences>(
@@ -67,14 +76,38 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       allowOnlineGoogleElevation: next.enableOptionalGoogleElevation,
       allowOnlineReverseGeocode: next.enableOptionalReverseGeocode,
       keepScreenAwake: next.keepScreenAwake,
+      autoPause: next.autoPause,
     });
     onUpdatePrefs(next);
+  };
+
+  const handleToggleHeartRate = async () => {
+    if (hrDevice) {
+      trackingSessionController.disconnectHeartRateSensor();
+      setHrDevice(null);
+      setNotice('Heart-rate sensor disconnected.');
+      window.setTimeout(() => setNotice(null), 2500);
+      return;
+    }
+    setHrBusy(true);
+    try {
+      const name = await trackingSessionController.connectHeartRateSensor();
+      setHrDevice(name);
+      setNotice(`Connected heart-rate monitor: ${name}`);
+      window.setTimeout(() => setNotice(null), 3500);
+    } catch (err) {
+      setNotice(
+        err instanceof Error ? err.message : 'Unable to pair heart-rate monitor.'
+      );
+    } finally {
+      setHrBusy(false);
+    }
   };
 
   const handleDownloadBayPack = async () => {
     await downloadBuiltInOfflineMapPack();
     await refreshSystemState();
-    setNotice('Bay Area Offline Vector + DEM Map Pack cached in IndexedDB.');
+    setNotice('Bay Area offline map pack saved to device.');
     window.setTimeout(() => setNotice(null), 3500);
   };
 
@@ -125,7 +158,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     await idbCache.clearAllTrackingData();
     setConfirmClearAll(false);
     await refreshSystemState();
-    setNotice('All tracking sessions, GPS points, and media have been cleared from IndexedDB.');
+    setNotice('All saved trips, GPS tracks, and media have been cleared.');
   };
 
   return (
@@ -140,41 +173,67 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 className="text-xl font-bold text-slate-900">Settings &amp; Offline Storage</h1>
+            <h1 className="text-xl font-bold text-slate-900">Settings</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              Zero required cloud configuration · All tracking works offline at $0 API cost.
+              Units, offline maps, and sensors.
             </p>
           </div>
           <PWAInstallButton />
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Speed &amp; Distance Units
-            </label>
-            <div className="flex gap-2">
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                Units
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => void updatePrefField('unit', 'mph')}
+                  className={`flex-1 min-h-[44px] rounded-xl border text-sm font-semibold ${
+                    prefs.unit === 'mph'
+                      ? 'border-amber-500 bg-amber-50 text-amber-950'
+                      : 'border-slate-200 bg-white text-slate-700'
+                  }`}
+                >
+                  Imperial (mph · mi · ft)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void updatePrefField('unit', 'kmh')}
+                  className={`flex-1 min-h-[44px] rounded-xl border text-sm font-semibold ${
+                    prefs.unit === 'kmh'
+                      ? 'border-amber-500 bg-amber-50 text-amber-950'
+                      : 'border-slate-200 bg-white text-slate-700'
+                  }`}
+                >
+                  Metric (km/h · km · m)
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <div className="flex items-center gap-2.5 text-xs">
+                <Heart className="w-4 h-4 text-rose-600 shrink-0" />
+                <div>
+                  <div className="font-semibold text-slate-900">Heart Rate Sensor</div>
+                  <div className="text-slate-500">
+                    {hrDevice
+                      ? `Connected: ${hrDevice}`
+                      : isWebBluetoothSupported()
+                        ? 'Pair Bluetooth chest strap or watch'
+                        : 'Requires Chrome/Android Bluetooth'}
+                  </div>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => void updatePrefField('unit', 'mph')}
-                className={`flex-1 min-h-[44px] rounded-xl border text-sm font-semibold ${
-                  prefs.unit === 'mph'
-                    ? 'border-amber-500 bg-amber-50 text-amber-950'
-                    : 'border-slate-200 bg-white text-slate-700'
-                }`}
+                disabled={hrBusy || (!hrDevice && !isWebBluetoothSupported())}
+                onClick={() => void handleToggleHeartRate()}
+                className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 shrink-0"
               >
-                Imperial (mph · mi · ft)
-              </button>
-              <button
-                type="button"
-                onClick={() => void updatePrefField('unit', 'kmh')}
-                className={`flex-1 min-h-[44px] rounded-xl border text-sm font-semibold ${
-                  prefs.unit === 'kmh'
-                    ? 'border-amber-500 bg-amber-50 text-amber-950'
-                    : 'border-slate-200 bg-white text-slate-700'
-                }`}
-              >
-                Metric (km/h · km · m)
+                {hrDevice ? 'Disconnect' : hrBusy ? 'Pairing...' : 'Pair'}
               </button>
             </div>
           </div>
@@ -183,14 +242,29 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
             <label className="flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
+                checked={prefs.autoPause}
+                onChange={(e) => void updatePrefField('autoPause', e.target.checked)}
+                className="mt-1"
+              />
+              <div>
+                <div className="font-semibold text-slate-900">Auto-Pause When Stopped</div>
+                <div className="text-xs text-slate-500">
+                  Pauses timer during stops and resumes on movement.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
                 checked={prefs.keepScreenAwake}
                 onChange={(e) => void updatePrefField('keepScreenAwake', e.target.checked)}
                 className="mt-1"
               />
               <div>
-                <div className="font-semibold text-slate-900">Keep Screen Awake (Wake Lock)</div>
+                <div className="font-semibold text-slate-900">Keep Screen Awake</div>
                 <div className="text-xs text-slate-500">
-                  Prevents auto-lock while recording in foreground when supported.
+                  Prevents auto-lock while recording.
                 </div>
               </div>
             </label>
@@ -206,10 +280,10 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
               />
               <div>
                 <div className="font-semibold text-slate-900">
-                  Optional Reverse Geocoding
+                  Address Lookup
                 </div>
                 <div className="text-xs text-slate-500">
-                  Look up start/end street names when online (GPS coordinates remain authoritative).
+                  Resolve start and end street names when online.
                 </div>
               </div>
             </label>
@@ -225,10 +299,10 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
               />
               <div>
                 <div className="font-semibold text-slate-900">
-                  Optional Online Elevation Proxy Fallback
+                  Online Elevation Fallback
                 </div>
                 <div className="text-xs text-slate-500">
-                  Only calls cached /api/elevation if GPS altitude, barometer, and offline DEM are all unavailable.
+                  Used only when device altitude and offline DEM are missing.
                 </div>
               </div>
             </label>
@@ -242,10 +316,10 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Layers className="w-4 h-4 text-amber-600" />
-              Offline Vector Map Packs (IndexedDB)
+              Offline Map Packs
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Uses open vector road/trail geometry &amp; local DEM tiles (never caches proprietary Google tiles offline).
+              Local vector trails and DEM tiles stored on device.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -309,16 +383,16 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         )}
       </section>
 
-      {/* Elevation Resolution & REQUEST_DENIED Diagnostic */}
+      {/* Elevation Diagnostics */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Mountain className="w-4 h-4 text-emerald-600" />
-              Elevation Strategy &amp; API Diagnostics
+              Elevation Diagnostics
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Priority: 1) GPS Altitude → 2) Device Barometer → 3) Offline Local DEM → 4) Optional Cached Server Proxy.
+              Uses GPS altitude, barometer, offline DEM, then online fallback.
             </p>
           </div>
           <button
@@ -328,28 +402,28 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
             <Activity className="w-3.5 h-3.5 text-amber-600" />
-            {runningDiag ? 'Checking...' : 'Run Elevation Diagnostic'}
+            {runningDiag ? 'Checking...' : 'Check Elevation'}
           </button>
         </div>
 
         {diag && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5">
             <div className="flex flex-wrap gap-4 font-mono text-slate-700">
-              <span>GPS: {diag.gpsSensorSupported ? 'Supported' : 'No'}</span>
-              <span>Barometer: {diag.barometerSupported ? 'Available' : 'Not exposed'}</span>
+              <span>GPS: {diag.gpsSensorSupported ? 'Ready' : 'No'}</span>
+              <span>Barometer: {diag.barometerSupported ? 'Available' : 'Unavailable'}</span>
               <span>Offline DEMs: {diag.offlineDemCount}</span>
-              <span>Server Proxy: {diag.onlineProxyStatus.toUpperCase()}</span>
+              <span>Online Fallback: {diag.onlineProxyStatus.toUpperCase()}</span>
             </div>
             <p className="text-slate-700 leading-relaxed">{diag.diagnosticDetail}</p>
           </div>
         )}
       </section>
 
-      {/* IndexedDB Quota & Data Management */}
+      {/* Local Storage & Backups */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
         <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
           <HardDrive className="w-4 h-4 text-sky-600" />
-          IndexedDB Local Storage Quota
+          Device Storage
         </h2>
         {quota ? (
           <div className="text-xs text-slate-700 space-y-1.5">
@@ -412,70 +486,58 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         </div>
       </section>
 
-      {/* Honest Background GPS Compatibility Matrix + Capacitor iOS CoreLocation Guide */}
+      {/* Background Location Capabilities */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
         <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
           <Smartphone className="w-4 h-4 text-slate-700" />
-          Background Location Capabilities &amp; Native iOS Architecture
+          Background Location Support
         </h2>
-        <p className="text-xs text-slate-600">
-          Weekend Pulse distinguishes foreground browser tracking from operating-system background execution:
-        </p>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500">
                 <th className="py-2 pr-3">Platform</th>
-                <th className="py-2 pr-3">Foreground GPS + Media</th>
-                <th className="py-2">Screen-Locked / Background Behavior</th>
+                <th className="py-2 pr-3">Foreground GPS</th>
+                <th className="py-2">Screen Locked</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-slate-800">
               <tr>
-                <td className="py-2 pr-3 font-semibold">iOS Safari &amp; iOS PWA</td>
+                <td className="py-2 pr-3 font-semibold">iOS Safari / PWA</td>
                 <td className="py-2 pr-3 text-emerald-700 font-medium">Supported</td>
                 <td className="py-2">
-                  Suspended by iOS shortly after lock; IndexedDB checkpoints preserve all data &amp; recover seamlessly on return.
+                  Paused by iOS after screen lock; saved checkpoints recover on return.
                 </td>
               </tr>
               <tr>
                 <td className="py-2 pr-3 font-semibold">Android Chrome / PWA</td>
                 <td className="py-2 pr-3 text-emerald-700 font-medium">Supported</td>
                 <td className="py-2">
-                  Wake Lock + IndexedDB recovery; OS battery saver may throttle GPS updates when screen is off.
+                  Wake lock + auto-recovery; battery saver may throttle background fixes.
                 </td>
               </tr>
               <tr>
                 <td className="py-2 pr-3 font-semibold">Desktop Chrome / Edge</td>
                 <td className="py-2 pr-3 text-emerald-700 font-medium">Supported</td>
                 <td className="py-2">
-                  Continuous while browser remains open; background tabs may be timer-throttled.
+                  Active while open; background tabs may be throttled.
                 </td>
               </tr>
               <tr>
-                <td className="py-2 pr-3 font-semibold">Optional Capacitor iOS Wrapper</td>
+                <td className="py-2 pr-3 font-semibold">Native iOS App</td>
                 <td className="py-2 pr-3 text-emerald-700 font-medium">Supported</td>
                 <td className="py-2">
-                  Full continuous locked-screen CoreLocation GPS via native background mode.
+                  Continuous locked-screen GPS via background location permission.
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700 space-y-1.5">
-          <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-            <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
-            Optional Capacitor Native iOS Build Recipe (For True Locked-Screen GPS)
-          </div>
-          <p>
-            If you need guaranteed background GPS while your iPhone stays locked in a pocket, wrap this Vite build with Capacitor (<code>@capacitor/ios</code> + <code>@capacitor-community/background-geolocation</code>), enable <code>UIBackgroundModes: ["location"]</code> and <code>NSLocationAlwaysAndWhenInUseUsageDescription</code> in <code>Info.plist</code>, and feed native CoreLocation fixes directly into <code>trackingController</code>.
-          </p>
-          <div className="flex items-center gap-1.5 text-emerald-700 font-medium pt-0.5">
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            Wall-clock startTime, pause offsets, and IndexedDB checkpoints guarantee zero data loss across restarts either way.
-          </div>
+        <div className="flex items-center gap-1.5 text-xs text-emerald-700 font-medium pt-1">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          Checkpoints save continuously on device so interrupted trips resume cleanly.
         </div>
       </section>
     </div>
