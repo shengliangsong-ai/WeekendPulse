@@ -34,13 +34,29 @@ const DEFAULT_PREFS: UserPreferences = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('track');
+  const [initialSyncCode, setInitialSyncCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('sync') ?? '';
+    const digits = raw.replace(/\D/g, '').slice(0, 6);
+    return /^\d{6}$/.test(digits) ? digits : null;
+  });
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
+    initialSyncCode ? 'trips' : 'track'
+  );
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
   const [snapshot, setSnapshot] = useState<LiveTrackingSnapshot>(() =>
     trackingSessionController.getSnapshot()
   );
   const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    if (initialSyncCode && typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('sync');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    }
+  }, [initialSyncCode]);
 
   useEffect(() => {
     const unsubTrack = trackingSessionController.subscribe(setSnapshot);
@@ -204,6 +220,8 @@ export default function App() {
               selectedSessionId={selectedTripId}
               onSelectSession={setSelectedTripId}
               onStartNewTrip={() => setActiveTab('track')}
+              initialSyncCode={initialSyncCode}
+              onConsumeSyncCode={() => setInitialSyncCode(null)}
             />
           )}
 

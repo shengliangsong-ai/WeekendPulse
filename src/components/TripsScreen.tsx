@@ -1,13 +1,19 @@
 import {
   CheckSquare,
+  Copy,
   Download,
   FileUp,
+  Film,
   MapPin,
   Package,
+  QrCode,
   Search,
+  Send,
   Square,
   Trash2,
+  X,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   distanceUnitLabel,
@@ -21,6 +27,8 @@ import {
   exportSessionsToZipArchive,
   importGpxFileToTrackingSession,
   importSessionsFromZipArchive,
+  receiveSessionsFromTransferRelay,
+  sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
 import type {SpeedUnit, SyncJobRecord, TrackingSession} from '../types/tracking';
 import {TripSummaryView} from './TripSummaryView';
@@ -30,6 +38,8 @@ interface TripsScreenProps {
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   onStartNewTrip: () => void;
+  initialSyncCode?: string | null;
+  onConsumeSyncCode?: () => void;
 }
 
 export function TripsScreen({
@@ -37,6 +47,8 @@ export function TripsScreen({
   selectedSessionId,
   onSelectSession,
   onStartNewTrip,
+  initialSyncCode = null,
+  onConsumeSyncCode,
 }: TripsScreenProps) {
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [syncJobs, setSyncJobs] = useState<SyncJobRecord[]>([]);
@@ -47,6 +59,20 @@ export function TripsScreen({
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [busyZip, setBusyZip] = useState(false);
+  const [initialSectionFocus, setInitialSectionFocus] = useState<'video' | null>(null);
+
+  // Phone -> Computer 6-digit Transfer Relay State
+  const [showReceiveBox, setShowReceiveBox] = useState(false);
+  const [receiveCode, setReceiveCode] = useState('');
+  const [relayResult, setRelayResult] = useState<{
+    code: string;
+    expiresAt: number;
+    bytes: number;
+    totalFiles: number;
+    qrDataUrl: string;
+    shareUrl: string;
+  } | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   const importZipRef = useRef<HTMLInputElement | null>(null);
   const importGpxRef = useRef<HTMLInputElement | null>(null);
@@ -68,6 +94,33 @@ export function TripsScreen({
   useEffect(() => {
     void loadTrips();
   }, [loadTrips, selectedSessionId]);
+
+  useEffect(() => {
+    if (!initialSyncCode) return;
+    setShowReceiveBox(true);
+    setReceiveCode(initialSyncCode);
+    onConsumeSyncCode?.();
+    void (async () => {
+      setBusyZip(true);
+      setSyncError(null);
+      try {
+        const res = await receiveSessionsFromTransferRelay(initialSyncCode);
+        await loadTrips();
+        if (res.importedSessions.length === 1) {
+          onSelectSession(res.importedSessions[0].id);
+        }
+        setShowReceiveBox(false);
+        setReceiveCode('');
+        setSyncNotice(
+          `Synced ${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s) from phone.`
+        );
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Sync code failed.');
+      } finally {
+        setBusyZip(false);
+      }
+    })();
+  }, [initialSyncCode, loadTrips, onConsumeSyncCode, onSelectSession]);
 
   const toggleChecked = (id: string) => {
     setCheckedIds((prev) => {
@@ -143,6 +196,60 @@ export function TripsScreen({
     }
   };
 
+  const handleSendToComputer = async () => {
+    const targetIds =
+      checkedIds.size > 0
+        ? Array.from(checkedIds)
+        : sessions.map((s) => s.id);
+    if (targetIds.length === 0) return;
+
+    setBusyZip(true);
+    setSyncError(null);
+    try {
+      const res = await sendSessionsToTransferRelay(targetIds);
+      const shareUrl = `${window.location.origin}/?sync=${res.code}`;
+      const qrDataUrl = await QRCode.toDataURL(shareUrl, {
+        width: 180,
+        margin: 1,
+      });
+      setRelayResult({
+        code: res.code,
+        expiresAt: res.expiresAt,
+        bytes: res.bytes,
+        totalFiles: res.totalFiles,
+        qrDataUrl,
+        shareUrl,
+      });
+      setCopiedCode(false);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Unable to send trips.');
+    } finally {
+      setBusyZip(false);
+    }
+  };
+
+  const handleReceiveFromPhone = async () => {
+    setBusyZip(true);
+    setSyncError(null);
+    try {
+      const res = await receiveSessionsFromTransferRelay(receiveCode);
+      await loadTrips();
+      if (res.importedSessions.length === 1) {
+        onSelectSession(res.importedSessions[0].id);
+      }
+      setShowReceiveBox(false);
+      setReceiveCode('');
+      setSyncNotice(
+        `Synced ${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s).`
+      );
+      window.setTimeout(() => setSyncNotice(null), 5000);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Receive failed.');
+    } finally {
+      setBusyZip(false);
+    }
+  };
+
   const handleDeleteTrip = async (id: string) => {
     await idbCache.deleteTrackingSessionCascade(id);
     setConfirmDeleteId(null);
@@ -159,7 +266,11 @@ export function TripsScreen({
       <TripSummaryView
         sessionId={selectedSessionId}
         speedUnit={speedUnit}
-        onBack={() => onSelectSession(null)}
+        initialFocus={initialSectionFocus}
+        onBack={() => {
+          setInitialSectionFocus(null);
+          onSelectSession(null);
+        }}
         onSessionUpdated={(updated) => {
           setSessions((prev) =>
             prev.map((s) => (s.id === updated.id ? updated : s))
@@ -179,13 +290,35 @@ export function TripsScreen({
       <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-bold text-slate-900">Recorded Trips</h1>
+            <h1 className="text-xl font-bold text-slate-900">Trips &amp; Sync</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              Saved locally · Export ZIP or GPX anytime.
+              Sync phone to computer, review tracks, create video &amp; upload to YouTube.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyZip || sessions.length === 0}
+              onClick={() => void handleSendToComputer()}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-45 inline-flex items-center gap-1.5"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {checkedIds.size > 0
+                ? `Send ${checkedIds.size} to Computer`
+                : 'Send to Computer'}
+            </button>
+
+            <button
+              type="button"
+              disabled={busyZip}
+              onClick={() => setShowReceiveBox((v) => !v)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <QrCode className="w-3.5 h-3.5 text-amber-600" />
+              Receive from Phone
+            </button>
+
             <button
               type="button"
               disabled={busyZip || sessions.length === 0}
@@ -195,7 +328,7 @@ export function TripsScreen({
               <Download className="w-3.5 h-3.5 text-amber-400" />
               {checkedIds.size > 0
                 ? `Export ${checkedIds.size} ZIP`
-                : 'Export All ZIP'}
+                : 'Export ZIP'}
             </button>
 
             <button
@@ -239,6 +372,82 @@ export function TripsScreen({
             />
           </div>
         </div>
+
+        {/* Receive from Phone Transfer Code Box */}
+        {showReceiveBox && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-slate-800">
+              <div className="font-bold">Receive Trips from Phone</div>
+              <div className="text-slate-600">
+                Enter the 6-digit code shown on your phone to sync routes, elevation, photos, and videos.
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={receiveCode}
+                onChange={(e) => setReceiveCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="123456"
+                className="w-28 min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-center font-mono text-base font-bold tracking-widest text-slate-900"
+              />
+              <button
+                type="button"
+                disabled={busyZip || receiveCode.length !== 6}
+                onClick={() => void handleReceiveFromPhone()}
+                className="min-h-[40px] px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-45"
+              >
+                {busyZip ? 'Syncing...' : 'Sync Now'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Transfer Code Card (on Phone) */}
+        {relayResult && (
+          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="space-y-1.5 text-center sm:text-left">
+              <div className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                Ready for Computer
+              </div>
+              <div className="text-3xl font-mono font-bold tracking-[0.22em] text-slate-900">
+                {relayResult.code}
+              </div>
+              <p className="text-xs text-slate-600">
+                Open Weekend Pulse on your computer → <strong>Trips → Receive from Phone</strong> and enter this code (valid 30 min ·{' '}
+                {(relayResult.bytes / (1024 * 1024)).toFixed(2)} MB).
+              </p>
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(relayResult.shareUrl);
+                    setCopiedCode(true);
+                    window.setTimeout(() => setCopiedCode(false), 2000);
+                  }}
+                  className="min-h-[34px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {copiedCode ? 'Copied Link' : 'Copy Sync Link'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRelayResult(null)}
+                  className="min-h-[34px] px-2.5 rounded-lg text-xs text-slate-600 hover:bg-emerald-100 inline-flex items-center gap-1"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            <img
+              src={relayResult.qrDataUrl}
+              alt={`Sync QR code ${relayResult.code}`}
+              className="w-32 h-32 rounded-xl border border-slate-200 bg-white p-1.5 shrink-0"
+            />
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px]">
@@ -326,7 +535,10 @@ export function TripsScreen({
 
                   <button
                     type="button"
-                    onClick={() => onSelectSession(s.id)}
+                    onClick={() => {
+                      setInitialSectionFocus(null);
+                      onSelectSession(s.id);
+                    }}
                     className="flex-1 text-left min-w-0"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -356,7 +568,19 @@ export function TripsScreen({
                     </div>
                   </button>
 
-                  <div className="shrink-0 flex items-center gap-1">
+                  <div className="shrink-0 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialSectionFocus('video');
+                        onSelectSession(s.id);
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 inline-flex items-center gap-1"
+                    >
+                      <Film className="w-3.5 h-3.5 text-amber-600" />
+                      <span className="hidden sm:inline">Video &amp; YouTube</span>
+                      <span className="sm:hidden">Video</span>
+                    </button>
                     {confirmDeleteId === s.id ? (
                       <div className="flex items-center gap-1">
                         <button

@@ -476,3 +476,75 @@ export async function importGpxFileToTrackingSession(file: File): Promise<{
 
   return {session, pointsCount: points.length};
 }
+
+/**
+ * Bundles selected sessions into a SHA-256 verified ZIP and uploads to the temporary
+ * 6-digit Transfer Relay so the user can pull them straight onto their computer.
+ */
+export async function sendSessionsToTransferRelay(sessionIds: string[]): Promise<{
+  code: string;
+  expiresAt: number;
+  bytes: number;
+  fileName: string;
+  totalFiles: number;
+}> {
+  if (sessionIds.length === 0) {
+    throw new Error('Select at least one trip to send.');
+  }
+  const exported = await exportSessionsToZipArchive(sessionIds);
+  const res = await fetch('/api/sync-relay', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/zip',
+    },
+    body: exported.blob,
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: string;
+    expiresAt?: number;
+    bytes?: number;
+    error?: string;
+  };
+  if (!res.ok || !payload.code) {
+    throw new Error(
+      payload.error || `Transfer upload failed (${res.status}). Use Export ZIP instead.`
+    );
+  }
+
+  return {
+    code: payload.code,
+    expiresAt: payload.expiresAt ?? Date.now() + 30 * 60 * 1000,
+    bytes: payload.bytes ?? exported.blob.size,
+    fileName: exported.fileName,
+    totalFiles: exported.totalFiles,
+  };
+}
+
+/**
+ * Downloads a trip archive by 6-digit Transfer Code from the server relay,
+ * verifies all SHA-256 file checksums, and commits sessions + media into IndexedDB.
+ */
+export async function receiveSessionsFromTransferRelay(rawCode: string): Promise<{
+  importedSessions: TrackingSession[];
+  totalPoints: number;
+  totalMedia: number;
+}> {
+  const code = rawCode.replace(/\D/g, '').slice(0, 6);
+  if (!/^\d{6}$/.test(code)) {
+    throw new Error('Enter the 6-digit transfer code shown on your phone.');
+  }
+
+  const res = await fetch(`/api/sync-relay/${code}`);
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as {error?: string};
+    throw new Error(errBody.error || `Unable to retrieve transfer ${code}.`);
+  }
+
+  const zipBlob = await res.blob();
+  const file = new File([zipBlob], `weekend-pulse-sync-${code}.zip`, {
+    type: 'application/zip',
+  });
+  return importSessionsFromZipArchive(file);
+}
+

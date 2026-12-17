@@ -15,6 +15,7 @@ import {
   Mountain,
   Music,
   PackageCheck,
+  Send,
   Trash2,
   Upload,
   Youtube,
@@ -36,6 +37,7 @@ import {importExternalMediaFiles} from '../services/mediaCaptureService';
 import {
   downloadGpxForSession,
   exportSessionsToZipArchive,
+  sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
@@ -65,6 +67,7 @@ import {SpeedProfileChart, type SpeedSample} from './SpeedProfileChart';
 interface TripSummaryViewProps {
   sessionId: string;
   speedUnit: SpeedUnit;
+  initialFocus?: 'video' | null;
   onBack: () => void;
   onSessionUpdated: (updated: TrackingSession) => void;
 }
@@ -72,6 +75,7 @@ interface TripSummaryViewProps {
 export function TripSummaryView({
   sessionId,
   speedUnit,
+  initialFocus = null,
   onBack,
   onSessionUpdated,
 }: TripSummaryViewProps) {
@@ -127,6 +131,10 @@ export function TripSummaryView({
   const [ytConfirmOpen, setYtConfirmOpen] = useState(false);
   const [ytProgress, setYtProgress] = useState(0);
   const [ytError, setYtError] = useState<string | null>(null);
+  const [manualYtUrl, setManualYtUrl] = useState('');
+  const [sendCodeResult, setSendCodeResult] = useState<string | null>(null);
+  const [sendingRelay, setSendingRelay] = useState(false);
+  const videoStudioSectionRef = useRef<HTMLElement | null>(null);
 
   const loadSessionBundle = useCallback(async () => {
     setLoading(true);
@@ -142,6 +150,7 @@ export function TripSummaryView({
       if (s) {
         setDraftTitle(s.title);
         setYtTitle(s.title);
+        setManualYtUrl(s.youtubeUrl ?? '');
         setYtDesc(
           `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
             speedUnit
@@ -159,6 +168,14 @@ export function TripSummaryView({
   useEffect(() => {
     void loadSessionBundle();
   }, [loadSessionBundle]);
+
+  useEffect(() => {
+    if (!loading && initialFocus === 'video' && videoStudioSectionRef.current) {
+      window.setTimeout(() => {
+        videoStudioSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
+      }, 60);
+    }
+  }, [loading, initialFocus]);
 
   // Create and cleanly revoke ObjectURLs for session media items
   useEffect(() => {
@@ -364,6 +381,20 @@ export function TripSummaryView({
     window.setTimeout(() => setStatusNotice(null), 3500);
   };
 
+  const handleSendThisTrip = async () => {
+    if (!session || sendingRelay) return;
+    setSendingRelay(true);
+    try {
+      const res = await sendSessionsToTransferRelay([session.id]);
+      setSendCodeResult(res.code);
+      setStatusNotice(`Transfer code ready: ${res.code} (valid 30 min on your computer).`);
+    } catch (err) {
+      setStatusNotice(err instanceof Error ? err.message : 'Transfer upload failed.');
+    } finally {
+      setSendingRelay(false);
+    }
+  };
+
   const handleExportJson = () => {
     if (!session) return;
     const payload = JSON.stringify({session, points}, null, 2);
@@ -470,6 +501,45 @@ export function TripSummaryView({
     }
   };
 
+  const handleSaveManualYouTubeUrl = async () => {
+    if (!session) return;
+    const trimmed = manualYtUrl.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      const valid =
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        (host === 'youtube.com' ||
+          host === 'www.youtube.com' ||
+          host === 'm.youtube.com' ||
+          host === 'youtu.be');
+      if (!valid) {
+        setYtError('Enter a valid youtube.com or youtu.be link.');
+        return;
+      }
+      const videoId =
+        host === 'youtu.be'
+          ? parsed.pathname.slice(1).split('/')[0] || undefined
+          : parsed.searchParams.get('v') || undefined;
+      const updated: TrackingSession = {
+        ...session,
+        youtubeUrl: trimmed,
+        youtubeVideoId: videoId,
+        youtubeTitle: ytTitle.trim() || session.title,
+        lastUpdated: Date.now(),
+      };
+      await idbCache.saveTrackingSession(updated);
+      setSession(updated);
+      onSessionUpdated(updated);
+      setYtError(null);
+      setStatusNotice('YouTube link saved to this trip.');
+      window.setTimeout(() => setStatusNotice(null), 3000);
+    } catch {
+      setYtError('Enter a valid youtube.com or youtu.be URL.');
+    }
+  };
+
   if (loading) {
     return (
       <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
@@ -511,6 +581,25 @@ export function TripSummaryView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={sendingRelay}
+            onClick={() => void handleSendThisTrip()}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {sendingRelay ? 'Sending...' : 'Send to Computer'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              videoStudioSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'})
+            }
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 text-xs font-semibold hover:bg-amber-100 inline-flex items-center gap-1.5"
+          >
+            <Film className="w-3.5 h-3.5 text-amber-600" />
+            Video &amp; YouTube
+          </button>
+          <button
+            type="button"
             onClick={() => void handleExportZip()}
             className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
           >
@@ -545,6 +634,22 @@ export function TripSummaryView({
           </button>
         </div>
       </div>
+
+      {sendCodeResult && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
+          <span>
+            Enter code <strong className="font-mono text-base tracking-widest mx-1">{sendCodeResult}</strong> in{' '}
+            <strong>Trips → Receive from Phone</strong> on your computer (valid 30 min).
+          </span>
+          <button
+            type="button"
+            onClick={() => setSendCodeResult(null)}
+            className="font-semibold text-emerald-800 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {statusNotice && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
@@ -875,7 +980,10 @@ export function TripSummaryView({
       </section>
 
       {/* Customizable Video Memory Studio */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+      <section
+        ref={videoStudioSectionRef}
+        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4 scroll-mt-20"
+      >
         <div>
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <Film className="w-5 h-5 text-amber-600" />
@@ -1224,8 +1332,26 @@ export function TripSummaryView({
               </button>
             )
           ) : (
-            <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-              YouTube upload isn&apos;t configured here. Download the video above to upload manually.
+            <div className="w-full space-y-2.5">
+              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                Direct YouTube sign-in isn&apos;t configured on this host. Generate &amp; download the video above, upload to YouTube Studio, then save its link below:
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  value={manualYtUrl}
+                  onChange={(e) => setManualYtUrl(e.target.value)}
+                  placeholder="https://youtu.be/..."
+                  className="flex-1 min-w-[200px] min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveManualYouTubeUrl()}
+                  className="min-h-[40px] px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                >
+                  Save YouTube Link
+                </button>
+              </div>
             </div>
           )}
         </div>

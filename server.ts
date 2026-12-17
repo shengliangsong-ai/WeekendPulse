@@ -73,6 +73,7 @@ const OWNER_AUTH_FILE = path.resolve(DATA_DIR, 'owner-auth.json');
 const OWNER_PROFILE_FILE = path.resolve(DATA_DIR, 'owner-profile.json');
 const TEAMMATES_FILE = path.resolve(DATA_DIR, 'teammates.json');
 const RSVPS_FILE = path.resolve(DATA_DIR, 'rsvps.json');
+const SYNC_RELAY_DIR = path.resolve(DATA_DIR, 'sync-relay');
 const MULTISPORT_SEED_FLAG = path.resolve(DATA_DIR, '.multisport-seeded-v2.flag');
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -2927,6 +2928,146 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Failed to reach Google Elevation API.',
       });
     }
+  });
+
+  // Phone -> Computer 6-digit Transfer Relay (temporary 30-min verified ZIP storage)
+  const RELAY_TTL_MS = 30 * 60 * 1000;
+  const MAX_RELAY_SLOTS = 15;
+  const relayUploadHits = new Map<string, number[]>();
+
+  function pruneExpiredRelays() {
+    fs.mkdirSync(SYNC_RELAY_DIR, {recursive: true});
+    const now = Date.now();
+    const metaFiles = fs
+      .readdirSync(SYNC_RELAY_DIR)
+      .filter((f) => f.endsWith('.json'));
+    const active: Array<{code: string; createdAt: number}> = [];
+
+    for (const mf of metaFiles) {
+      const code = mf.replace(/\.json$/, '');
+      const metaPath = resolveInside(SYNC_RELAY_DIR, mf);
+      const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
+      if (!metaPath || !zipPath) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+          expiresAt?: number;
+          createdAt?: number;
+        };
+        if (!meta.expiresAt || meta.expiresAt <= now || !fs.existsSync(zipPath)) {
+          fs.rmSync(metaPath, {force: true});
+          fs.rmSync(zipPath, {force: true});
+        } else {
+          active.push({code, createdAt: meta.createdAt ?? 0});
+        }
+      } catch {
+        fs.rmSync(metaPath, {force: true});
+        fs.rmSync(zipPath, {force: true});
+      }
+    }
+
+    if (active.length > MAX_RELAY_SLOTS) {
+      active.sort((a, b) => a.createdAt - b.createdAt);
+      for (const stale of active.slice(0, active.length - MAX_RELAY_SLOTS)) {
+        const m = resolveInside(SYNC_RELAY_DIR, `${stale.code}.json`);
+        const z = resolveInside(SYNC_RELAY_DIR, `${stale.code}.zip`);
+        if (m) fs.rmSync(m, {force: true});
+        if (z) fs.rmSync(z, {force: true});
+      }
+    }
+  }
+
+  app.post(
+    '/api/sync-relay',
+    express.raw({type: ['application/zip', 'application/octet-stream'], limit: '60mb'}),
+    (req, res) => {
+      const ipKey = req.ip || req.socket.remoteAddress || 'local';
+      const now = Date.now();
+      const recent = (relayUploadHits.get(ipKey) ?? []).filter(
+        (t) => now - t < 15 * 60 * 1000
+      );
+      if (recent.length >= 20) {
+        res.status(429).json({
+          error: 'Too many transfer uploads. Please wait a few minutes and try again.',
+        });
+        return;
+      }
+      recent.push(now);
+      relayUploadHits.set(ipKey, recent);
+
+      const buf = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buf || buf.length < 30) {
+        res.status(400).json({error: 'Valid trip ZIP archive binary is required.'});
+        return;
+      }
+      // Verify standard ZIP local file header magic bytes ('PK\x03\x04')
+      if (buf[0] !== 0x50 || buf[1] !== 0x4b || buf[2] !== 0x03 || buf[3] !== 0x04) {
+        res.status(400).json({error: 'Uploaded payload is not a valid ZIP archive.'});
+        return;
+      }
+
+      pruneExpiredRelays();
+
+      let code = '';
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const candidate = String(crypto.randomInt(100_000, 999_999));
+        const metaCheck = resolveInside(SYNC_RELAY_DIR, `${candidate}.json`);
+        if (metaCheck && !fs.existsSync(metaCheck)) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) {
+        res.status(503).json({error: 'Transfer relay busy. Please retry.'});
+        return;
+      }
+
+      const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
+      const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
+      if (!zipPath || !metaPath) {
+        res.status(500).json({error: 'Invalid transfer relay path.'});
+        return;
+      }
+
+      const expiresAt = now + RELAY_TTL_MS;
+      fs.writeFileSync(zipPath, buf);
+      fs.writeFileSync(
+        metaPath,
+        JSON.stringify({code, createdAt: now, expiresAt, bytes: buf.length}),
+        'utf8'
+      );
+
+      res.status(201).json({
+        code,
+        expiresAt,
+        bytes: buf.length,
+      });
+    }
+  );
+
+  app.get('/api/sync-relay/:code', (req, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      res.status(400).json({error: 'Transfer code must be 6 digits.'});
+      return;
+    }
+
+    pruneExpiredRelays();
+
+    const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
+    if (!zipPath || !metaPath || !fs.existsSync(zipPath) || !fs.existsSync(metaPath)) {
+      res.status(404).json({
+        error: 'Transfer code not found or expired. Generate a new code on your phone.',
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="weekend-pulse-sync-${code}.zip"`
+    );
+    res.sendFile(zipPath);
   });
 
   const httpServer = http.createServer(app);
