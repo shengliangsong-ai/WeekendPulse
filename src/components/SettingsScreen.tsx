@@ -8,6 +8,7 @@ import {
   Heart,
   Layers,
   Mountain,
+  RefreshCw,
   Smartphone,
   Trash2,
 } from 'lucide-react';
@@ -21,6 +22,13 @@ import {
   downloadBuiltInOfflineMapPack,
   importCustomGeoJsonMapAsset,
 } from '../services/offlineMapPackService';
+import {
+  APP_BUILD_TIME,
+  APP_VERSION,
+  checkForAppUpdate,
+  formatBuildDate,
+  reloadToLatestVersion,
+} from '../services/pwaUpdate';
 import {trackingSessionController} from '../services/sessionManager';
 import {exportSessionsToZipArchive} from '../services/syncArchiveService';
 import {isWebBluetoothSupported} from '../services/wearableBluetooth';
@@ -47,6 +55,8 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     trackingSessionController.getSnapshot().hrDeviceName
   );
   const [hrBusy, setHrBusy] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
@@ -159,6 +169,25 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     setConfirmClearAll(false);
     await refreshSystemState();
     setNotice('All saved trips, GPS tracks, and media have been cleared.');
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateMessage(null);
+    try {
+      const result = await checkForAppUpdate();
+      if (result === 'update-found') {
+        setUpdateMessage('A newer version is ready — tap Reload Latest Version to apply it.');
+      } else if (result === 'offline') {
+        setUpdateMessage('You are offline. Reconnect to check for app updates.');
+      } else if (result === 'unsupported') {
+        setUpdateMessage('Tap Reload Latest Version to pull the newest files from the server.');
+      } else {
+        setUpdateMessage(`You are up to date on v${APP_VERSION}.`);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
   };
 
   return (
@@ -539,6 +568,47 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           Checkpoints save continuously on device so interrupted trips resume cleanly.
         </div>
+      </section>
+
+      {/* App Version & Home Screen Updates */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              App Version &amp; Updates
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5 font-mono">
+              v{APP_VERSION}
+              {APP_BUILD_TIME ? ` · Built ${formatBuildDate(APP_BUILD_TIME)}` : ''}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void handleCheckUpdate()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {checkingUpdate ? 'Checking...' : 'Check for Updates'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void reloadToLatestVersion()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
+              Reload Latest Version
+            </button>
+          </div>
+        </div>
+        {updateMessage && (
+          <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+            {updateMessage}
+          </p>
+        )}
+        <p className="text-xs text-slate-500">
+          Reloading refreshes only the app shell and cached files — your saved trips, GPS tracks, photos, and videos in IndexedDB stay untouched.
+        </p>
       </section>
     </div>
   );

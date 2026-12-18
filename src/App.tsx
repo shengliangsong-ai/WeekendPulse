@@ -3,6 +3,7 @@ import {
   Compass,
   FolderOpen,
   Navigation,
+  RefreshCw,
   Settings,
   WifiOff,
 } from 'lucide-react';
@@ -15,6 +16,11 @@ import {TripsScreen} from './components/TripsScreen';
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import {formatElapsedClock} from './services/gpsFilter';
 import {idbCache} from './services/indexedDb';
+import {
+  APP_VERSION,
+  reloadToLatestVersion,
+  subscribePwaUpdate,
+} from './services/pwaUpdate';
 import {trackingSessionController} from './services/sessionManager';
 import {initYouTubeAuth} from './services/youtubeAuth';
 import type {
@@ -65,12 +71,17 @@ export default function App() {
     trackingSessionController.getSnapshot()
   );
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
   const isOnline = useOnlineStatus();
 
   useEffect(() => {
     const onQuotaExceeded = () => setMapsQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    const unsubUpdate = subscribePwaUpdate(setUpdateAvailable);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+      unsubUpdate();
+    };
   }, []);
 
   useEffect(() => {
@@ -141,6 +152,19 @@ export default function App() {
             </span>
           </div>
         )}
+        {updateAvailable && (
+          <div className="bg-slate-900 text-white px-4 py-2 text-xs flex flex-wrap items-center justify-center gap-3 sticky top-0 z-50">
+            <span>A new version of Weekend Pulse is ready.</span>
+            <button
+              type="button"
+              onClick={() => void reloadToLatestVersion()}
+              className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Update Now
+            </button>
+          </div>
+        )}
         {/* Compact Top Header */}
         <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
           <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
@@ -148,9 +172,17 @@ export default function App() {
               <div className="w-8 h-8 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center">
                 <Compass className="w-4 h-4" />
               </div>
-              <span className="font-bold tracking-tight text-slate-900 text-base">
-                Weekend Pulse
-              </span>
+              <div className="flex items-baseline gap-2">
+                <span className="font-bold tracking-tight text-slate-900 text-base">
+                  Weekend Pulse
+                </span>
+                <span
+                  className="text-[11px] font-mono text-slate-400"
+                  aria-label={`Version ${APP_VERSION}`}
+                >
+                  v{APP_VERSION}
+                </span>
+              </div>
             </div>
 
             {/* Desktop Tab Bar */}
