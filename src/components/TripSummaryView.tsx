@@ -11,6 +11,8 @@ import {
   Film,
   FolderPlus,
   Globe,
+  LayoutTemplate,
+  ListOrdered,
   MapPin,
   Mountain,
   Music,
@@ -39,20 +41,25 @@ import {
   exportSessionsToZipArchive,
   sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
+import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
+  buildYouTubeChapters,
   computeTargetVideoBitrate,
   computeVideoDurationSec,
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
 } from '../services/videoGenerator';
 import {
+  compressYouTubeThumbnail,
   getYouTubeAccessToken,
   getYouTubeUserInfo,
   isYouTubeAuthConfigured,
+  MAX_YOUTUBE_THUMBNAIL_BYTES,
   signInForYouTube,
   signOutYouTube,
   uploadVideoToYouTube,
+  YouTubeAuthExpiredError,
 } from '../services/youtubeAuth';
 import type {ElevationSample} from '../types/cycling';
 import type {
@@ -65,11 +72,12 @@ import type {
 import {ElevationProfileChart} from './ElevationProfileChart';
 import {OfflineTrailMap} from './OfflineTrailMap';
 import {SpeedProfileChart, type SpeedSample} from './SpeedProfileChart';
+import {extractYouTubeEmbedId, TripShowcaseView} from './TripShowcaseView';
 
 interface TripSummaryViewProps {
   sessionId: string;
   speedUnit: SpeedUnit;
-  initialFocus?: 'video' | null;
+  initialFocus?: 'video' | 'showcase' | null;
   onBack: () => void;
   onSessionUpdated: (updated: TrackingSession) => void;
 }
@@ -88,12 +96,18 @@ export function TripSummaryView({
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState('');
+  const [notesDraft, setNotesDraft] = useState('');
+  const [notesSaving, setNotesSaving] = useState(false);
+  const [notesSavedNotice, setNotesSavedNotice] = useState(false);
   const [highlightCoord, setHighlightCoord] = useState<{
     lat: number;
     lng: number;
   } | null>(null);
   const [showGpsTable, setShowGpsTable] = useState(false);
   const [chartTab, setChartTab] = useState<'elevation' | 'speed'>('elevation');
+  const [viewMode, setViewMode] = useState<'studio' | 'showcase'>(
+    initialFocus === 'showcase' ? 'showcase' : 'studio'
+  );
   const [addressBusy, setAddressBusy] = useState(false);
   const [elevBusy, setElevBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -101,6 +115,10 @@ export function TripSummaryView({
   // Media object URLs keyed by media ID
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const addMediaInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Control which photos/clips go into the generated video (never blind-include unwanted files)
+  const [videoMediaMode, setVideoMediaMode] = useState<'all' | 'photos' | 'selected' | 'none'>('all');
+  const [selectedVideoMediaIds, setSelectedVideoMediaIds] = useState<Set<string>>(new Set());
 
   // Customizable Video Studio State (default: 100x fast-forward + daylight theme)
   const [videoConfig, setVideoConfig] = useState<VideoExportConfig>({
@@ -117,6 +135,7 @@ export function TripSummaryView({
     audioFile: null,
     preferMp4: true,
     maxFileSizeMb: null,
+    routeColorMode: 'accent',
   });
   const [speedPresetMode, setSpeedPresetMode] = useState<
     '10' | '25' | '50' | '100' | '200' | '400' | 'custom' | 'fixed'
@@ -128,6 +147,7 @@ export function TripSummaryView({
   const [generatedVideoUrl, setGeneratedVideoUrl] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [confirmClearVideos, setConfirmClearVideos] = useState(false);
+  const [videoSavedLocally, setVideoSavedLocally] = useState(false);
   const videoAbortRef = useRef<AbortController | null>(null);
 
   // YouTube Publishing State
@@ -135,53 +155,82 @@ export function TripSummaryView({
   const [ytToken, setYtToken] = useState(getYouTubeAccessToken());
   const [ytTitle, setYtTitle] = useState('');
   const [ytDesc, setYtDesc] = useState('');
+  const [ytDescEdited, setYtDescEdited] = useState(false);
   const [ytTagsText, setYtTagsText] = useState('Weekend Pulse, GPS Activity, Outdoor');
   const [ytPrivacy, setYtPrivacy] = useState<'unlisted' | 'public' | 'private'>('unlisted');
-  const [ytThumbFile, setYtThumbFile] = useState<File | null>(null);
+  const [ytThumbFile, setYtThumbFile] = useState<Blob | null>(null);
+  const [ytThumbNote, setYtThumbNote] = useState<string | null>(null);
+  const [ytThumbWarning, setYtThumbWarning] = useState<string | null>(null);
   const [ytUploading, setYtUploading] = useState(false);
   const [ytConfirmOpen, setYtConfirmOpen] = useState(false);
   const [ytProgress, setYtProgress] = useState(0);
   const [ytError, setYtError] = useState<string | null>(null);
+  const [ytTokenExpired, setYtTokenExpired] = useState(false);
   const [manualYtUrl, setManualYtUrl] = useState('');
   const [sendCodeResult, setSendCodeResult] = useState<string | null>(null);
   const [sendingRelay, setSendingRelay] = useState(false);
   const videoStudioSectionRef = useRef<HTMLElement | null>(null);
+  const ytUploadAbortRef = useRef<AbortController | null>(null);
 
   const loadSessionBundle = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, pts, media] = await Promise.all([
+      const [s, pts, media, savedVideo] = await Promise.all([
         idbCache.getTrackingSession(sessionId),
         idbCache.getGpsPointsForSession(sessionId),
         idbCache.getMediaForSession(sessionId),
+        idbCache.getVideo(sessionId).catch(() => null),
       ]);
       setSession(s);
       setPoints(pts);
       setMediaList(media);
+      setSelectedVideoMediaIds(new Set(media.map((m) => m.id)));
+      setYtDescEdited(false);
+      if (savedVideo?.blob) {
+        const restored: GeneratedVideoResult = {
+          blob: savedVideo.blob,
+          mimeType: savedVideo.mimeType || savedVideo.blob.type || 'video/webm',
+          durationSec: savedVideo.durationSec,
+          isMp4: savedVideo.isMp4 ?? (savedVideo.mimeType || savedVideo.blob.type).includes('mp4'),
+        };
+        setGeneratedVideo(restored);
+        setGeneratedVideoUrl(URL.createObjectURL(savedVideo.blob));
+        setVideoSavedLocally(true);
+      } else {
+        setGeneratedVideo(null);
+        setGeneratedVideoUrl(null);
+        setVideoSavedLocally(false);
+      }
       if (s) {
         setDraftTitle(s.title);
+        setNotesDraft(s.notes ?? '');
         setYtTitle(s.title);
         setManualYtUrl(s.youtubeUrl ?? '');
+        const chapters = buildYouTubeChapters(s, pts, media, videoConfig);
+        const notesBlock = s.notes?.trim() ? `\n\n${s.notes.trim().slice(0, 600)}` : '';
         setYtDesc(
           `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
             speedUnit
           )} in ${formatElapsedClock(s.totalDurationSec)} (Avg ${formatSpeed(
             s.averageSpeedMps,
             speedUnit
-          )} ${speedUnitLabel(speedUnit)})`
+          )} ${speedUnitLabel(speedUnit)})${notesBlock}\n\nChapters:\n${chapters}`
         );
       }
     } finally {
       setLoading(false);
     }
-  }, [sessionId, speedUnit]);
+  }, [sessionId, speedUnit]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     void loadSessionBundle();
   }, [loadSessionBundle]);
 
   useEffect(() => {
-    if (!loading && initialFocus === 'video' && videoStudioSectionRef.current) {
+    if (initialFocus === 'showcase') {
+      setViewMode('showcase');
+    } else if (!loading && initialFocus === 'video' && videoStudioSectionRef.current) {
+      setViewMode('studio');
       window.setTimeout(() => {
         videoStudioSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
       }, 60);
@@ -270,6 +319,41 @@ export function TripSummaryView({
     return out;
   }, [points]);
 
+  const videoMediaList = useMemo(() => {
+    if (videoMediaMode === 'none') return [];
+    if (videoMediaMode === 'photos') return mediaList.filter((m) => m.mediaType === 'photo');
+    if (videoMediaMode === 'selected') {
+      return mediaList.filter((m) => selectedVideoMediaIds.has(m.id));
+    }
+    return mediaList;
+  }, [mediaList, videoMediaMode, selectedVideoMediaIds]);
+
+  const buildDefaultDescriptionWithChapters = useCallback(
+    (s: TrackingSession, pts: GpsPointRecord[], includedMedia: MediaRecord[], cfg: VideoExportConfig) => {
+      const chapters = buildYouTubeChapters(s, pts, includedMedia, cfg);
+      const notesBlock = s.notes?.trim() ? `\n\n${s.notes.trim().slice(0, 600)}` : '';
+      return `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
+        speedUnit
+      )} in ${formatElapsedClock(s.totalDurationSec)} (Avg ${formatSpeed(
+        s.averageSpeedMps,
+        speedUnit
+      )} ${speedUnitLabel(speedUnit)})${notesBlock}\n\nChapters:\n${chapters}`;
+    },
+    [speedUnit]
+  );
+
+  const toggleMediaForVideo = (mediaId: string) => {
+    setSelectedVideoMediaIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(mediaId)) next.delete(mediaId);
+      else next.add(mediaId);
+      return next;
+    });
+    if (videoMediaMode !== 'selected') {
+      setVideoMediaMode('selected');
+    }
+  };
+
   const handleSaveTitle = async () => {
     if (!session) return;
     const trimmed = draftTitle.trim();
@@ -284,6 +368,30 @@ export function TripSummaryView({
     setYtTitle(trimmed);
     setEditingTitle(false);
     onSessionUpdated(updated);
+  };
+
+  const handleSaveNotes = async () => {
+    if (!session) return;
+    setNotesSaving(true);
+    try {
+      const trimmed = notesDraft.trim();
+      const updated: TrackingSession = {
+        ...session,
+        notes: trimmed || undefined,
+        lastUpdated: Date.now(),
+      };
+      await idbCache.saveTrackingSession(updated);
+      setSession(updated);
+      setNotesDraft(updated.notes ?? '');
+      if (!ytDescEdited) {
+        setYtDesc(buildDefaultDescriptionWithChapters(updated, points, videoMediaList, videoConfig));
+      }
+      onSessionUpdated(updated);
+      setNotesSavedNotice(true);
+      window.setTimeout(() => setNotesSavedNotice(false), 2500);
+    } finally {
+      setNotesSaving(false);
+    }
   };
 
   const handleLookupAddresses = async () => {
@@ -369,6 +477,11 @@ export function TripSummaryView({
     });
     if (saved.length > 0) {
       setMediaList((prev) => [...prev, ...saved]);
+      setSelectedVideoMediaIds((prev) => {
+        const next = new Set(prev);
+        for (const item of saved) next.add(item.id);
+        return next;
+      });
       setStatusNotice(`Added ${saved.length} photo/video file(s) to this trip.`);
       window.setTimeout(() => setStatusNotice(null), 3000);
     }
@@ -377,15 +490,26 @@ export function TripSummaryView({
   const handleDeleteMedia = async (mediaId: string) => {
     await idbCache.deleteMediaRecord(mediaId);
     setMediaList((prev) => prev.filter((m) => m.id !== mediaId));
+    setSelectedVideoMediaIds((prev) => {
+      const next = new Set(prev);
+      next.delete(mediaId);
+      return next;
+    });
   };
 
   const handleClearTripVideos = async () => {
     const videos = mediaList.filter((m) => m.mediaType === 'video');
     if (videos.length === 0) return;
+    const removedIds = new Set(videos.map((v) => v.id));
     for (const v of videos) {
       await idbCache.deleteMediaRecord(v.id);
     }
     setMediaList((prev) => prev.filter((m) => m.mediaType !== 'video'));
+    setSelectedVideoMediaIds((prev) => {
+      const next = new Set(prev);
+      removedIds.forEach((id) => next.delete(id));
+      return next;
+    });
     setConfirmClearVideos(false);
     setStatusNotice(`Cleared ${videos.length} video clip(s) to free storage.`);
     window.setTimeout(() => setStatusNotice(null), 3500);
@@ -441,7 +565,7 @@ export function TripSummaryView({
       const result = await generateSessionMemoryVideo(
         session,
         points,
-        mediaList,
+        videoMediaList,
         videoConfig,
         speedUnit,
         setVideoProgress,
@@ -453,6 +577,22 @@ export function TripSummaryView({
       const nextUrl = URL.createObjectURL(result.blob);
       setGeneratedVideo(result);
       setGeneratedVideoUrl(nextUrl);
+      try {
+        await idbCache.saveVideo({
+          eventId: session.id,
+          blob: result.blob,
+          mimeType: result.mimeType,
+          createdAt: new Date().toISOString(),
+          durationSec: result.durationSec,
+          isMp4: result.isMp4,
+        });
+        setVideoSavedLocally(true);
+      } catch {
+        setVideoSavedLocally(false);
+      }
+      if (!ytDescEdited) {
+        setYtDesc(buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig));
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setVideoError('Video generation canceled.');
@@ -471,6 +611,17 @@ export function TripSummaryView({
     videoAbortRef.current?.abort();
   };
 
+  const handleDeleteSavedVideo = async () => {
+    if (!session) return;
+    await idbCache.deleteVideo(session.id).catch(() => {});
+    if (generatedVideoUrl) {
+      URL.revokeObjectURL(generatedVideoUrl);
+    }
+    setGeneratedVideo(null);
+    setGeneratedVideoUrl(null);
+    setVideoSavedLocally(false);
+  };
+
   const handleDownloadGeneratedVideo = () => {
     if (!generatedVideo || !generatedVideoUrl || !session) return;
     const ext = generatedVideo.isMp4 ? 'mp4' : 'webm';
@@ -482,6 +633,7 @@ export function TripSummaryView({
 
   const handleYouTubeSignIn = async () => {
     setYtError(null);
+    setYtTokenExpired(false);
     try {
       const res = await signInForYouTube();
       setYtToken(res.accessToken);
@@ -494,15 +646,23 @@ export function TripSummaryView({
     }
   };
 
+  const handleCancelYouTubeUpload = () => {
+    ytUploadAbortRef.current?.abort();
+  };
+
   const handleYouTubeUpload = async () => {
     if (!session || !generatedVideo || !ytToken) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setYtError('You are offline. Reconnect to upload or download the video locally below.');
       return;
     }
+    const controller = new AbortController();
+    ytUploadAbortRef.current = controller;
     setYtUploading(true);
     setYtProgress(0);
     setYtError(null);
+    setYtTokenExpired(false);
+    setYtThumbWarning(null);
     try {
       const tags = ytTagsText
         .split(',')
@@ -517,6 +677,7 @@ export function TripSummaryView({
         tags,
         thumbnailBlob: ytThumbFile,
         onProgress: setYtProgress,
+        signal: controller.signal,
       });
       const updated: TrackingSession = {
         ...session,
@@ -528,10 +689,22 @@ export function TripSummaryView({
       await idbCache.saveTrackingSession(updated);
       setSession(updated);
       setYtConfirmOpen(false);
+      if (uploaded.thumbnailWarning) {
+        setYtThumbWarning(uploaded.thumbnailWarning);
+      }
       onSessionUpdated(updated);
     } catch (err) {
-      setYtError(err instanceof Error ? err.message : 'YouTube upload failed.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setYtError('YouTube upload canceled.');
+      } else if (err instanceof YouTubeAuthExpiredError) {
+        setYtToken(null);
+        setYtTokenExpired(true);
+        setYtError(err.message);
+      } else {
+        setYtError(err instanceof Error ? err.message : 'YouTube upload failed.');
+      }
     } finally {
+      ytUploadAbortRef.current = null;
       setYtUploading(false);
     }
   };
@@ -600,6 +773,38 @@ export function TripSummaryView({
 
   const hasElevSamples = elevationSamples.length >= 2;
 
+  if (viewMode === 'showcase') {
+    return (
+      <TripShowcaseView
+        session={session}
+        points={points}
+        mediaList={mediaList}
+        mediaUrls={mediaUrls}
+        speedUnit={speedUnit}
+        generatedVideo={generatedVideo}
+        generatedVideoUrl={generatedVideoUrl}
+        onBackToStudio={(focus) => {
+          setViewMode('studio');
+          if (focus === 'video') {
+            window.setTimeout(() => {
+              videoStudioSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'start'});
+            }, 60);
+          }
+        }}
+        onPrintPdf={() => void downloadTripSummaryPdf({session, points, mediaList, speedUnit})}
+        onExportHtml={() =>
+          downloadStandaloneShowcaseHtml({
+            session,
+            points,
+            mediaList,
+            speedUnit,
+            youtubeEmbedId: extractYouTubeEmbedId(session),
+          })
+        }
+      />
+    );
+  }
+
   return (
     <div className="space-y-5">
       {/* Top Bar */}
@@ -614,6 +819,14 @@ export function TripSummaryView({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setViewMode('showcase')}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <LayoutTemplate className="w-3.5 h-3.5 text-amber-600" />
+            Showcase View
+          </button>
           <button
             type="button"
             disabled={sendingRelay}
@@ -828,6 +1041,42 @@ export function TripSummaryView({
             )}
           </div>
         </div>
+
+        {/* Trip Notes Editor */}
+        <div className="mt-4 border-t border-slate-100 pt-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor={`trip-notes-${session.id}`}
+              className="text-xs font-semibold text-slate-800"
+            >
+              Trip Notes
+            </label>
+            <div className="flex items-center gap-2">
+              {notesSavedNotice && (
+                <span className="text-[11px] font-medium text-emerald-700 inline-flex items-center gap-1">
+                  <Check className="w-3 h-3" /> Saved
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={notesSaving || notesDraft.trim() === (session.notes ?? '').trim()}
+                onClick={() => void handleSaveNotes()}
+                className="min-h-[32px] px-3 rounded-lg bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 disabled:opacity-40 transition-colors"
+              >
+                {notesSaving ? 'Saving...' : 'Save Notes'}
+              </button>
+            </div>
+          </div>
+          <textarea
+            id={`trip-notes-${session.id}`}
+            rows={2}
+            value={notesDraft}
+            onChange={(e) => setNotesDraft(e.target.value)}
+            maxLength={2000}
+            placeholder="Trail conditions, highlights, weather, or gear notes (shown in Showcase & HTML/PDF exports)..."
+            className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+          />
+        </div>
       </section>
 
       {/* Map + Elevation / Speed Charts */}
@@ -1017,7 +1266,7 @@ export function TripSummaryView({
                       />
                     ))}
                   <div className="p-2.5 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-1">
                       <div className="font-semibold text-slate-900 truncate">
                         {m.mediaType === 'video' ? 'Video Clip' : 'Photo'}{' '}
                         {m.durationSec ? `(${m.durationSec}s)` : ''}
@@ -1028,6 +1277,18 @@ export function TripSummaryView({
                           ? ` · ${m.latitude.toFixed(4)}, ${m.longitude.toFixed(4)}`
                           : ''}
                       </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={
+                            videoMediaMode === 'all' ||
+                            (videoMediaMode === 'photos' && m.mediaType === 'photo') ||
+                            (videoMediaMode === 'selected' && selectedVideoMediaIds.has(m.id))
+                          }
+                          onChange={() => toggleMediaForVideo(m.id)}
+                        />
+                        <span>Include in video</span>
+                      </label>
                     </div>
                     <button
                       type="button"
@@ -1060,7 +1321,7 @@ export function TripSummaryView({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
           <label className="block space-y-1">
             <span className="font-semibold text-slate-700">Aspect Ratio</span>
             <select
@@ -1137,20 +1398,40 @@ export function TripSummaryView({
           </label>
 
           <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Media Slide Hold</span>
+            <span className="font-semibold text-slate-700">Route Line Color</span>
             <select
-              value={videoConfig.photoHoldSec}
+              value={videoConfig.routeColorMode ?? 'accent'}
               onChange={(e) =>
                 setVideoConfig((c) => ({
                   ...c,
-                  photoHoldSec: Number(e.target.value) as VideoExportConfig['photoHoldSec'],
+                  routeColorMode: e.target.value as NonNullable<VideoExportConfig['routeColorMode']>,
                 }))
               }
               className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
             >
-              <option value={2}>2s per finale slide</option>
-              <option value={3}>3s per finale slide</option>
-              <option value={4}>4s per finale slide</option>
+              <option value="accent">Theme Accent</option>
+              <option value="speed">By Speed (Slow → Fast)</option>
+              <option value="elevation">By Elevation (Low → Peak)</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Media Included</span>
+            <select
+              value={videoMediaMode}
+              onChange={(e) =>
+                setVideoMediaMode(e.target.value as 'all' | 'photos' | 'selected' | 'none')
+              }
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value="all">All Captured ({mediaList.length})</option>
+              <option value="photos">
+                Photos Only ({mediaList.filter((m) => m.mediaType === 'photo').length})
+              </option>
+              <option value="selected">
+                Selected Checkboxes ({selectedVideoMediaIds.size})
+              </option>
+              <option value="none">Map &amp; Stats Only (0)</option>
             </select>
           </label>
 
@@ -1233,6 +1514,23 @@ export function TripSummaryView({
               className="text-[11px]"
             />
           </label>
+          <label className="inline-flex items-center gap-1.5">
+            <span>Outro hold:</span>
+            <select
+              value={videoConfig.photoHoldSec}
+              onChange={(e) =>
+                setVideoConfig((c) => ({
+                  ...c,
+                  photoHoldSec: Number(e.target.value) as VideoExportConfig['photoHoldSec'],
+                }))
+              }
+              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900"
+            >
+              <option value={2}>2s</option>
+              <option value={3}>3s</option>
+              <option value={4}>4s</option>
+            </select>
+          </label>
         </div>
 
         {(speedPresetMode === 'custom' || speedPresetMode === 'fixed') && (
@@ -1284,9 +1582,9 @@ export function TripSummaryView({
           const timing = computeVideoDurationSec(
             session.totalDurationSec,
             videoConfig,
-            mediaList.length > 0
+            videoMediaList.length > 0
           );
-          const videoClipCount = mediaList.filter((m) => m.mediaType === 'video').length;
+          const videoClipCount = videoMediaList.filter((m) => m.mediaType === 'video').length;
           const hasAnyAudio =
             videoConfig.includeSoundtrack ||
             Boolean(videoConfig.audioFile) ||
@@ -1305,8 +1603,11 @@ export function TripSummaryView({
                 <span>
                   Trip <strong>{formatElapsedClock(session.totalDurationSec)}</strong> → Video{' '}
                   <strong>{outLenLabel}</strong> ({timing.routeDurationSec}s route at{' '}
-                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro) · Est.{' '}
-                  <strong>~{bitrate.estimatedMb} MB</strong> (
+                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro) ·{' '}
+                  <strong>
+                    {videoMediaList.length} of {mediaList.length}
+                  </strong>{' '}
+                  media · Est. <strong>~{bitrate.estimatedMb} MB</strong> (
                   {(bitrate.videoBitsPerSecond / 1_000_000).toFixed(1)} Mbps)
                 </span>
                 {bitrate.constrainedByFloor && (
@@ -1326,7 +1627,7 @@ export function TripSummaryView({
 
               {videoClipCount > 12 && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
-                  This trip has {videoClipCount} video clips. Rendering preloads them into browser memory, so longer exports may run slower on mobile devices.
+                  {videoClipCount} video clips selected. Rendering preloads them into browser memory, so consider switching to &ldquo;Photos Only&rdquo; or selecting highlights for faster mobile exports.
                 </div>
               )}
 
@@ -1382,13 +1683,26 @@ export function TripSummaryView({
               playsInline
               className="w-full max-h-[420px] rounded-xl bg-black"
             />
-            <p className="text-[11px] text-slate-500">
-              Encoded format: {generatedVideo.mimeType} ·{' '}
-              {(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB
-              {!generatedVideo.isMp4
-                ? ' (MP4 MediaRecorder unavailable in this browser; WebM fallback produced automatically.)'
-                : ''}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-slate-500">
+                Encoded format: {generatedVideo.mimeType} ·{' '}
+                {(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB
+                {videoSavedLocally ? ' · Saved offline in this browser' : ''}
+                {!generatedVideo.isMp4
+                  ? ' (MP4 MediaRecorder unavailable in this browser; WebM fallback produced automatically.)'
+                  : ''}
+              </p>
+              {videoSavedLocally && (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteSavedVideo()}
+                  className="text-[11px] font-semibold text-rose-700 hover:underline inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Remove saved video
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -1477,15 +1791,31 @@ export function TripSummaryView({
               <option value="public">Public</option>
             </select>
           </label>
-          <label className="block space-y-1 sm:col-span-2">
-            <span className="font-semibold text-slate-700">Description</span>
+          <div className="space-y-1 sm:col-span-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-700">Description &amp; Chapters</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setYtDesc(buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig));
+                  setYtDescEdited(false);
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline"
+              >
+                <ListOrdered className="w-3.5 h-3.5" />
+                Refresh Chapters
+              </button>
+            </div>
             <textarea
-              rows={2}
+              rows={5}
               value={ytDesc}
-              onChange={(e) => setYtDesc(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900"
+              onChange={(e) => {
+                setYtDesc(e.target.value);
+                setYtDescEdited(true);
+              }}
+              className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900 font-mono text-[11px]"
             />
-          </label>
+          </div>
           <label className="block space-y-1">
             <span className="font-semibold text-slate-700">Tags (comma-separated)</span>
             <input
@@ -1496,15 +1826,62 @@ export function TripSummaryView({
             />
           </label>
           <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Optional Thumbnail Image</span>
+            <span className="font-semibold text-slate-700">
+              Optional Thumbnail Image (auto-resized to max 2 MB)
+            </span>
             <input
               type="file"
-              accept="image/png,image/jpeg"
-              onChange={(e) => setYtThumbFile(e.target.files?.[0] ?? null)}
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => {
+                const file = e.target.files?.[0] ?? null;
+                setYtThumbWarning(null);
+                setYtThumbNote(null);
+                if (!file) {
+                  setYtThumbFile(null);
+                  return;
+                }
+                if (file.size <= MAX_YOUTUBE_THUMBNAIL_BYTES && (file.type === 'image/jpeg' || file.type === 'image/png')) {
+                  setYtThumbFile(file);
+                  return;
+                }
+                void compressYouTubeThumbnail(file)
+                  .then((prepared) => {
+                    setYtThumbFile(prepared.blob);
+                    const beforeMb = (prepared.originalBytes / (1024 * 1024)).toFixed(1);
+                    const afterMb = (prepared.blob.size / (1024 * 1024)).toFixed(2);
+                    if (prepared.blob.size <= MAX_YOUTUBE_THUMBNAIL_BYTES) {
+                      setYtThumbNote(
+                        `Auto-resized thumbnail (${beforeMb} MB → ${afterMb} MB JPEG) to fit YouTube's 2 MB limit.`
+                      );
+                    } else {
+                      setYtThumbWarning(
+                        `Selected thumbnail (${beforeMb} MB) could not be compressed under 2 MB and will be skipped.`
+                      );
+                    }
+                  })
+                  .catch(() => {
+                    setYtThumbFile(file);
+                    setYtThumbWarning(
+                      `Could not auto-resize thumbnail (${(file.size / (1024 * 1024)).toFixed(1)} MB); it may be skipped if over 2 MB.`
+                    );
+                  });
+              }}
               className="w-full text-[11px] pt-1.5"
             />
           </label>
         </div>
+
+        {ytThumbNote && (
+          <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+            {ytThumbNote}
+          </p>
+        )}
+
+        {ytThumbWarning && (
+          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+            {ytThumbWarning}
+          </p>
+        )}
 
         <div className="flex flex-wrap items-center gap-3">
           {isYouTubeAuthConfigured() ? (
@@ -1534,14 +1911,23 @@ export function TripSummaryView({
                       ? `Uploading (${ytProgress}%)...`
                       : 'Confirm & Publish Now'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={ytUploading}
-                    onClick={() => setYtConfirmOpen(false)}
-                    className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
-                  >
-                    Cancel
-                  </button>
+                  {ytUploading ? (
+                    <button
+                      type="button"
+                      onClick={handleCancelYouTubeUpload}
+                      className="min-h-[40px] px-3 py-2 rounded-lg border border-rose-300 bg-white text-rose-800 font-semibold hover:bg-rose-50"
+                    >
+                      Cancel Upload
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setYtConfirmOpen(false)}
+                      className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1583,9 +1969,18 @@ export function TripSummaryView({
         </div>
 
         {ytError && (
-          <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
-            {ytError}
-          </p>
+          <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span>{ytError}</span>
+            {ytTokenExpired && isYouTubeAuthConfigured() && (
+              <button
+                type="button"
+                onClick={() => void handleYouTubeSignIn()}
+                className="px-3 py-1 rounded-md bg-slate-900 text-white font-semibold hover:bg-slate-800 whitespace-nowrap"
+              >
+                Reconnect Google
+              </button>
+            )}
+          </div>
         )}
       </section>
 

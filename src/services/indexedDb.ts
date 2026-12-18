@@ -1,17 +1,4 @@
 import type {
-  ActivityType,
-  BiometricSample,
-  ClubSummary,
-  CyclingRoute,
-  EventPhoto,
-  LatLngPoint,
-  MeetupRsvp,
-  OwnerProfile,
-  RideEvent,
-  RiderMember,
-  TeammateNode,
-} from '../types/cycling';
-import type {
   GpsPointRecord,
   MapAssetRecord,
   MediaRecord,
@@ -39,31 +26,7 @@ export interface StoredRideVideo {
   mimeType: string;
   createdAt: string;
   durationSec: number;
-}
-
-export interface DraftLiveTrack {
-  id: 'active';
-  routeId: string;
-  routeName: string;
-  activityType?: ActivityType;
-  startedAt: number;
-  elapsedSec?: number;
-  paused?: boolean;
-  pausedTotalMs?: number;
-  pauseStartedAtMs?: number;
-  movingMode?: boolean;
-  points: LatLngPoint[];
-  biometricSamples?: BiometricSample[];
-  photos?: EventPhoto[];
-}
-
-export interface OfflineOutboxItem {
-  id: string;
-  kind: 'create-event' | 'create-route' | 'attach-video' | 'add-rider';
-  localTempId?: string;
-  label: string;
-  payload: Record<string, unknown>;
-  createdAt: string;
+  isMp4?: boolean;
 }
 
 interface MetaRecord<T = unknown> {
@@ -166,20 +129,6 @@ function openDB(): Promise<IDBDatabase> {
     };
   });
   return dbPromise;
-}
-
-async function replaceAll<T>(storeName: string, items: T[]): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.clear();
-    for (const item of items) {
-      store.put(item);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
 }
 
 async function putAll<T>(storeName: string, items: T[]): Promise<void> {
@@ -421,77 +370,8 @@ export const idbCache = {
     });
   },
 
-  // === Legacy Stores Preserved for Existing Workflows ===
-  saveEvents: (events: RideEvent[]) => putAll('events', events),
-  saveEvent: (event: RideEvent) => putOne('events', event),
-  deleteEvent: (id: string) => deleteOne('events', id),
-  getEvents: () => getAll<RideEvent>('events'),
-
-  saveRoutes: (routes: CyclingRoute[]) => putAll('routes', routes),
-  saveRoute: (route: CyclingRoute) => putOne('routes', route),
-  deleteRoute: (id: string) => deleteOne('routes', id),
-  getRoutes: () => getAll<CyclingRoute>('routes'),
-
-  saveRiders: (riders: RiderMember[]) => replaceAll('riders', riders),
-  saveRider: (rider: RiderMember) => putOne('riders', rider),
-  deleteRider: (id: string) => deleteOne('riders', id),
-  getRiders: () => getAll<RiderMember>('riders'),
-
-  saveTeammates: (teammates: TeammateNode[]) => replaceAll('teammates', teammates),
-  getTeammates: () => getAll<TeammateNode>('teammates'),
-
-  saveSummary: (summary: ClubSummary) =>
-    putOne<MetaRecord<ClubSummary>>('meta', {
-      key: 'summary',
-      value: summary,
-      updatedAt: new Date().toISOString(),
-    }),
-  getSummary: async (): Promise<ClubSummary | null> => {
-    const rec = await getOne<MetaRecord<ClubSummary>>('meta', 'summary');
-    return rec?.value ?? null;
-  },
-
-  saveOwnerProfile: (profile: OwnerProfile) =>
-    putOne<MetaRecord<OwnerProfile>>('meta', {
-      key: 'ownerProfile',
-      value: profile,
-      updatedAt: new Date().toISOString(),
-    }),
-  getOwnerProfile: async (): Promise<OwnerProfile | null> => {
-    const rec = await getOne<MetaRecord<OwnerProfile>>('meta', 'ownerProfile');
-    return rec?.value ?? null;
-  },
-
-  saveLastOfflinePrepAt: (iso: string) =>
-    putOne<MetaRecord<string>>('meta', {
-      key: 'lastOfflinePrepAt',
-      value: iso,
-      updatedAt: iso,
-    }),
-  getLastOfflinePrepAt: async (): Promise<string | null> => {
-    const rec = await getOne<MetaRecord<string>>('meta', 'lastOfflinePrepAt');
-    return rec?.value ?? null;
-  },
-
-  saveRsvps: (rsvps: MeetupRsvp[]) =>
-    putOne<MetaRecord<MeetupRsvp[]>>('meta', {
-      key: 'rsvps',
-      value: rsvps,
-      updatedAt: new Date().toISOString(),
-    }),
-  getRsvps: async (): Promise<MeetupRsvp[]> => {
-    const rec = await getOne<MetaRecord<MeetupRsvp[]>>('meta', 'rsvps');
-    return Array.isArray(rec?.value) ? rec.value : [];
-  },
-
-  enqueueOutbox: (item: OfflineOutboxItem) => putOne('outbox', item),
-  getOutbox: () => getAll<OfflineOutboxItem>('outbox'),
-  removeOutboxItem: (id: string) => deleteOne('outbox', id),
-
-  saveDraftTrack: (track: DraftLiveTrack) => putOne('draftTrack', track),
-  getDraftTrack: () => getOne<DraftLiveTrack>('draftTrack', 'active'),
-  clearDraftTrack: () => deleteOne('draftTrack', 'active'),
-
+  // === Saved Generated Recap Videos ===
   saveVideo: (video: StoredRideVideo) => putOne('videos', video),
   getVideo: (eventId: string) => getOne<StoredRideVideo>('videos', eventId),
+  deleteVideo: (eventId: string) => deleteOne('videos', eventId),
 };

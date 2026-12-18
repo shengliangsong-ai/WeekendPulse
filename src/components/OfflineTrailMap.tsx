@@ -1,6 +1,12 @@
-import {APIProvider, Map as GoogleMap, useMap} from '@vis.gl/react-google-maps';
+import {
+  AdvancedMarker,
+  APIProvider,
+  Map as GoogleMap,
+  Pin,
+  useMap,
+} from '@vis.gl/react-google-maps';
 import {Camera, Globe, Layers, MapPin, Video, X} from 'lucide-react';
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {loadStoredOfflineMapFeatures} from '../services/offlineMapPackService';
 import type {
   GpsPointRecord,
@@ -16,78 +22,192 @@ interface OfflineTrailMapProps {
   highlightCoord?: {lat: number; lng: number} | null;
 }
 
+type RouteColorMode = 'accent' | 'speed' | 'elevation';
+
+function interpolateRouteColor(t: number): string {
+  const clamped = Math.max(0, Math.min(1, t));
+  // Teal -> Amber -> Rose gradient matching videoGenerator.ts
+  if (clamped < 0.5) {
+    const k = clamped / 0.5;
+    const r = Math.round(13 + (245 - 13) * k);
+    const g = Math.round(148 + (158 - 148) * k);
+    const b = Math.round(136 + (11 - 136) * k);
+    return `rgb(${r},${g},${b})`;
+  }
+  const k = (clamped - 0.5) / 0.5;
+  const r = Math.round(245 + (225 - 245) * k);
+  const g = Math.round(158 + (29 - 158) * k);
+  const b = Math.round(11 + (72 - 11) * k);
+  return `rgb(${r},${g},${b})`;
+}
+
+function buildRouteColorMetric(
+  points: GpsPointRecord[],
+  mode: RouteColorMode
+): {values: number[]; min: number; max: number; valid: boolean} {
+  if (mode === 'accent' || points.length < 2) {
+    return {values: [], min: 0, max: 1, valid: false};
+  }
+  const values =
+    mode === 'speed'
+      ? points.map((p) => p.speed ?? 0)
+      : points.map((p) => p.altitude ?? NaN);
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (finite.length < 2) {
+    return {values, min: 0, max: 1, valid: false};
+  }
+  const min = Math.min(...finite);
+  const max = Math.max(...finite);
+  if (max - min < 1e-4) {
+    return {values, min, max: min + 1, valid: false};
+  }
+  return {values, min, max, valid: true};
+}
+
 function GoogleRouteOverlay({
   points,
   mediaList,
+  highlightCoord,
+  routeColorMode,
   onSelectMedia,
 }: {
   points: GpsPointRecord[];
   mediaList: MediaRecord[];
+  highlightCoord: {lat: number; lng: number} | null;
+  routeColorMode: RouteColorMode;
   onSelectMedia: (item: MediaRecord) => void;
 }) {
   const map = useMap();
+  const polyRef = useRef<google.maps.Polyline | null>(null);
+  const coloredPolysRef = useRef<google.maps.Polyline[]>([]);
+  const fittedKeyRef = useRef<string>('');
+
+  const pointsKey = useMemo(() => {
+    if (points.length === 0) return '';
+    const first = points[0];
+    const last = points[points.length - 1];
+    return `${points.length}:${first.latitude.toFixed(5)},${first.longitude.toFixed(5)}:${last.latitude.toFixed(5)},${last.longitude.toFixed(5)}`;
+  }, [points]);
 
   useEffect(() => {
-    if (!map || typeof google === 'undefined' || points.length === 0) return;
-    const bounds = new google.maps.LatLngBounds();
-    const pathCoords = points.map((p) => {
-      const ll = {lat: p.latitude, lng: p.longitude};
-      bounds.extend(ll);
-      return ll;
-    });
+    const clearColored = () => {
+      for (const pl of coloredPolysRef.current) pl.setMap(null);
+      coloredPolysRef.current = [];
+    };
 
-    const poly = new google.maps.Polyline({
-      path: pathCoords,
-      geodesic: true,
-      strokeColor: '#F59E0B',
-      strokeOpacity: 0.95,
-      strokeWeight: 4,
-      map,
-    });
+    if (!map || typeof google === 'undefined' || points.length === 0) {
+      polyRef.current?.setMap(null);
+      polyRef.current = null;
+      clearColored();
+      return;
+    }
 
-    const startMarker = new google.maps.Marker({
-      position: pathCoords[0],
-      map,
-      title: 'Start',
-    });
+    const pathCoords = points.map((p) => ({lat: p.latitude, lng: p.longitude}));
+    const metric = buildRouteColorMetric(points, routeColorMode);
 
-    const endMarker =
-      pathCoords.length > 1
-        ? new google.maps.Marker({
-            position: pathCoords[pathCoords.length - 1],
-            map,
-            title: 'Current / Finish',
-          })
-        : null;
-
-    const mediaMarkers = mediaList
-      .filter((m) => m.latitude !== null && m.longitude !== null)
-      .map((m) => {
-        const marker = new google.maps.Marker({
-          position: {lat: m.latitude as number, lng: m.longitude as number},
+    if (routeColorMode !== 'accent' && metric.valid && points.length >= 2) {
+      polyRef.current?.setMap(null);
+      clearColored();
+      const stride = Math.max(1, Math.ceil((points.length - 1) / 110));
+      for (let i = 0; i < points.length - 1; i += stride) {
+        const endIdx = Math.min(points.length - 1, i + stride);
+        const v = metric.values[i];
+        const t = Number.isFinite(v)
+          ? (v - metric.min) / (metric.max - metric.min)
+          : 0.5;
+        const seg = new google.maps.Polyline({
+          path: pathCoords.slice(i, endIdx + 1),
+          geodesic: true,
+          strokeColor: interpolateRouteColor(t),
+          strokeOpacity: 0.95,
+          strokeWeight: 4.5,
           map,
-          title: m.mediaType === 'video' ? 'Recorded Video' : 'Captured Photo',
         });
-        marker.addListener('click', () => onSelectMedia(m));
-        return marker;
-      });
-
-    if (pathCoords.length > 1) {
-      map.fitBounds(bounds, 40);
+        coloredPolysRef.current.push(seg);
+      }
     } else {
-      map.setCenter(pathCoords[0]);
-      map.setZoom(15);
+      clearColored();
+      if (!polyRef.current) {
+        polyRef.current = new google.maps.Polyline({
+          path: pathCoords,
+          geodesic: true,
+          strokeColor: '#EA580C',
+          strokeOpacity: 0.95,
+          strokeWeight: 4,
+          map,
+        });
+      } else {
+        polyRef.current.setPath(pathCoords);
+        polyRef.current.setMap(map);
+      }
+    }
+
+    if (fittedKeyRef.current !== pointsKey) {
+      fittedKeyRef.current = pointsKey;
+      if (pathCoords.length > 1) {
+        const bounds = new google.maps.LatLngBounds();
+        for (const ll of pathCoords) bounds.extend(ll);
+        map.fitBounds(bounds, 40);
+      } else {
+        map.setCenter(pathCoords[0]);
+        map.setZoom(15);
+      }
     }
 
     return () => {
-      poly.setMap(null);
-      startMarker.setMap(null);
-      endMarker?.setMap(null);
-      mediaMarkers.forEach((mk) => mk.setMap(null));
+      polyRef.current?.setMap(null);
+      clearColored();
     };
-  }, [map, points, mediaList, onSelectMedia]);
+  }, [map, points, pointsKey, routeColorMode]);
 
-  return null;
+  const geoMedia = mediaList.filter(
+    (m) => m.latitude !== null && m.longitude !== null
+  );
+
+  return (
+    <>
+      {points.length > 0 && (
+        <AdvancedMarker
+          position={{lat: points[0].latitude, lng: points[0].longitude}}
+          title="Start"
+        >
+          <Pin background="#10B981" borderColor="#047857" glyphColor="#FFFFFF" />
+        </AdvancedMarker>
+      )}
+      {points.length > 1 && (
+        <AdvancedMarker
+          position={{
+            lat: points[points.length - 1].latitude,
+            lng: points[points.length - 1].longitude,
+          }}
+          title="Current / Finish"
+        >
+          <Pin background="#EA580C" borderColor="#9A3412" glyphColor="#FFFFFF" />
+        </AdvancedMarker>
+      )}
+      {geoMedia.map((m) => (
+        <AdvancedMarker
+          key={m.id}
+          position={{lat: m.latitude as number, lng: m.longitude as number}}
+          title={m.mediaType === 'video' ? 'Recorded Video' : 'Captured Photo'}
+          onClick={() => onSelectMedia(m)}
+        >
+          <div className="w-7 h-7 rounded-full bg-white border-2 border-slate-900 shadow-md flex items-center justify-center">
+            {m.mediaType === 'video' ? (
+              <Video className="w-3.5 h-3.5 text-rose-600" />
+            ) : (
+              <Camera className="w-3.5 h-3.5 text-sky-600" />
+            )}
+          </div>
+        </AdvancedMarker>
+      ))}
+      {highlightCoord && (
+        <AdvancedMarker position={highlightCoord} title="Highlighted Point">
+          <div className="w-3.5 h-3.5 rounded-full bg-sky-600 border-2 border-white shadow" />
+        </AdvancedMarker>
+      )}
+    </>
+  );
 }
 
 export function OfflineTrailMap({
@@ -98,6 +218,7 @@ export function OfflineTrailMap({
   highlightCoord = null,
 }: OfflineTrailMapProps) {
   const [mapMode, setMapMode] = useState<'offline' | 'google'>('offline');
+  const [routeColorMode, setRouteColorMode] = useState<RouteColorMode>('accent');
   const [offlineFeatures, setOfflineFeatures] = useState<OfflineGeoFeature[]>([]);
   const [previewItem, setPreviewItem] = useState<{
     record: MediaRecord;
@@ -179,6 +300,34 @@ export function OfflineTrailMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points, bounds]);
 
+  const colorMetric = useMemo(
+    () => buildRouteColorMetric(points, routeColorMode),
+    [points, routeColorMode]
+  );
+
+  const coloredSegments = useMemo(() => {
+    if (routeColorMode === 'accent' || !colorMetric.valid || points.length < 2) {
+      return [];
+    }
+    const stride = Math.max(1, Math.ceil((points.length - 1) / 140));
+    const segs: Array<{d: string; stroke: string}> = [];
+    for (let i = 0; i < points.length - 1; i += stride) {
+      const endIdx = Math.min(points.length - 1, i + stride);
+      const parts: string[] = [];
+      for (let j = i; j <= endIdx; j++) {
+        const {x, y} = projectXY(points[j].latitude, points[j].longitude);
+        parts.push(`${j === i ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`);
+      }
+      const v = colorMetric.values[i];
+      const t = Number.isFinite(v)
+        ? (v - colorMetric.min) / (colorMetric.max - colorMetric.min)
+        : 0.5;
+      segs.push({d: parts.join(' '), stroke: interpolateRouteColor(t)});
+    }
+    return segs;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [points, bounds, routeColorMode, colorMetric]);
+
   const startPt = points.length > 0 ? projectXY(points[0].latitude, points[0].longitude) : null;
   const endPt =
     points.length > 0
@@ -204,7 +353,7 @@ export function OfflineTrailMap({
   return (
     <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
       {/* Top Map Toolbar */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
         <div className="flex items-center gap-2 text-xs text-slate-700">
           <Layers className="w-3.5 h-3.5 text-amber-600 shrink-0" />
           <span className="font-semibold">
@@ -216,7 +365,25 @@ export function OfflineTrailMap({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {points.length >= 2 && (
+            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+              {(['accent', 'speed', 'elevation'] as RouteColorMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setRouteColorMode(mode)}
+                  className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    routeColorMode === mode
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {mode === 'accent' ? 'Route' : mode === 'speed' ? 'Speed' : 'Elev'}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setMapMode('offline')}
@@ -248,8 +415,10 @@ export function OfflineTrailMap({
       {/* Map Viewport */}
       <div className={`relative w-full ${heightClassName}`}>
         {canShowGoogle ? (
-          <APIProvider apiKey={apiKey}>
+          <APIProvider apiKey={apiKey} libraries={['marker']}>
             <GoogleMap
+              mapId="DEMO_MAP_ID"
+              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
               defaultCenter={{
                 lat: points[0]?.latitude ?? 37.808,
                 lng: points[0]?.longitude ?? -122.468,
@@ -262,6 +431,8 @@ export function OfflineTrailMap({
               <GoogleRouteOverlay
                 points={points}
                 mediaList={mediaList}
+                highlightCoord={highlightCoord}
+                routeColorMode={routeColorMode}
                 onSelectMedia={handleOpenMedia}
               />
             </GoogleMap>
@@ -322,19 +493,37 @@ export function OfflineTrailMap({
                 <path
                   d={trackPathD}
                   fill="none"
-                  stroke="rgba(234, 88, 12, 0.22)"
+                  stroke={
+                    coloredSegments.length > 0
+                      ? 'rgba(15, 23, 42, 0.14)'
+                      : 'rgba(234, 88, 12, 0.22)'
+                  }
                   strokeWidth="10"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
-                <path
-                  d={trackPathD}
-                  fill="none"
-                  stroke="#EA580C"
-                  strokeWidth="4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
+                {coloredSegments.length > 0 ? (
+                  coloredSegments.map((seg, idx) => (
+                    <path
+                      key={idx}
+                      d={seg.d}
+                      fill="none"
+                      stroke={seg.stroke}
+                      strokeWidth="4.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  ))
+                ) : (
+                  <path
+                    d={trackPathD}
+                    fill="none"
+                    stroke="#EA580C"
+                    strokeWidth="4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )}
               </>
             )}
 
@@ -433,6 +622,20 @@ export function OfflineTrailMap({
               )}
             </button>
           ))}
+
+        {/* Route Color Legend Chip */}
+        {routeColorMode !== 'accent' && colorMetric.valid && (
+          <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-2 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-slate-700 shadow-sm backdrop-blur-sm">
+            <span>{routeColorMode === 'speed' ? 'SLOW' : 'LOW'}</span>
+            <span
+              className="h-2 w-14 rounded-full"
+              style={{
+                background: 'linear-gradient(90deg, rgb(13,148,136) 0%, rgb(245,158,11) 50%, rgb(225,29,72) 100%)',
+              }}
+            />
+            <span>{routeColorMode === 'speed' ? 'FAST' : 'PEAK'}</span>
+          </div>
+        )}
 
         {/* Coordinate Footer Strip */}
         <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-center justify-between text-[11px] font-mono text-slate-700 bg-white/90 border border-slate-200 backdrop-blur-sm px-2.5 py-1 rounded-lg shadow-sm">

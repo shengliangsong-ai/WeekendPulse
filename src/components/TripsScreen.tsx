@@ -4,6 +4,7 @@ import {
   Download,
   FileUp,
   Film,
+  LayoutTemplate,
   MapPin,
   Package,
   QrCode,
@@ -40,6 +41,8 @@ interface TripsScreenProps {
   onStartNewTrip: () => void;
   initialSyncCode?: string | null;
   onConsumeSyncCode?: () => void;
+  initialTripFocus?: 'video' | 'showcase' | null;
+  onConsumeTripFocus?: () => void;
 }
 
 export function TripsScreen({
@@ -49,11 +52,15 @@ export function TripsScreen({
   onStartNewTrip,
   initialSyncCode = null,
   onConsumeSyncCode,
+  initialTripFocus = null,
+  onConsumeTripFocus,
 }: TripsScreenProps) {
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [syncJobs, setSyncJobs] = useState<SyncJobRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'newest' | 'distance' | 'duration' | 'elevation'>('newest');
+  const [savedVideoIds, setSavedVideoIds] = useState<Set<string>>(new Set());
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -62,7 +69,16 @@ export function TripsScreen({
   const [transferProgress, setTransferProgress] = useState<number | null>(null);
   const [includeVideosInTransfer, setIncludeVideosInTransfer] = useState(true);
   const [confirmClearSentVideos, setConfirmClearSentVideos] = useState(false);
-  const [initialSectionFocus, setInitialSectionFocus] = useState<'video' | null>(null);
+  const [initialSectionFocus, setInitialSectionFocus] = useState<'video' | 'showcase' | null>(
+    initialTripFocus
+  );
+
+  useEffect(() => {
+    if (initialTripFocus) {
+      setInitialSectionFocus(initialTripFocus);
+      onConsumeTripFocus?.();
+    }
+  }, [initialTripFocus, onConsumeTripFocus]);
 
   // Phone -> Computer 6-digit Transfer Relay State
   const [showReceiveBox, setShowReceiveBox] = useState(false);
@@ -90,6 +106,10 @@ export function TripsScreen({
       ]);
       setSessions(all);
       setSyncJobs(jobs);
+      const videoChecks = await Promise.all(
+        all.map(async (s) => ((await idbCache.getVideo(s.id).catch(() => null)) ? s.id : null))
+      );
+      setSavedVideoIds(new Set(videoChecks.filter((id): id is string => Boolean(id))));
     } finally {
       setLoading(false);
     }
@@ -315,9 +335,23 @@ export function TripsScreen({
     );
   }
 
-  const filtered = sessions.filter((s) =>
-    s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
-  );
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = sessions
+    .filter((s) => {
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        (s.notes ?? '').toLowerCase().includes(q) ||
+        (s.startAddress ?? '').toLowerCase().includes(q) ||
+        (s.endAddress ?? '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      if (sortBy === 'distance') return b.totalDistanceM - a.totalDistanceM;
+      if (sortBy === 'duration') return b.totalDurationSec - a.totalDurationSec;
+      if (sortBy === 'elevation') return b.elevationGainM - a.elevationGainM;
+      return b.startTime - a.startTime;
+    });
 
   return (
     <div className="space-y-4">
@@ -523,10 +557,26 @@ export function TripsScreen({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search saved trips..."
+              placeholder="Search title, notes, or address..."
               className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-4 text-sm text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
             />
           </div>
+
+          {sessions.length > 0 && (
+            <select
+              aria-label="Sort trips"
+              value={sortBy}
+              onChange={(e) =>
+                setSortBy(e.target.value as 'newest' | 'distance' | 'duration' | 'elevation')
+              }
+              className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700"
+            >
+              <option value="newest">Sort: Newest</option>
+              <option value="distance">Sort: Longest Distance</option>
+              <option value="duration">Sort: Longest Duration</option>
+              <option value="elevation">Sort: Most Elevation</option>
+            </select>
+          )}
 
           {sessions.length > 0 && (
             <label className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-2 cursor-pointer">
@@ -620,9 +670,16 @@ export function TripsScreen({
                     className="flex-1 text-left min-w-0"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="text-base font-bold text-slate-900 truncate">
-                        {s.title}
-                      </h2>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h2 className="text-base font-bold text-slate-900 truncate">
+                          {s.title}
+                        </h2>
+                        {savedVideoIds.has(s.id) && (
+                          <span className="shrink-0 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                            Saved Video
+                          </span>
+                        )}
+                      </div>
                       <span className="text-xs font-mono text-slate-500">
                         {new Date(s.startTime).toLocaleDateString()} · {s.status}
                       </span>
@@ -647,6 +704,17 @@ export function TripsScreen({
                   </button>
 
                   <div className="shrink-0 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialSectionFocus('showcase');
+                        onSelectSession(s.id);
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1"
+                    >
+                      <LayoutTemplate className="w-3.5 h-3.5 text-slate-600" />
+                      <span className="hidden sm:inline">Showcase</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

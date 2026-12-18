@@ -40,15 +40,38 @@ export default function App() {
     const digits = raw.replace(/\D/g, '').slice(0, 6);
     return /^\d{6}$/.test(digits) ? digits : null;
   });
+  const [initialTripParam] = useState<{id: string; focus: 'video' | 'showcase' | null} | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get('trip')?.trim() ?? '';
+    if (!id) return null;
+    const view = params.get('view');
+    return {
+      id,
+      focus: view === 'showcase' ? 'showcase' : view === 'video' ? 'video' : null,
+    };
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
-    initialSyncCode ? 'trips' : 'track'
+    initialSyncCode || initialTripParam ? 'trips' : 'track'
   );
-  const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
+  const [selectedTripId, setSelectedTripId] = useState<string | null>(
+    () => initialTripParam?.id ?? null
+  );
+  const [initialTripFocus, setInitialTripFocus] = useState<'video' | 'showcase' | null>(
+    () => initialTripParam?.focus ?? null
+  );
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
   const [snapshot, setSnapshot] = useState<LiveTrackingSnapshot>(() =>
     trackingSessionController.getSnapshot()
   );
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   useEffect(() => {
     if (initialSyncCode && typeof window !== 'undefined') {
@@ -102,6 +125,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 md:pb-10">
+        {mapsQuotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
         {/* Compact Top Header */}
         <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
           <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
@@ -222,6 +261,8 @@ export default function App() {
               onStartNewTrip={() => setActiveTab('track')}
               initialSyncCode={initialSyncCode}
               onConsumeSyncCode={() => setInitialSyncCode(null)}
+              initialTripFocus={initialTripFocus}
+              onConsumeTripFocus={() => setInitialTripFocus(null)}
             />
           )}
 

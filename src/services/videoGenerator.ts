@@ -7,7 +7,6 @@ import {
   speedUnitLabel,
 } from './gpsFilter';
 import {loadStoredOfflineMapFeatures} from './offlineMapPackService';
-import type {EventPhoto,RideEvent} from '../types/cycling';
 import type {
   GpsPointRecord,
   MediaRecord,
@@ -28,59 +27,6 @@ export interface RecapVideoOptions {
   audioFile?: File | null;
   includeSoundtrack?: boolean;
   preferMp4?: boolean;
-}
-
-interface LoadedRecapPhoto {
-  index: number;
-  img: HTMLImageElement;
-  caption?: string;
-  tagLabel: string;
-  coordsLabel?: string;
-  lat?: number;
-  lng?: number;
-  pathIdx?: number;
-}
-
-async function preloadSafeEventPhotos(photos?: EventPhoto[]): Promise<LoadedRecapPhoto[]> {
-  if (!photos || photos.length === 0) return [];
-  const validPhotos = photos.filter(
-    (p) => typeof p.dataUrl === 'string' && p.dataUrl.startsWith('data:image/')
-  );
-  // Put Meet Point group photos first, followed by en-route GPS photos (up to 16 total)
-  const ordered = [
-    ...validPhotos.filter((p) => p.meetPointId || p.photoType === 'meetpoint'),
-    ...validPhotos.filter((p) => !p.meetPointId && p.photoType !== 'meetpoint'),
-  ].slice(0, 16);
-
-  const results = await Promise.all(
-    ordered.map(
-      (p, idx) =>
-        new Promise<LoadedRecapPhoto | null>((resolve) => {
-          const img = new Image();
-          img.onload = () =>
-            resolve({
-              index: idx + 1,
-              img,
-              caption: p.caption,
-              tagLabel: p.meetPointName
-                ? `Meet Point: ${p.meetPointName}`
-                : p.gpsSource === 'exif-gps'
-                  ? 'EXIF GPS Mark'
-                  : 'En-Route GPS Shot',
-              coordsLabel:
-                typeof p.lat === 'number' && typeof p.lng === 'number'
-                  ? `${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}`
-                  : undefined,
-              ...(typeof p.lat === 'number' && typeof p.lng === 'number'
-                ? {lat: p.lat, lng: p.lng}
-                : {}),
-            });
-          img.onerror = () => resolve(null);
-          img.src = p.dataUrl;
-        })
-    )
-  );
-  return results.filter((item): item is LoadedRecapPhoto => item !== null);
 }
 
 function getSupportedMimeType(hasAudio: boolean, preferMp4 = true): string {
@@ -224,757 +170,6 @@ async function setupRecapAudioStream(
     void audioCtx?.close().catch(() => {});
     return {audioTrack: null, cleanup: () => {}};
   }
-}
-
-export async function generateEventRecapVideo(
-  event: RideEvent,
-  onProgress?: (pct: number) => void,
-  options?: RecapVideoOptions
-): Promise<GeneratedVideoResult> {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1280;
-  canvas.height = 720;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not initialize video rendering canvas.');
-  }
-
-  const loadedPhotos = await preloadSafeEventPhotos(event.photos);
-  const photoSlides: LoadedRecapPhoto[][] = [];
-  for (let i = 0; i < loadedPhotos.length; i += 4) {
-    photoSlides.push(loadedPhotos.slice(i, i + 4));
-  }
-  const hasPhotoFinale = photoSlides.length > 0;
-  const fps = 30;
-  const routeSeconds = hasPhotoFinale ? 7 : 8;
-  const secondsPerPhotoSlide = 2;
-  const durationSec = routeSeconds + photoSlides.length * secondsPerPhotoSlide;
-  const routeFrames = routeSeconds * fps;
-  const totalFrames = durationSec * fps;
-
-  const {audioTrack, cleanup: cleanupAudio} = await setupRecapAudioStream(
-    durationSec,
-    options
-  );
-  const hasAudio = audioTrack !== null;
-  const mimeType = getSupportedMimeType(hasAudio, options?.preferMp4 ?? true);
-
-  const canvasStream = canvas.captureStream(fps);
-  const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
-  if (audioTrack) tracks.push(audioTrack);
-  const combinedStream = new MediaStream(tracks);
-
-  const recorder = mimeType
-    ? new MediaRecorder(combinedStream, {
-        mimeType,
-        videoBitsPerSecond: 3_200_000,
-        ...(hasAudio ? {audioBitsPerSecond: 128_000} : {}),
-      })
-    : new MediaRecorder(combinedStream, {videoBitsPerSecond: 3_200_000});
-
-  const chunks: BlobPart[] = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) {
-      chunks.push(e.data);
-    }
-  };
-
-  // Normalize path points into map canvas box
-  const path =
-    event.path.length >= 2
-      ? event.path
-      : [
-          {lat: 37.8591, lng: -122.4853},
-          {lat: 37.8266, lng: -122.4995},
-          {lat: 37.8591, lng: -122.4853},
-        ];
-
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  let minLng = Infinity;
-  let maxLng = -Infinity;
-  for (const p of path) {
-    minLat = Math.min(minLat, p.lat);
-    maxLat = Math.max(maxLat, p.lat);
-    minLng = Math.min(minLng, p.lng);
-    maxLng = Math.max(maxLng, p.lng);
-  }
-  const latSpan = Math.max(0.01, maxLat - minLat);
-  const lngSpan = Math.max(0.01, maxLng - minLng);
-
-  const mapBox = {x: 68, y: 158, w: 690, h: 325};
-  const projectPt = (p: {lat: number; lng: number}) => {
-    const nx = (p.lng - minLng) / lngSpan;
-    const ny = 1 - (p.lat - minLat) / latSpan;
-    return {
-      x: mapBox.x + 36 + nx * (mapBox.w - 72),
-      y: mapBox.y + 32 + ny * (mapBox.h - 64),
-    };
-  };
-  const projected = path.map(projectPt);
-
-  // Elevation profile samples
-  const profile =
-    event.elevationProfile.length >= 2
-      ? event.elevationProfile
-      : [
-          {distanceMi: 0, elevationFt: 40, lat: path[0].lat, lng: path[0].lng},
-          {
-            distanceMi: event.distanceMi,
-            elevationFt: 40,
-            lat: path[path.length - 1].lat,
-            lng: path[path.length - 1].lng,
-          },
-        ];
-  const minElev = Math.min(...profile.map((s) => s.elevationFt));
-  const maxElev = Math.max(...profile.map((s) => s.elevationFt), minElev + 100);
-  const elevBox = {x: 68, y: 508, w: 690, h: 152};
-
-  const hours = Math.floor(event.durationMin / 60);
-  const mins = event.durationMin % 60;
-
-  const drawFrame = (progress: number) => {
-    // Background
-    ctx.fillStyle = '#0F172A';
-    ctx.fillRect(0, 0, 1280, 720);
-
-    // Subtle grid texture
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-    ctx.lineWidth = 1;
-    for (let gx = 0; gx < 1280; gx += 64) {
-      ctx.beginPath();
-      ctx.moveTo(gx, 0);
-      ctx.lineTo(gx, 720);
-      ctx.stroke();
-    }
-    for (let gy = 0; gy < 720; gy += 64) {
-      ctx.beginPath();
-      ctx.moveTo(0, gy);
-      ctx.lineTo(1280, gy);
-      ctx.stroke();
-    }
-
-    // Header
-    const sportLabel = (event.activityType ?? 'Cycling').toUpperCase();
-    ctx.fillStyle = '#F59E0B';
-    ctx.font = '600 18px sans-serif';
-    ctx.fillText(
-      `WEEKEND PULSE  ·  ${sportLabel}  ·  ${event.date}  ·  ${event.region.toUpperCase()}`,
-      68,
-      64
-    );
-
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = '700 38px sans-serif';
-    ctx.fillText(event.routeName.slice(0, 44), 68, 114);
-
-    // Map Panel
-    ctx.fillStyle = '#1E293B';
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(mapBox.x, mapBox.y, mapBox.w, mapBox.h, 16);
-    ctx.fill();
-    ctx.stroke();
-
-    // Base Ghost Route
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-    ctx.lineWidth = 4;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    projected.forEach((pt, idx) => {
-      if (idx === 0) ctx.moveTo(pt.x, pt.y);
-      else ctx.lineTo(pt.x, pt.y);
-    });
-    ctx.stroke();
-
-    // Animated Active Route Trace
-    const activeCount = Math.max(
-      2,
-      Math.floor(progress * (projected.length - 1)) + 1
-    );
-    ctx.strokeStyle = '#F59E0B';
-    ctx.lineWidth = 6;
-    ctx.beginPath();
-    for (let i = 0; i < activeCount; i++) {
-      const pt = projected[i];
-      if (i === 0) ctx.moveTo(pt.x, pt.y);
-      else ctx.lineTo(pt.x, pt.y);
-    }
-    ctx.stroke();
-
-    // GPS Photo Marks along the animated route map
-    loadedPhotos.forEach((photo) => {
-      if (photo.lat === undefined || photo.lng === undefined) return;
-      if (photo.pathIdx === undefined) {
-        let bestIdx = 0;
-        let bestDist = Infinity;
-        for (let i = 0; i < path.length; i++) {
-          const dLat = path[i].lat - photo.lat;
-          const dLng = path[i].lng - photo.lng;
-          const d = dLat * dLat + dLng * dLng;
-          if (d < bestDist) {
-            bestDist = d;
-            bestIdx = i;
-          }
-        }
-        photo.pathIdx = bestIdx;
-      }
-
-      if (photo.pathIdx <= activeCount - 1) {
-        const pinPt = projectPt({lat: photo.lat, lng: photo.lng});
-        const clampedX = Math.max(mapBox.x + 18, Math.min(mapBox.x + mapBox.w - 18, pinPt.x));
-        const clampedY = Math.max(mapBox.y + 18, Math.min(mapBox.y + mapBox.h - 18, pinPt.y));
-
-        ctx.fillStyle = photo.tagLabel.startsWith('Meet Point') ? '#10B981' : '#0284C7';
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(clampedX, clampedY, 11, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = '700 10px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`P${photo.index}`, clampedX, clampedY + 3.5);
-        ctx.textAlign = 'left';
-      }
-    });
-
-    // Lead Rider Marker
-    const headPt = projected[Math.min(activeCount - 1, projected.length - 1)];
-    ctx.fillStyle = '#FFFFFF';
-    ctx.beginPath();
-    ctx.arc(headPt.x, headPt.y, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#EA580C';
-    ctx.beginPath();
-    ctx.arc(headPt.x, headPt.y, 5, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Elevation Profile Panel
-    ctx.fillStyle = '#1E293B';
-    ctx.beginPath();
-    ctx.roundRect(elevBox.x, elevBox.y, elevBox.w, elevBox.h, 16);
-    ctx.fill();
-    ctx.stroke();
-
-    const activeProfCount = Math.max(
-      2,
-      Math.floor(progress * (profile.length - 1)) + 1
-    );
-    const getProfXY = (i: number) => {
-      const s = profile[i];
-      const px =
-        elevBox.x + 24 + (i / Math.max(1, profile.length - 1)) * (elevBox.w - 48);
-      const normY = (s.elevationFt - minElev) / (maxElev - minElev);
-      const py = elevBox.y + elevBox.h - 26 - normY * (elevBox.h - 56);
-      return {x: px, y: py, elevFt: s.elevationFt};
-    };
-
-    // Filled Elevation Area
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
-    ctx.beginPath();
-    const firstP = getProfXY(0);
-    ctx.moveTo(firstP.x, elevBox.y + elevBox.h - 26);
-    for (let i = 0; i < activeProfCount; i++) {
-      const p = getProfXY(i);
-      ctx.lineTo(p.x, p.y);
-    }
-    const lastP = getProfXY(activeProfCount - 1);
-    ctx.lineTo(lastP.x, elevBox.y + elevBox.h - 26);
-    ctx.closePath();
-    ctx.fill();
-
-    // Elevation Line
-    ctx.strokeStyle = '#F59E0B';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    for (let i = 0; i < activeProfCount; i++) {
-      const p = getProfXY(i);
-      if (i === 0) ctx.moveTo(p.x, p.y);
-      else ctx.lineTo(p.x, p.y);
-    }
-    ctx.stroke();
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 14px monospace';
-    ctx.fillText(
-      `ELEVATION: ${Math.round(lastP.elevFt).toLocaleString()} ft`,
-      elevBox.x + 24,
-      elevBox.y + 24
-    );
-
-    // Right Column Stats Cards
-    const rx = 796;
-    const rw = 416;
-    ctx.fillStyle = '#1E293B';
-    ctx.beginPath();
-    ctx.roundRect(rx, 158, rw, 502, 16);
-    ctx.fill();
-    ctx.stroke();
-
-    const curMiles = (event.distanceMi * progress).toFixed(1);
-    const curGain = Math.round(event.elevationGainFt * progress).toLocaleString();
-
-    const drawStat = (label: string, val: string, yPos: number) => {
-      ctx.fillStyle = '#94A3B8';
-      ctx.font = '500 15px sans-serif';
-      ctx.fillText(label, rx + 32, yPos);
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = '700 40px monospace';
-      ctx.fillText(val, rx + 32, yPos + 44);
-    };
-
-    drawStat('DISTANCE', `${curMiles} mi`, 212);
-    drawStat('ELEVATION GAIN', `+${curGain} ft`, 316);
-    drawStat('MOVING TIME · AVG PACE', `${hours}h ${mins}m · ${event.avgSpeedMph} mph`, 420);
-    drawStat('WEEKEND CREW', `${event.riderCount} Participants`, 524);
-
-    if (event.avgHeartRateBpm !== undefined || event.avgSystolicMmHg !== undefined) {
-      const bioParts: string[] = [];
-      if (event.avgHeartRateBpm !== undefined) {
-        bioParts.push(
-          event.maxHeartRateBpm
-            ? `HR ${event.avgHeartRateBpm} AVG / ${event.maxHeartRateBpm} MAX BPM`
-            : `AVG HR ${event.avgHeartRateBpm} BPM`
-        );
-      }
-      if (event.avgSystolicMmHg !== undefined && event.avgDiastolicMmHg !== undefined) {
-        bioParts.push(`BP ${event.avgSystolicMmHg}/${event.avgDiastolicMmHg}`);
-      }
-      ctx.fillStyle = '#FB7185';
-      ctx.font = '600 14px sans-serif';
-      ctx.fillText('WEARABLE BIOMETRICS', rx + 32, 594);
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = '600 15px monospace';
-      ctx.fillText(bioParts.join(' · ').slice(0, 36), rx + 32, 622);
-    } else if (event.topClimbers.length > 0) {
-      ctx.fillStyle = '#F59E0B';
-      ctx.font = '600 14px sans-serif';
-      ctx.fillText('TOP CLIMBERS', rx + 32, 594);
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = '400 15px sans-serif';
-      const names = event.topClimbers.slice(0, 2).map((c) => c.name).join(' · ');
-      ctx.fillText(names, rx + 32, 622);
-    }
-  };
-
-  const drawPhotoCollageFrame = (slideIdx: number) => {
-    const slidePhotos = photoSlides[slideIdx] ?? loadedPhotos.slice(0, 4);
-    ctx.fillStyle = '#0F172A';
-    ctx.fillRect(0, 0, 1280, 720);
-
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-    ctx.lineWidth = 1;
-    for (let gx = 0; gx < 1280; gx += 64) {
-      ctx.beginPath();
-      ctx.moveTo(gx, 0);
-      ctx.lineTo(gx, 720);
-      ctx.stroke();
-    }
-    for (let gy = 0; gy < 720; gy += 64) {
-      ctx.beginPath();
-      ctx.moveTo(0, gy);
-      ctx.lineTo(1280, gy);
-      ctx.stroke();
-    }
-
-    const sportLabel = (event.activityType ?? 'Cycling').toUpperCase();
-    const slideBadge =
-      photoSlides.length > 1
-        ? `  ·  GALLERY ${slideIdx + 1}/${photoSlides.length}`
-        : '';
-    ctx.fillStyle = '#F59E0B';
-    ctx.font = '600 18px sans-serif';
-    ctx.fillText(
-      `WEEKEND PULSE  ·  MEET POINTS & TRIP PHOTOS  ·  ${sportLabel}  ·  ${event.date}${slideBadge}`,
-      68,
-      64
-    );
-
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = '700 36px sans-serif';
-    ctx.fillText(event.routeName.slice(0, 44), 68, 112);
-
-    const count = slidePhotos.length;
-    const cols = count >= 3 ? 2 : count;
-    const rows = count >= 3 ? 2 : 1;
-    const gap = 20;
-    const totalW = 1144;
-    const totalH = 420;
-    const cardW = (totalW - gap * (cols - 1)) / cols;
-    const cardH = (totalH - gap * (rows - 1)) / rows;
-    const startY = 144;
-
-    slidePhotos.forEach((item, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const cardX = 68 + col * (cardW + gap);
-      const cardY = startY + row * (cardH + gap);
-
-      ctx.fillStyle = '#1E293B';
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.roundRect(cardX, cardY, cardW, cardH, 16);
-      ctx.fill();
-      ctx.stroke();
-
-      const footerBandH = 44;
-      const imgH = cardH - footerBandH - 8;
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(cardX + 4, cardY + 4, cardW - 8, imgH, 12);
-      ctx.clip();
-
-      const scale = Math.max(
-        (cardW - 8) / Math.max(1, item.img.width),
-        imgH / Math.max(1, item.img.height)
-      );
-      const drawW = item.img.width * scale;
-      const drawH = item.img.height * scale;
-      const drawX = cardX + (cardW - drawW) / 2;
-      const drawY = cardY + 4 + (imgH - drawH) / 2;
-      ctx.drawImage(item.img, drawX, drawY, drawW, drawH);
-      ctx.restore();
-
-      const labelLine = item.coordsLabel
-        ? `${item.tagLabel} · ${item.coordsLabel}`
-        : item.tagLabel;
-      ctx.fillStyle = item.tagLabel.startsWith('Meet Point') ? '#34D399' : '#38BDF8';
-      ctx.font = '600 12px monospace';
-      ctx.fillText(labelLine.slice(0, 52), cardX + 12, cardY + imgH + 22);
-
-      if (item.caption) {
-        ctx.fillStyle = '#E2E8F0';
-        ctx.font = '500 13px sans-serif';
-        ctx.fillText(item.caption.slice(0, 52), cardX + 12, cardY + imgH + 40);
-      }
-    });
-
-    // Footer summary strip
-    ctx.fillStyle = '#1E293B';
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(68, 594, 1144, 72, 14);
-    ctx.fill();
-    ctx.stroke();
-
-    const summaryParts = [
-      `${event.distanceMi} mi`,
-      `+${event.elevationGainFt.toLocaleString()} ft`,
-      `${hours}h ${mins}m`,
-      `${event.riderCount} crew`,
-      `${loadedPhotos.length} trip photos`,
-    ];
-    if (event.avgHeartRateBpm !== undefined) {
-      summaryParts.push(`Avg HR ${event.avgHeartRateBpm} bpm`);
-    }
-    if (event.wellnessCheckIn) {
-      summaryParts.push(
-        `Reset ${event.wellnessCheckIn.stressReset}/5 · Joy ${event.wellnessCheckIn.joyScore}/5`
-      );
-    }
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = '600 16px monospace';
-    ctx.fillText(summaryParts.join('  ·  ').slice(0, 96), 96, 636);
-  };
-
-  return new Promise<GeneratedVideoResult>((resolve, reject) => {
-    recorder.onstop = () => {
-      cleanupAudio();
-      const finalType = mimeType || 'video/webm';
-      const blob = new Blob(chunks, {type: finalType});
-      onProgress?.(100);
-      resolve({blob, mimeType: finalType, durationSec, hasAudio});
-    };
-    recorder.onerror = () => {
-      cleanupAudio();
-      reject(new Error('Failed during video encoding.'));
-    };
-
-    recorder.start(250);
-    let frame = 0;
-    const interval = window.setInterval(() => {
-      if (hasPhotoFinale && frame >= routeFrames) {
-        const photoFrameIdx = frame - routeFrames;
-        const slideIdx = Math.min(
-          photoSlides.length - 1,
-          Math.floor(photoFrameIdx / (secondsPerPhotoSlide * fps))
-        );
-        drawPhotoCollageFrame(slideIdx);
-      } else {
-        const progress = Math.min(1, frame / Math.max(1, routeFrames - 1));
-        drawFrame(progress);
-      }
-      onProgress?.(Math.round((frame / Math.max(1, totalFrames - 1)) * 95));
-      frame++;
-      if (frame >= totalFrames) {
-        window.clearInterval(interval);
-        window.setTimeout(() => {
-          if (recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-        }, 250);
-      }
-    }, Math.round(1000 / fps));
-  });
-}
-
-export function downloadEventSummaryPng(event: RideEvent): void {
-  const canvas = document.createElement('canvas');
-  canvas.width = 1280;
-  canvas.height = 720;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not initialize image rendering canvas.');
-  }
-
-  const path =
-    event.path.length >= 2
-      ? event.path
-      : [
-          {lat: 37.8591, lng: -122.4853},
-          {lat: 37.8266, lng: -122.4995},
-          {lat: 37.8591, lng: -122.4853},
-        ];
-
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  let minLng = Infinity;
-  let maxLng = -Infinity;
-  for (const p of path) {
-    minLat = Math.min(minLat, p.lat);
-    maxLat = Math.max(maxLat, p.lat);
-    minLng = Math.min(minLng, p.lng);
-    maxLng = Math.max(maxLng, p.lng);
-  }
-  const latSpan = Math.max(0.01, maxLat - minLat);
-  const lngSpan = Math.max(0.01, maxLng - minLng);
-
-  const mapBox = {x: 68, y: 158, w: 690, h: 325};
-  const projectPt = (p: {lat: number; lng: number}) => {
-    const nx = (p.lng - minLng) / lngSpan;
-    const ny = 1 - (p.lat - minLat) / latSpan;
-    return {
-      x: mapBox.x + 36 + nx * (mapBox.w - 72),
-      y: mapBox.y + 32 + ny * (mapBox.h - 64),
-    };
-  };
-  const projected = path.map(projectPt);
-
-  const profile =
-    event.elevationProfile.length >= 2
-      ? event.elevationProfile
-      : [
-          {distanceMi: 0, elevationFt: 40, lat: path[0].lat, lng: path[0].lng},
-          {
-            distanceMi: event.distanceMi,
-            elevationFt: 40,
-            lat: path[path.length - 1].lat,
-            lng: path[path.length - 1].lng,
-          },
-        ];
-  const minElev = Math.min(...profile.map((s) => s.elevationFt));
-  const maxElev = Math.max(...profile.map((s) => s.elevationFt), minElev + 100);
-  const elevBox = {x: 68, y: 508, w: 690, h: 152};
-
-  const hours = Math.floor(event.durationMin / 60);
-  const mins = event.durationMin % 60;
-
-  // Background
-  ctx.fillStyle = '#0F172A';
-  ctx.fillRect(0, 0, 1280, 720);
-
-  // Subtle grid lines
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-  ctx.lineWidth = 1;
-  for (let gx = 0; gx < 1280; gx += 64) {
-    ctx.beginPath();
-    ctx.moveTo(gx, 0);
-    ctx.lineTo(gx, 720);
-    ctx.stroke();
-  }
-  for (let gy = 0; gy < 720; gy += 64) {
-    ctx.beginPath();
-    ctx.moveTo(0, gy);
-    ctx.lineTo(1280, gy);
-    ctx.stroke();
-  }
-
-  // Title Header
-  const sportLabel = (event.activityType ?? 'Cycling').toUpperCase();
-  ctx.fillStyle = '#F59E0B';
-  ctx.font = '600 18px sans-serif';
-  ctx.fillText(
-    `WEEKEND PULSE  ·  ${sportLabel}  ·  ${event.date}  ·  ${event.region.toUpperCase()}`,
-    68,
-    64
-  );
-
-  ctx.fillStyle = '#F8FAFC';
-  ctx.font = '700 38px sans-serif';
-  ctx.fillText(event.routeName.slice(0, 44), 68, 114);
-
-  // Map Card
-  ctx.fillStyle = '#1E293B';
-  ctx.strokeStyle = '#334155';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(mapBox.x, mapBox.y, mapBox.w, mapBox.h, 16);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.strokeStyle = '#F59E0B';
-  ctx.lineWidth = 6;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  projected.forEach((pt, idx) => {
-    if (idx === 0) ctx.moveTo(pt.x, pt.y);
-    else ctx.lineTo(pt.x, pt.y);
-  });
-  ctx.stroke();
-
-  // Start (emerald) and Finish (amber) markers
-  const startPt = projected[0];
-  const endPt = projected[projected.length - 1];
-  ctx.fillStyle = '#10B981';
-  ctx.beginPath();
-  ctx.arc(startPt.x, startPt.y, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.arc(endPt.x, endPt.y, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#EA580C';
-  ctx.beginPath();
-  ctx.arc(endPt.x, endPt.y, 4.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Elevation Card
-  ctx.fillStyle = '#1E293B';
-  ctx.beginPath();
-  ctx.roundRect(elevBox.x, elevBox.y, elevBox.w, elevBox.h, 16);
-  ctx.fill();
-  ctx.stroke();
-
-  const getProfXY = (i: number) => {
-    const s = profile[i];
-    const px =
-      elevBox.x + 24 + (i / Math.max(1, profile.length - 1)) * (elevBox.w - 48);
-    const normY = (s.elevationFt - minElev) / (maxElev - minElev);
-    const py = elevBox.y + elevBox.h - 26 - normY * (elevBox.h - 56);
-    return {x: px, y: py};
-  };
-
-  ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
-  ctx.beginPath();
-  const firstP = getProfXY(0);
-  ctx.moveTo(firstP.x, elevBox.y + elevBox.h - 26);
-  for (let i = 0; i < profile.length; i++) {
-    const p = getProfXY(i);
-    ctx.lineTo(p.x, p.y);
-  }
-  const lastP = getProfXY(profile.length - 1);
-  ctx.lineTo(lastP.x, elevBox.y + elevBox.h - 26);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.strokeStyle = '#F59E0B';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  for (let i = 0; i < profile.length; i++) {
-    const p = getProfXY(i);
-    if (i === 0) ctx.moveTo(p.x, p.y);
-    else ctx.lineTo(p.x, p.y);
-  }
-  ctx.stroke();
-
-  ctx.fillStyle = '#94A3B8';
-  ctx.font = '500 14px monospace';
-  ctx.fillText(
-    `ELEVATION PROFILE  ·  PEAK ${Math.round(maxElev).toLocaleString()} ft`,
-    elevBox.x + 24,
-    elevBox.y + 24
-  );
-
-  // Right Stats Column
-  const rx = 796;
-  const rw = 416;
-  ctx.fillStyle = '#1E293B';
-  ctx.beginPath();
-  ctx.roundRect(rx, 158, rw, 502, 16);
-  ctx.fill();
-  ctx.stroke();
-
-  const drawStat = (label: string, val: string, yPos: number) => {
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 15px sans-serif';
-    ctx.fillText(label, rx + 32, yPos);
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = '700 40px monospace';
-    ctx.fillText(val, rx + 32, yPos + 44);
-  };
-
-  drawStat('DISTANCE', `${event.distanceMi} mi`, 212);
-  drawStat(
-    'ELEVATION GAIN',
-    `+${event.elevationGainFt.toLocaleString()} ft`,
-    316
-  );
-  drawStat(
-    'MOVING TIME · AVG PACE',
-    `${hours}h ${mins}m · ${event.avgSpeedMph} mph`,
-    420
-  );
-  drawStat('WEEKEND CREW', `${event.riderCount} Participants`, 524);
-
-  if (event.avgHeartRateBpm !== undefined || event.avgSystolicMmHg !== undefined) {
-    const bioParts: string[] = [];
-    if (event.avgHeartRateBpm !== undefined) {
-      bioParts.push(
-        event.maxHeartRateBpm
-          ? `HR ${event.avgHeartRateBpm} AVG / ${event.maxHeartRateBpm} MAX BPM`
-          : `AVG HR ${event.avgHeartRateBpm} BPM`
-      );
-    }
-    if (event.avgSystolicMmHg !== undefined && event.avgDiastolicMmHg !== undefined) {
-      bioParts.push(`BP ${event.avgSystolicMmHg}/${event.avgDiastolicMmHg}`);
-    }
-    ctx.fillStyle = '#FB7185';
-    ctx.font = '600 14px sans-serif';
-    ctx.fillText('WEARABLE BIOMETRICS', rx + 32, 594);
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = '600 15px monospace';
-    ctx.fillText(bioParts.join(' · ').slice(0, 36), rx + 32, 622);
-  } else if (event.topClimbers.length > 0) {
-    ctx.fillStyle = '#F59E0B';
-    ctx.font = '600 14px sans-serif';
-    ctx.fillText('TOP CLIMBERS', rx + 32, 594);
-    ctx.fillStyle = '#CBD5E1';
-    ctx.font = '400 15px sans-serif';
-    const names = event.topClimbers
-      .slice(0, 2)
-      .map((c) => c.name)
-      .join(' · ');
-    ctx.fillText(names.slice(0, 38), rx + 32, 622);
-  } else if (event.recordedBy) {
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 14px sans-serif';
-    ctx.fillText(`Logged by ${event.recordedBy}`.slice(0, 38), rx + 32, 614);
-  }
-
-  const dataUrl = canvas.toDataURL('image/png');
-  const a = document.createElement('a');
-  a.href = dataUrl;
-  a.download = `weekend-pulse-${event.id}-summary.png`;
-  a.click();
 }
 
 interface LoadedSessionMediaItem {
@@ -1282,6 +477,122 @@ export function computeTargetVideoBitrate(
   };
 }
 
+function formatChapterTimestamp(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function computeNormalizedMediaProgress(
+  record: MediaRecord,
+  session: TrackingSession,
+  points: GpsPointRecord[]
+): number {
+  const startMs = session.startTime;
+  const endMs = session.endTime ?? Math.max(startMs + 1000, session.lastUpdated);
+  const spanMs = Math.max(1000, endMs - startMs);
+  const ptsStartMs = points.length > 0 ? points[0].timestamp : startMs;
+  const ptsSpanMs =
+    points.length > 1 ? Math.max(0, points[points.length - 1].timestamp - ptsStartMs) : 0;
+
+  let norm = Math.max(0.05, Math.min(0.95, (record.timestamp - startMs) / spanMs));
+  if (points.length > 1 && record.latitude !== null && record.longitude !== null) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const dLat = points[i].latitude - record.latitude;
+      const dLng = points[i].longitude - record.longitude;
+      const d2 = dLat * dLat + dLng * dLng;
+      if (d2 < bestDist) {
+        bestDist = d2;
+        bestIdx = i;
+      }
+    }
+    norm =
+      ptsSpanMs > 0
+        ? (points[bestIdx].timestamp - ptsStartMs) / ptsSpanMs
+        : bestIdx / Math.max(1, points.length - 1);
+  }
+  return Math.max(0, Math.min(1, norm));
+}
+
+/**
+ * Generates ascending YouTube chapter timestamps scaled to the exported video timing.
+ */
+export function buildYouTubeChapters(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  mediaList: MediaRecord[],
+  config: Pick<VideoExportConfig, 'pacingMode' | 'timeScale' | 'durationSec' | 'photoHoldSec'>
+): string {
+  const sortedMedia = [...mediaList].sort((a, b) => a.timestamp - b.timestamp).slice(0, 80);
+  const timing = computeVideoDurationSec(
+    session.totalDurationSec,
+    config,
+    sortedMedia.length > 0
+  );
+  const routeSec = timing.routeDurationSec;
+  const totalSec = timing.totalDurationSec;
+  const lines: Array<{sec: number; label: string}> = [{sec: 0, label: 'Start'}];
+
+  if (sortedMedia.length > 0) {
+    const picked = downsampleEvenly(sortedMedia, Math.min(8, sortedMedia.length));
+    for (const m of picked) {
+      const norm = computeNormalizedMediaProgress(m, session, points);
+      const sec = Math.round(norm * routeSec);
+      const prevSec = lines[lines.length - 1]?.sec ?? 0;
+      if (sec <= prevSec || sec >= routeSec - 1) continue;
+      const timeStr = new Date(m.timestamp).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const base = m.caption?.trim()
+        ? m.caption.trim().slice(0, 36)
+        : m.mediaType === 'video'
+          ? `Video Clip (${timeStr})`
+          : `Photo (${timeStr})`;
+      lines.push({sec, label: base});
+    }
+  } else if (routeSec >= 12) {
+    const midSec = Math.round(routeSec / 2);
+    if (midSec > 0 && midSec < routeSec - 1) {
+      lines.push({sec: midSec, label: 'Mid-Trip Progress'});
+    }
+  }
+
+  const prevLast = lines[lines.length - 1]?.sec ?? 0;
+  if (routeSec > prevLast && routeSec < totalSec) {
+    lines.push({
+      sec: routeSec,
+      label: sortedMedia.length > 0 ? 'Photo & Clip Highlights' : 'Trip Summary',
+    });
+  }
+
+  return lines.map((l) => `${formatChapterTimestamp(l.sec)} ${l.label}`).join('\n');
+}
+
+function getRouteGradientColor(t: number): string {
+  const c = Math.max(0, Math.min(1, t));
+  // Emerald (#10B981) -> Amber (#F59E0B) -> Rose (#E11D48)
+  if (c < 0.5) {
+    const u = c * 2;
+    const r = Math.round(16 + (245 - 16) * u);
+    const g = Math.round(185 + (158 - 185) * u);
+    const b = Math.round(129 + (11 - 129) * u);
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+  const u = (c - 0.5) * 2;
+  const r = Math.round(245 + (225 - 245) * u);
+  const g = Math.round(158 + (29 - 158) * u);
+  const b = Math.round(11 + (72 - 11) * u);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 /**
  * Generates an animated trip memory video directly from an IndexedDB TrackingSession,
  * its recorded GPS path, captured/imported photos & video clips, custom aspect ratio
@@ -1414,6 +725,36 @@ export async function generateSessionMemoryVideo(
   const maxAltM = hasRealElevation
     ? Math.max(...elevSamples.map((p) => p.altitude as number), minAltM + 10)
     : 100;
+
+  // Compute speed bounds across full trip for optional speed-colored route line
+  const speedVals = rawPts
+    .map((p) => p.speed)
+    .filter((s): s is number => s !== null && Number.isFinite(s) && s >= 0);
+  const hasRealSpeed = speedVals.length >= 2;
+  const minSpeedMps = hasRealSpeed ? Math.min(...speedVals) : 0;
+  const maxSpeedMps = hasRealSpeed ? Math.max(...speedVals, minSpeedMps + 0.5) : 1;
+  const activeRouteColorMode =
+    config.routeColorMode === 'speed' && hasRealSpeed
+      ? 'speed'
+      : config.routeColorMode === 'elevation' && hasRealElevation
+        ? 'elevation'
+        : 'accent';
+
+  const getSegmentColor = (idx: number): string => {
+    if (activeRouteColorMode === 'speed') {
+      const s0 = rawPts[idx]?.speed ?? session.averageSpeedMps;
+      const s1 = rawPts[Math.min(rawPts.length - 1, idx + 1)]?.speed ?? s0;
+      const avgS = (s0 + s1) / 2;
+      return getRouteGradientColor((avgS - minSpeedMps) / Math.max(0.1, maxSpeedMps - minSpeedMps));
+    }
+    if (activeRouteColorMode === 'elevation') {
+      const a0 = rawPts[idx]?.altitude ?? minAltM;
+      const a1 = rawPts[Math.min(rawPts.length - 1, idx + 1)]?.altitude ?? a0;
+      const avgA = (a0 + a1) / 2;
+      return getRouteGradientColor((avgA - minAltM) / Math.max(1, maxAltM - minAltM));
+    }
+    return palette.accent;
+  };
 
   const clipAudioVideos = config.includeClipAudio
     ? loadedMedia.filter((m) => Boolean(m.video && m.record.audioEnabled !== false))
@@ -1691,23 +1032,68 @@ export async function generateSessionMemoryVideo(
         });
         ctx.stroke();
 
-        // Active glowing trail up to timestamp-interpolated position
-        ctx.strokeStyle = palette.accent;
-        ctx.lineWidth = 6;
-        ctx.beginPath();
-        for (let i = 0; i <= segIdx; i++) {
-          if (i === 0) ctx.moveTo(projected[i].x, projected[i].y);
-          else ctx.lineTo(projected[i].x, projected[i].y);
-        }
+        // Active trail up to timestamp-interpolated position (flat accent or speed/elevation gradient)
         let headX = projected[segIdx].x;
         let headY = projected[segIdx].y;
         if (segIdx < projected.length - 1) {
           const next = projected[segIdx + 1];
           headX = headX + (next.x - headX) * segFrac;
           headY = headY + (next.y - headY) * segFrac;
-          ctx.lineTo(headX, headY);
         }
-        ctx.stroke();
+
+        if (activeRouteColorMode === 'accent') {
+          ctx.strokeStyle = palette.accent;
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          for (let i = 0; i <= segIdx; i++) {
+            if (i === 0) ctx.moveTo(projected[i].x, projected[i].y);
+            else ctx.lineTo(projected[i].x, projected[i].y);
+          }
+          if (segIdx < projected.length - 1) {
+            ctx.lineTo(headX, headY);
+          }
+          ctx.stroke();
+        } else {
+          ctx.lineWidth = 6;
+          ctx.lineCap = 'round';
+          for (let i = 0; i < segIdx; i++) {
+            ctx.strokeStyle = getSegmentColor(i);
+            ctx.beginPath();
+            ctx.moveTo(projected[i].x, projected[i].y);
+            ctx.lineTo(projected[i + 1].x, projected[i + 1].y);
+            ctx.stroke();
+          }
+          if (segIdx < projected.length - 1) {
+            ctx.strokeStyle = getSegmentColor(segIdx);
+            ctx.beginPath();
+            ctx.moveTo(projected[segIdx].x, projected[segIdx].y);
+            ctx.lineTo(headX, headY);
+            ctx.stroke();
+          }
+
+          // Subtle gradient legend chip inside top-left of mapBox
+          const lx = mapBox.x + 16;
+          const ly = mapBox.y + 16;
+          const lw = 148;
+          const lh = 26;
+          ctx.fillStyle = palette.chipBg;
+          ctx.beginPath();
+          ctx.roundRect(lx, ly, lw, lh, 8);
+          ctx.fill();
+          ctx.fillStyle = '#F8FAFC';
+          ctx.font = '600 10px monospace';
+          ctx.fillText(activeRouteColorMode === 'speed' ? 'SLOW' : 'LOW', lx + 9, ly + 17);
+          const grad = ctx.createLinearGradient(lx + 42, 0, lx + lw - 42, 0);
+          grad.addColorStop(0, '#10B981');
+          grad.addColorStop(0.5, '#F59E0B');
+          grad.addColorStop(1, '#E11D48');
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.roundRect(lx + 42, ly + 10, lw - 84, 6, 3);
+          ctx.fill();
+          ctx.fillStyle = '#F8FAFC';
+          ctx.fillText(activeRouteColorMode === 'speed' ? 'FAST' : 'PEAK', lx + lw - 35, ly + 17);
+        }
 
         // Start & Current Head Markers
         ctx.fillStyle = '#10B981';
@@ -1715,6 +1101,7 @@ export async function generateSessionMemoryVideo(
         ctx.arc(projected[0].x, projected[0].y, 7, 0, Math.PI * 2);
         ctx.fill();
 
+        const headColor = activeRouteColorMode === 'accent' ? palette.accent : getSegmentColor(segIdx);
         ctx.fillStyle = palette.accentSoft;
         ctx.beginPath();
         ctx.arc(headX, headY, 17, 0, Math.PI * 2);
@@ -1725,7 +1112,7 @@ export async function generateSessionMemoryVideo(
         ctx.arc(headX, headY, 7, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = palette.accent;
+        ctx.fillStyle = headColor;
         ctx.beginPath();
         ctx.arc(headX, headY, 4, 0, Math.PI * 2);
         ctx.fill();
@@ -1772,24 +1159,40 @@ export async function generateSessionMemoryVideo(
         ctx.fill();
       }
 
-      // Picture-in-Picture / Synchronized Media Overlay
+      // Picture-in-Picture / Synchronized Media Selection
       let activeMedia: LoadedSessionMediaItem | null = null;
+      const inFinale = globalProgress >= routeShare;
+      let finaleFade = 1;
       if (loadedMedia.length > 0) {
-        if (globalProgress < routeShare) {
+        if (!inFinale) {
+          // Pick the CLOSEST media item within a window scaled to media density
+          // so clustered photos/clips taken near the same overlook all get shown.
+          const halfWindow =
+            loadedMedia.length > 1
+              ? Math.max(0.025, Math.min(0.11, 0.48 / loadedMedia.length))
+              : 0.14;
+          let bestDist = Infinity;
           for (const m of loadedMedia) {
-            if (Math.abs(routeProgress - m.normalizedProgress) <= 0.11) {
+            const dist = Math.abs(routeProgress - m.normalizedProgress);
+            if (dist <= halfWindow && dist < bestDist) {
+              bestDist = dist;
               activeMedia = m;
-              break;
             }
           }
         } else {
-          // Finale slideshow of captured photos & video clips
-          const finaleFrac = (globalProgress - routeShare) / Math.max(0.01, 1 - routeShare);
+          // Full-frame finale slideshow of selected photos & video clips
+          const finaleFrac = Math.min(
+            0.9999,
+            (globalProgress - routeShare) / Math.max(0.01, 1 - routeShare)
+          );
           const idx = Math.min(
             loadedMedia.length - 1,
             Math.floor(finaleFrac * loadedMedia.length)
           );
           activeMedia = loadedMedia[idx];
+          const slideLocal = finaleFrac * loadedMedia.length - idx;
+          const entryFade = Math.min(1, finaleFrac * loadedMedia.length * 4);
+          finaleFade = Math.min(1, entryFade, slideLocal < 0.08 ? slideLocal / 0.08 + 0.35 : 1);
         }
       }
 
@@ -1810,6 +1213,138 @@ export async function generateSessionMemoryVideo(
           if (activeMedia.video.paused) {
             void activeMedia.video.play().catch(() => {});
           }
+        }
+
+        if (inFinale) {
+          // Full-frame outro showcase over the canvas
+          const finaleAlpha = Math.max(0, Math.min(1, (globalProgress - routeShare) / Math.max(0.01, 1 - routeShare) * 5));
+          ctx.save();
+          ctx.globalAlpha = finaleAlpha;
+          ctx.fillStyle = palette.bg;
+          ctx.fillRect(0, 0, width, height);
+
+          ctx.strokeStyle = palette.grid;
+          ctx.lineWidth = 1;
+          for (let gx = 0; gx < width; gx += 48) {
+            ctx.beginPath();
+            ctx.moveTo(gx, 0);
+            ctx.lineTo(gx, height);
+            ctx.stroke();
+          }
+
+          const padX = isPortrait ? 36 : 56;
+          const headerY = 58;
+          ctx.fillStyle = palette.accent;
+          ctx.font = '700 15px sans-serif';
+          ctx.fillText(
+            `WEEKEND PULSE  ·  HIGHLIGHTS  ·  ${dateLabel.toUpperCase()}`,
+            padX,
+            headerY
+          );
+          ctx.fillStyle = palette.textPrimary;
+          ctx.font = isPortrait ? '700 28px sans-serif' : '700 32px sans-serif';
+          ctx.fillText(session.title.slice(0, isPortrait ? 30 : 48), padX, headerY + 38);
+
+          const mediaBoxX = padX;
+          const mediaBoxY = headerY + 58;
+          const mediaBoxW = width - padX * 2;
+          const footerH = 68;
+          const mediaBoxH = height - mediaBoxY - footerH - 36;
+
+          ctx.globalAlpha = finaleAlpha * finaleFade;
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(mediaBoxX, mediaBoxY, mediaBoxW, mediaBoxH, 20);
+          ctx.clip();
+
+          ctx.fillStyle = '#0F172A';
+          ctx.fillRect(mediaBoxX, mediaBoxY, mediaBoxW, mediaBoxH);
+
+          if (activeMedia.img) {
+            drawAspectCover(
+              ctx,
+              activeMedia.img,
+              activeMedia.img.naturalWidth || 1280,
+              activeMedia.img.naturalHeight || 720,
+              mediaBoxX,
+              mediaBoxY,
+              mediaBoxW,
+              mediaBoxH
+            );
+          } else if (activeMedia.video && activeMedia.video.readyState >= 2) {
+            drawAspectCover(
+              ctx,
+              activeMedia.video,
+              activeMedia.video.videoWidth || 1280,
+              activeMedia.video.videoHeight || 720,
+              mediaBoxX,
+              mediaBoxY,
+              mediaBoxW,
+              mediaBoxH
+            );
+          }
+
+          // Bottom caption scrim for crisp readability
+          const scrimGrad = ctx.createLinearGradient(0, mediaBoxY + mediaBoxH - 96, 0, mediaBoxY + mediaBoxH);
+          scrimGrad.addColorStop(0, 'rgba(15, 23, 42, 0)');
+          scrimGrad.addColorStop(1, 'rgba(15, 23, 42, 0.85)');
+          ctx.fillStyle = scrimGrad;
+          ctx.fillRect(mediaBoxX, mediaBoxY + mediaBoxH - 96, mediaBoxW, 96);
+
+          const slideIdx = Math.max(0, loadedMedia.indexOf(activeMedia));
+          ctx.fillStyle = '#F8FAFC';
+          ctx.font = '600 15px monospace';
+          const captionTitle = activeMedia.record.caption?.trim()
+            ? activeMedia.record.caption.trim().slice(0, 60)
+            : activeMedia.record.mediaType === 'video'
+              ? 'Recorded Video Clip'
+              : 'Trip Photo';
+          ctx.fillText(
+            `${slideIdx + 1}/${loadedMedia.length}  ·  ${activeMedia.timeLabel}  ·  ${captionTitle}`,
+            mediaBoxX + 24,
+            mediaBoxY + mediaBoxH - 24
+          );
+          ctx.restore();
+
+          ctx.strokeStyle = palette.accent;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.roundRect(mediaBoxX, mediaBoxY, mediaBoxW, mediaBoxH, 20);
+          ctx.stroke();
+
+          // Finale summary footer strip
+          ctx.globalAlpha = finaleAlpha;
+          const fy = height - footerH - 20;
+          ctx.fillStyle = palette.card;
+          ctx.strokeStyle = palette.cardBorder;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.roundRect(padX, fy, mediaBoxW, footerH, 14);
+          ctx.fill();
+          ctx.stroke();
+
+          const summaryLine = [
+            `${formatDistance(session.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+            formatElapsedClock(session.totalDurationSec),
+            `Avg ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`,
+            hasRealElevation || session.elevationGainM > 0
+              ? `+${formatElevation(session.elevationGainM, speedUnit)}`
+              : 'Elev N/A',
+            `${loadedMedia.length} moment${loadedMedia.length === 1 ? '' : 's'}`,
+          ].join('   ·   ');
+          ctx.fillStyle = palette.textPrimary;
+          ctx.font = isPortrait ? '600 14px monospace' : '600 18px monospace';
+          ctx.fillText(summaryLine.slice(0, isPortrait ? 48 : 84), padX + 24, fy + Math.round(footerH / 2) + 6);
+          ctx.restore();
+
+          // Skip drawing the background map stats/elev cards underneath the full-frame outro
+          if (frame % 5 === 0) {
+            onProgress?.(Math.min(99, Math.round((frame / totalFrames) * 100)));
+          }
+          const nextFrameAt = renderStartPerf + (frame + 1) * frameIntervalMs;
+          const delayMs = Math.max(0, nextFrameAt - performance.now());
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
         }
 
         const pipW = isPortrait ? 310 : 320;
@@ -1853,13 +1388,10 @@ export async function generateSessionMemoryVideo(
         ctx.fillRect(pipX, pipY + pipH - 38, pipW, 38);
         ctx.fillStyle = '#F8FAFC';
         ctx.font = '600 13px monospace';
-        ctx.fillText(
-          `${activeMedia.record.mediaType === 'video' ? 'CLIP' : 'PHOTO'} · ${
-            activeMedia.timeLabel
-          }`,
-          pipX + 12,
-          pipY + pipH - 14
-        );
+        const pipLabel = activeMedia.record.caption?.trim()
+          ? `${activeMedia.timeLabel} · ${activeMedia.record.caption.trim().slice(0, 22)}`
+          : `${activeMedia.record.mediaType === 'video' ? 'CLIP' : 'PHOTO'} · ${activeMedia.timeLabel}`;
+        ctx.fillText(pipLabel, pipX + 12, pipY + pipH - 14);
         ctx.restore();
 
         ctx.strokeStyle = palette.accent;

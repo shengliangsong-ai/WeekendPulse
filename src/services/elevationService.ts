@@ -199,11 +199,21 @@ export async function resolveElevation(params: {
           longitude.toFixed(5)
         )}`
       );
-      if (res.ok) {
+      if (res.status === 429) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        }
+      } else if (res.ok) {
         const data = (await res.json()) as {
           ok: boolean;
+          status?: string;
           elevationM?: number;
         };
+        if (data.status === 'OVER_QUERY_LIMIT' || data.status === 'RESOURCE_EXHAUSTED') {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+          }
+        }
         if (data.ok && typeof data.elevationM === 'number' && Number.isFinite(data.elevationM)) {
           const val = Number(data.elevationM.toFixed(1));
           remoteElevCache.set(cacheKey, val);
@@ -377,7 +387,16 @@ export async function backfillPointsElevation(
           status?: string;
           elevationM?: number;
         };
-        if (res.ok && body.ok && typeof body.elevationM === 'number') {
+        if (
+          res.status === 429 ||
+          body.status === 'OVER_QUERY_LIMIT' ||
+          body.status === 'RESOURCE_EXHAUSTED'
+        ) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+          }
+          proxyDenied = true;
+        } else if (res.ok && body.ok && typeof body.elevationM === 'number') {
           pt.altitude = Number(body.elevationM.toFixed(1));
           pt.elevationSource = 'google-elevation-api';
           lastSource = 'google-elevation-api';

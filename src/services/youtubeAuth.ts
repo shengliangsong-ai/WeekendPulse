@@ -132,6 +132,52 @@ export async function signOutYouTube(): Promise<void> {
   cachedUserInfo = null;
 }
 
+export class YouTubeAuthExpiredError extends Error {
+  constructor(
+    message = 'Your Google sign-in session expired (tokens last ~1 hour). Please reconnect Google / YouTube and try again.'
+  ) {
+    super(message);
+    this.name = 'YouTubeAuthExpiredError';
+  }
+}
+
+function parseYouTubeApiError(status: number, rawText: string, actionLabel: string): Error {
+  let detail = '';
+  let reason = '';
+  try {
+    const parsed = JSON.parse(rawText) as {
+      error?: {
+        message?: string;
+        errors?: Array<{reason?: string; message?: string}>;
+      };
+    };
+    detail = parsed.error?.message?.trim() ?? '';
+    reason = parsed.error?.errors?.[0]?.reason?.trim() ?? '';
+  } catch {
+    detail = rawText.trim().slice(0, 200);
+  }
+
+  if (status === 401 || reason === 'authError' || /invalid credentials|unauthenticated/i.test(detail)) {
+    cachedAccessToken = null;
+    return new YouTubeAuthExpiredError();
+  }
+  if (status === 403 && reason === 'quotaExceeded') {
+    return new Error('YouTube daily upload quota exceeded for this Google project. Try again later or upload manually.');
+  }
+  if (status === 403 && /forbidden|insufficient/i.test(reason + ' ' + detail)) {
+    return new Error(
+      detail
+        ? `YouTube permission denied: ${detail}`
+        : 'YouTube permission denied. Reconnect Google and allow YouTube upload access.'
+    );
+  }
+  return new Error(
+    detail
+      ? `${actionLabel} failed (${status}): ${detail}`
+      : `${actionLabel} failed (HTTP ${status}).`
+  );
+}
+
 export interface YouTubeUploadOptions {
   accessToken: string;
   videoBlob: Blob;
@@ -141,6 +187,82 @@ export interface YouTubeUploadOptions {
   tags?: string[];
   thumbnailBlob?: Blob | null;
   onProgress?: (pct: number) => void;
+  signal?: AbortSignal;
+}
+
+export const MAX_YOUTUBE_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+
+export interface PreparedYouTubeThumbnail {
+  blob: Blob;
+  compressed: boolean;
+  originalBytes: number;
+}
+
+/**
+ * Automatically resizes and JPEG-compresses oversized (>2 MB) or non-JPEG/PNG
+ * images so custom YouTube thumbnails fit within YouTube's 2 MB limit.
+ */
+export async function compressYouTubeThumbnail(
+  input: Blob
+): Promise<PreparedYouTubeThumbnail> {
+  const originalBytes = input.size;
+  const isSupportedDirect =
+    (input.type === 'image/jpeg' || input.type === 'image/png') &&
+    input.size <= MAX_YOUTUBE_THUMBNAIL_BYTES;
+  if (isSupportedDirect) {
+    return {blob: input, compressed: false, originalBytes};
+  }
+  if (typeof document === 'undefined') {
+    return {blob: input, compressed: false, originalBytes};
+  }
+
+  const objectUrl = URL.createObjectURL(input);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode thumbnail image.'));
+      el.src = objectUrl;
+    });
+
+    const natW = img.naturalWidth || 1280;
+    const natH = img.naturalHeight || 720;
+    const dimensionTargets = [
+      {maxW: 1280, maxH: 720},
+      {maxW: 960, maxH: 540},
+      {maxW: 640, maxH: 360},
+    ];
+    const qualities = [0.86, 0.76, 0.64, 0.52, 0.4];
+
+    for (const target of dimensionTargets) {
+      const scale = Math.min(1, target.maxW / natW, target.maxH / natH);
+      const outW = Math.max(1, Math.round(natW * scale));
+      const outH = Math.max(1, Math.round(natH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return {blob: input, compressed: false, originalBytes};
+      }
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(img, 0, 0, outW, outH);
+
+      for (const quality of qualities) {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
+        );
+        if (blob && blob.size <= MAX_YOUTUBE_THUMBNAIL_BYTES) {
+          return {blob, compressed: true, originalBytes};
+        }
+      }
+    }
+
+    return {blob: input, compressed: false, originalBytes};
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export async function uploadVideoToYouTube({
@@ -152,11 +274,17 @@ export async function uploadVideoToYouTube({
   tags,
   thumbnailBlob,
   onProgress,
+  signal,
 }: YouTubeUploadOptions): Promise<{
   videoId: string;
   youtubeUrl: string;
   title: string;
+  thumbnailWarning?: string;
 }> {
+  if (signal?.aborted) {
+    throw new DOMException('YouTube upload canceled.', 'AbortError');
+  }
+
   const cleanTags =
     tags && tags.length > 0
       ? tags.map((t) => t.trim()).filter(Boolean).slice(0, 15)
@@ -188,12 +316,13 @@ export async function uploadVideoToYouTube({
         'X-Upload-Content-Type': videoBlob.type || 'video/webm',
       },
       body: JSON.stringify(metadata),
+      signal,
     }
   );
 
   if (!initRes.ok) {
     const errText = await initRes.text();
-    throw new Error(`YouTube upload initialization failed (${initRes.status}): ${errText}`);
+    throw parseYouTubeApiError(initRes.status, errText, 'YouTube upload setup');
   }
 
   const uploadLocation = initRes.headers.get('location');
@@ -201,9 +330,28 @@ export async function uploadVideoToYouTube({
     throw new Error('YouTube did not return a resumable upload location header.');
   }
 
-  // Step 2: Upload the binary video blob with XMLHttpRequest for real byte progress
+  // Step 2: Upload the binary video blob with XMLHttpRequest for real byte progress & cancellation
   const uploaded = await new Promise<{id: string}>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const handleAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('YouTube upload canceled.', 'AbortError'));
+    };
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    if (signal?.aborted) {
+      handleAbort();
+      return;
+    }
+    signal?.addEventListener('abort', handleAbort, {once: true});
+
     xhr.open('PUT', uploadLocation, true);
     xhr.setRequestHeader('Content-Type', videoBlob.type || 'video/webm');
 
@@ -215,6 +363,7 @@ export async function uploadVideoToYouTube({
     };
 
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const parsed = JSON.parse(xhr.responseText) as {id?: string};
@@ -228,31 +377,64 @@ export async function uploadVideoToYouTube({
           reject(new Error('Unable to parse YouTube upload response.'));
         }
       } else {
-        reject(new Error(`YouTube video upload failed (${xhr.status}): ${xhr.responseText}`));
+        reject(parseYouTubeApiError(xhr.status, xhr.responseText, 'YouTube video upload'));
       }
     };
 
-    xhr.onerror = () => reject(new Error('Network error while uploading video to YouTube.'));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error while uploading video to YouTube.'));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('YouTube upload canceled.', 'AbortError'));
+    };
     xhr.send(videoBlob);
   });
 
+  let thumbnailWarning: string | undefined;
   if (thumbnailBlob) {
-    try {
-      await fetch(
-        `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
-          uploaded.id
-        )}`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': thumbnailBlob.type || 'image/jpeg',
-          },
-          body: thumbnailBlob,
+    let uploadThumb = thumbnailBlob;
+    if (uploadThumb.size > MAX_YOUTUBE_THUMBNAIL_BYTES) {
+      try {
+        const prepared = await compressYouTubeThumbnail(uploadThumb);
+        if (prepared.blob.size <= MAX_YOUTUBE_THUMBNAIL_BYTES) {
+          uploadThumb = prepared.blob;
         }
-      );
-    } catch {
-      // Custom thumbnails require a verified YouTube channel; skip gracefully if restricted
+      } catch {
+        // Fall through to size guard below
+      }
+    }
+
+    if (uploadThumb.size > MAX_YOUTUBE_THUMBNAIL_BYTES) {
+      const sizeMb = (uploadThumb.size / (1024 * 1024)).toFixed(1);
+      thumbnailWarning = `Video uploaded, but custom thumbnail (${sizeMb} MB) could not be compressed under YouTube's 2 MB limit and was skipped.`;
+    } else {
+      try {
+        const thumbRes = await fetch(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+            uploaded.id
+          )}`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': uploadThumb.type || 'image/jpeg',
+            },
+            body: uploadThumb,
+            signal,
+          }
+        );
+        if (!thumbRes.ok) {
+          thumbnailWarning =
+            thumbRes.status === 403
+              ? 'Video uploaded, but custom thumbnails require a verified YouTube channel.'
+              : `Video uploaded, but setting the custom thumbnail failed (HTTP ${thumbRes.status}).`;
+        }
+      } catch {
+        // Custom thumbnails require a verified YouTube channel; keep uploaded video intact
+        thumbnailWarning = 'Video uploaded, but the custom thumbnail could not be applied.';
+      }
     }
   }
 
@@ -260,5 +442,6 @@ export async function uploadVideoToYouTube({
     videoId: uploaded.id,
     youtubeUrl: `https://www.youtube.com/watch?v=${uploaded.id}`,
     title,
+    ...(thumbnailWarning ? {thumbnailWarning} : {}),
   };
 }

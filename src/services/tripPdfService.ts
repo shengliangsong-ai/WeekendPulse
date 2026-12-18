@@ -195,6 +195,34 @@ export async function downloadTripSummaryPdf(params: {
     y += boxH + 8;
   }
 
+  // Optional Trip Notes
+  if (session.notes?.trim()) {
+    const safeNotes = toPdfSafeText(session.notes.trim());
+    if (safeNotes) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.8);
+      const noteLines = doc.splitTextToSize(safeNotes, contentWidth - 10) as string[];
+      const maxNoteLines = Math.min(noteLines.length, 6);
+      const noteBoxH = 11 + maxNoteLines * 4.2;
+      if (y + noteBoxH > pageHeight - margin - 38) {
+        doc.addPage();
+        y = margin;
+      }
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(margin, y, contentWidth, noteBoxH, 2.5, 2.5, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('Trip Notes', margin + 5, y + 6);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.8);
+      doc.setTextColor(51, 65, 85);
+      doc.text(noteLines.slice(0, maxNoteLines), margin + 5, y + 11.5);
+      y += noteBoxH + 6;
+    }
+  }
+
   // Optional App Link + QR Code
   const shareUrl =
     typeof window !== 'undefined' && window.location?.origin

@@ -172,6 +172,7 @@ export interface VideoExportConfig {
   audioFile?: File | null;
   preferMp4: boolean;
   maxFileSizeMb?: number | null;
+  routeColorMode?: 'accent' | 'speed' | 'elevation';
 }
 
 export interface LiveTrackingSnapshot {

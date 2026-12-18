@@ -157,6 +157,30 @@ export async function exportSessionsToZipArchive(
       const ext = extensionFromMime(m.mimeType, m.mediaType);
       await addFileWithChecksum(`${prefix}/media/${m.id}.${ext}`, m.blob);
     }
+
+    if (!options?.excludeVideos) {
+      const savedVideo = await idbCache.getVideo(id).catch(() => null);
+      if (savedVideo?.blob) {
+        const recapExt = extensionFromMime(savedVideo.mimeType || savedVideo.blob.type, 'video');
+        const recapPath = `${prefix}/recap-video.${recapExt}`;
+        await addFileWithChecksum(recapPath, savedVideo.blob);
+        await addFileWithChecksum(
+          `${prefix}/recap-video.json`,
+          JSON.stringify(
+            {
+              eventId: id,
+              mimeType: savedVideo.mimeType || savedVideo.blob.type || 'video/webm',
+              createdAt: savedVideo.createdAt,
+              durationSec: savedVideo.durationSec,
+              isMp4: savedVideo.isMp4 ?? (savedVideo.mimeType || '').includes('mp4'),
+              archivePath: recapPath,
+            },
+            null,
+            2
+          )
+        );
+      }
+    }
   }
 
   const manifest: PortableArchiveManifest = {
@@ -296,6 +320,40 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
       media: mediaRecords,
       syncJob,
     });
+
+    const recapMetaFile = zip.file(`${prefix}/recap-video.json`);
+    if (recapMetaFile) {
+      try {
+        const recapMeta = JSON.parse(await recapMetaFile.async('string')) as {
+          mimeType?: string;
+          createdAt?: string;
+          durationSec?: number;
+          isMp4?: boolean;
+          archivePath?: string;
+        };
+        if (recapMeta.archivePath) {
+          const recapEntry = zip.file(recapMeta.archivePath);
+          if (recapEntry) {
+            const rawBytes = await recapEntry.async('uint8array');
+            const copy = new Uint8Array(rawBytes.byteLength);
+            copy.set(rawBytes);
+            const blob = new Blob([copy.buffer], {
+              type: recapMeta.mimeType || 'video/webm',
+            });
+            await idbCache.saveVideo({
+              eventId: session.id,
+              blob,
+              mimeType: recapMeta.mimeType || 'video/webm',
+              createdAt: recapMeta.createdAt || new Date().toISOString(),
+              durationSec: recapMeta.durationSec ?? 0,
+              isMp4: recapMeta.isMp4 ?? (recapMeta.mimeType || '').includes('mp4'),
+            });
+          }
+        }
+      } catch {
+        // Keep core session import intact if optional recap video metadata is unreadable
+      }
+    }
 
     importedSessions.push(session);
     totalPoints += points.length;

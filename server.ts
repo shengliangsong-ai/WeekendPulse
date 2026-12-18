@@ -174,11 +174,11 @@ async function startServer() {
       const endpoint =
         `https://maps.googleapis.com/maps/api/elevation/json?locations=${encodeURIComponent(
           `${rawLat.toFixed(5)},${rawLng.toFixed(5)}`
-        )}&key=${encodeURIComponent(apiKey)}&solution_id=gmp_git_agentskills_v1`;
+        )}&key=${encodeURIComponent(apiKey)}&solution_id=gmp_mcp_codeassist_v1_aistudio`;
 
       const apiRes = await fetch(endpoint, {
         headers: {
-          'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
         },
       });
 
