@@ -88,12 +88,17 @@ function extensionFromMime(mimeType: string, fallbackType: 'photo' | 'video'): s
   return fallbackType === 'video' ? 'webm' : 'jpg';
 }
 
+export interface ExportArchiveOptions {
+  excludeVideos?: boolean;
+}
+
 /**
- * Exports one or more tracking sessions (metadata, GPS points, GPX, and all binary
- * photo/video blobs + SHA-256 manifest) into a portable .zip archive for Phone -> Laptop transfer.
+ * Exports one or more tracking sessions (metadata, GPS points, GPX, and media blobs
+ * + SHA-256 manifest) into a portable .zip archive for Phone -> Laptop transfer.
  */
 export async function exportSessionsToZipArchive(
-  sessionIds: string[]
+  sessionIds: string[],
+  options?: ExportArchiveOptions
 ): Promise<{blob: Blob; fileName: string; totalFiles: number; manifestChecksum: string}> {
   const zip = new JSZip();
   const manifestFiles: PortableArchiveManifest['files'] = [];
@@ -121,10 +126,13 @@ export async function exportSessionsToZipArchive(
     if (!session) continue;
     exportedIds.push(id);
 
-    const [points, mediaList] = await Promise.all([
+    const [points, rawMediaList] = await Promise.all([
       idbCache.getGpsPointsForSession(id),
       idbCache.getMediaForSession(id),
     ]);
+    const mediaList = options?.excludeVideos
+      ? rawMediaList.filter((m) => m.mediaType !== 'video')
+      : rawMediaList;
 
     const prefix = `sessions/${id}`;
     await addFileWithChecksum(`${prefix}/trip.json`, JSON.stringify(session, null, 2));
@@ -477,11 +485,17 @@ export async function importGpxFileToTrackingSession(file: File): Promise<{
   return {session, pointsCount: points.length};
 }
 
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // Switch to chunked upload above 8 MB
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks
+
 /**
  * Bundles selected sessions into a SHA-256 verified ZIP and uploads to the temporary
- * 6-digit Transfer Relay so the user can pull them straight onto their computer.
+ * 6-digit Transfer Relay (using chunked upload for large archives up to 250 MB).
  */
-export async function sendSessionsToTransferRelay(sessionIds: string[]): Promise<{
+export async function sendSessionsToTransferRelay(
+  sessionIds: string[],
+  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void}
+): Promise<{
   code: string;
   expiresAt: number;
   bytes: number;
@@ -491,7 +505,70 @@ export async function sendSessionsToTransferRelay(sessionIds: string[]): Promise
   if (sessionIds.length === 0) {
     throw new Error('Select at least one trip to send.');
   }
-  const exported = await exportSessionsToZipArchive(sessionIds);
+  const exported = await exportSessionsToZipArchive(sessionIds, {
+    excludeVideos: options?.excludeVideos,
+  });
+
+  // Chunked path for large trips with video clips
+  if (exported.blob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+    const totalChunks = Math.ceil(exported.blob.size / UPLOAD_CHUNK_BYTES);
+    const initRes = await fetch('/api/sync-relay/init', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        totalBytes: exported.blob.size,
+        totalChunks,
+      }),
+    });
+    const initBody = (await initRes.json().catch(() => ({}))) as {
+      code?: string;
+      expiresAt?: number;
+      error?: string;
+    };
+    if (!initRes.ok || !initBody.code) {
+      throw new Error(
+        initBody.error || 'Could not start large transfer upload. Try Export ZIP instead.'
+      );
+    }
+
+    const code = initBody.code;
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * UPLOAD_CHUNK_BYTES;
+      const end = Math.min(exported.blob.size, start + UPLOAD_CHUNK_BYTES);
+      const chunk = exported.blob.slice(start, end);
+      const chunkRes = await fetch(`/api/sync-relay/${code}/chunk?index=${i}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: chunk,
+      });
+      if (!chunkRes.ok) {
+        const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
+        throw new Error(err.error || `Upload interrupted at chunk ${i + 1}/${totalChunks}.`);
+      }
+      options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
+    }
+
+    const doneRes = await fetch(`/api/sync-relay/${code}/complete`, {method: 'POST'});
+    const doneBody = (await doneRes.json().catch(() => ({}))) as {
+      code?: string;
+      expiresAt?: number;
+      bytes?: number;
+      error?: string;
+    };
+    if (!doneRes.ok || !doneBody.code) {
+      throw new Error(doneBody.error || 'Failed finalizing transfer archive.');
+    }
+    options?.onProgress?.(100);
+    return {
+      code: doneBody.code,
+      expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
+      bytes: doneBody.bytes ?? exported.blob.size,
+      fileName: exported.fileName,
+      totalFiles: exported.totalFiles,
+    };
+  }
+
+  // Fast single-POST path for smaller archives
   const res = await fetch('/api/sync-relay', {
     method: 'POST',
     headers: {
@@ -511,6 +588,7 @@ export async function sendSessionsToTransferRelay(sessionIds: string[]): Promise
       payload.error || `Transfer upload failed (${res.status}). Use Export ZIP instead.`
     );
   }
+  options?.onProgress?.(100);
 
   return {
     code: payload.code,

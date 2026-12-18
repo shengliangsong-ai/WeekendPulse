@@ -59,6 +59,9 @@ export function TripsScreen({
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [busyZip, setBusyZip] = useState(false);
+  const [transferProgress, setTransferProgress] = useState<number | null>(null);
+  const [includeVideosInTransfer, setIncludeVideosInTransfer] = useState(true);
+  const [confirmClearSentVideos, setConfirmClearSentVideos] = useState(false);
   const [initialSectionFocus, setInitialSectionFocus] = useState<'video' | null>(null);
 
   // Phone -> Computer 6-digit Transfer Relay State
@@ -71,6 +74,7 @@ export function TripsScreen({
     totalFiles: number;
     qrDataUrl: string;
     shareUrl: string;
+    sessionIds: string[];
   } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -141,7 +145,9 @@ export function TripsScreen({
     setBusyZip(true);
     setSyncError(null);
     try {
-      const res = await exportSessionsToZipArchive(targetIds);
+      const res = await exportSessionsToZipArchive(targetIds, {
+        excludeVideos: !includeVideosInTransfer,
+      });
       const url = URL.createObjectURL(res.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -149,7 +155,9 @@ export function TripsScreen({
       a.click();
       URL.revokeObjectURL(url);
       setSyncNotice(
-        `Exported ${targetIds.length} trip(s) into ${res.fileName} (${res.totalFiles} files, SHA-256 verified).`
+        `Exported ${targetIds.length} trip(s) into ${res.fileName} (${res.totalFiles} files, SHA-256 verified${
+          includeVideosInTransfer ? '' : ', videos skipped'
+        }).`
       );
       window.setTimeout(() => setSyncNotice(null), 5000);
     } catch (err) {
@@ -204,9 +212,14 @@ export function TripsScreen({
     if (targetIds.length === 0) return;
 
     setBusyZip(true);
+    setTransferProgress(0);
     setSyncError(null);
+    setConfirmClearSentVideos(false);
     try {
-      const res = await sendSessionsToTransferRelay(targetIds);
+      const res = await sendSessionsToTransferRelay(targetIds, {
+        excludeVideos: !includeVideosInTransfer,
+        onProgress: setTransferProgress,
+      });
       const shareUrl = `${window.location.origin}/?sync=${res.code}`;
       const qrDataUrl = await QRCode.toDataURL(shareUrl, {
         width: 180,
@@ -219,13 +232,35 @@ export function TripsScreen({
         totalFiles: res.totalFiles,
         qrDataUrl,
         shareUrl,
+        sessionIds: targetIds,
       });
       setCopiedCode(false);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Unable to send trips.');
     } finally {
+      setTransferProgress(null);
       setBusyZip(false);
     }
+  };
+
+  const handleClearVideosForSessions = async (sessionIds: string[]) => {
+    let removed = 0;
+    for (const sid of sessionIds) {
+      const media = await idbCache.getMediaForSession(sid);
+      for (const m of media) {
+        if (m.mediaType === 'video') {
+          await idbCache.deleteMediaRecord(m.id);
+          removed += 1;
+        }
+      }
+    }
+    setConfirmClearSentVideos(false);
+    setSyncNotice(
+      removed > 0
+        ? `Removed ${removed} video clip(s) from this device to free storage.`
+        : 'No video clips found to clear for those trips.'
+    );
+    window.setTimeout(() => setSyncNotice(null), 4000);
   };
 
   const handleReceiveFromPhone = async () => {
@@ -304,9 +339,11 @@ export function TripsScreen({
               className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-45 inline-flex items-center gap-1.5"
             >
               <Send className="w-3.5 h-3.5" />
-              {checkedIds.size > 0
-                ? `Send ${checkedIds.size} to Computer`
-                : 'Send to Computer'}
+              {transferProgress !== null
+                ? `Sending ${transferProgress}%...`
+                : checkedIds.size > 0
+                  ? `Send ${checkedIds.size} to Computer`
+                  : 'Send to Computer'}
             </button>
 
             <button
@@ -431,9 +468,39 @@ export function TripsScreen({
                   <Copy className="w-3.5 h-3.5" />
                   {copiedCode ? 'Copied Link' : 'Copy Sync Link'}
                 </button>
+                {confirmClearSentVideos ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleClearVideosForSessions(relayResult.sessionIds)}
+                      className="min-h-[34px] px-3 rounded-lg bg-rose-600 text-white text-xs font-semibold"
+                    >
+                      Confirm Clear Videos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearSentVideos(false)}
+                      className="min-h-[34px] px-2 rounded-lg text-xs text-slate-600 hover:bg-emerald-100"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearSentVideos(true)}
+                    className="min-h-[34px] px-3 rounded-lg border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear Videos on Device
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setRelayResult(null)}
+                  onClick={() => {
+                    setRelayResult(null);
+                    setConfirmClearSentVideos(false);
+                  }}
                   className="min-h-[34px] px-2.5 rounded-lg text-xs text-slate-600 hover:bg-emerald-100 inline-flex items-center gap-1"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -460,6 +527,17 @@ export function TripsScreen({
               className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-4 text-sm text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
             />
           </div>
+
+          {sessions.length > 0 && (
+            <label className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeVideosInTransfer}
+                onChange={(e) => setIncludeVideosInTransfer(e.target.checked)}
+              />
+              Include videos in sync/ZIP
+            </label>
+          )}
 
           {sessions.length > 0 && (
             <button

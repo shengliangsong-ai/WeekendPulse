@@ -1,7 +1,11 @@
-import {Camera, Filter, FolderPlus, MapPin, Trash2, Video, X} from 'lucide-react';
+import {Camera, Check, Download, Edit3, Filter, FolderPlus, MapPin, Trash2, Video, X} from 'lucide-react';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {idbCache} from '../services/indexedDb';
-import {importExternalMediaFiles} from '../services/mediaCaptureService';
+import {
+  downloadMediaRecord,
+  formatMediaBytes,
+  importExternalMediaFiles,
+} from '../services/mediaCaptureService';
 import type {MediaRecord, TrackingSession} from '../types/tracking';
 
 export function MediaGalleryScreen() {
@@ -11,6 +15,9 @@ export function MediaGalleryScreen() {
   const [typeFilter, setTypeFilter] = useState<'all' | 'photo' | 'video'>('all');
   const [objectUrls, setObjectUrls] = useState<Record<string, string>>({});
   const [activePreview, setActivePreview] = useState<MediaRecord | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingCaption, setEditingCaption] = useState(false);
+  const [draftCaption, setDraftCaption] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -47,8 +54,24 @@ export function MediaGalleryScreen() {
 
   const handleDelete = async (id: string) => {
     await idbCache.deleteMediaRecord(id);
-    if (activePreview?.id === id) setActivePreview(null);
+    setConfirmDeleteId(null);
+    if (activePreview?.id === id) {
+      setActivePreview(null);
+      setEditingCaption(false);
+    }
     await loadAll();
+  };
+
+  const handleSaveCaption = async () => {
+    if (!activePreview) return;
+    const updated: MediaRecord = {
+      ...activePreview,
+      caption: draftCaption.trim() || undefined,
+    };
+    await idbCache.saveMediaRecord(updated);
+    setActivePreview(updated);
+    setMedia((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    setEditingCaption(false);
   };
 
   const handleImportExternal = async (files: FileList | null) => {
@@ -151,7 +174,12 @@ export function MediaGalleryScreen() {
               >
                 <button
                   type="button"
-                  onClick={() => setActivePreview(item)}
+                  onClick={() => {
+                    setActivePreview(item);
+                    setDraftCaption(item.caption ?? '');
+                    setEditingCaption(false);
+                    setConfirmDeleteId(null);
+                  }}
                   className="relative w-full h-52 bg-slate-100 text-left"
                 >
                   {url &&
@@ -160,6 +188,7 @@ export function MediaGalleryScreen() {
                         src={url}
                         muted
                         playsInline
+                        preload="metadata"
                         className="w-full h-full object-cover"
                       />
                     ) : (
@@ -172,25 +201,29 @@ export function MediaGalleryScreen() {
                   <div className="absolute top-2.5 left-2.5 rounded-md bg-white/90 border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-900 inline-flex items-center gap-1 shadow-sm">
                     {item.mediaType === 'video' ? (
                       <>
-                        <Video className="w-3 h-3 text-rose-400" />
+                        <Video className="w-3 h-3 text-rose-500" />
                         Video{item.durationSec ? ` · ${item.durationSec}s` : ''}
                       </>
                     ) : (
                       <>
-                        <Camera className="w-3 h-3 text-sky-400" />
+                        <Camera className="w-3 h-3 text-sky-600" />
                         Photo
                       </>
                     )}
+                  </div>
+                  <div className="absolute bottom-2 right-2 rounded bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-mono text-white">
+                    {formatMediaBytes(item.blob.size)}
                   </div>
                 </button>
 
                 <div className="p-3 flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
                     <div className="font-semibold text-slate-900 truncate">
-                      {tripName}
+                      {item.caption || tripName}
                     </div>
-                    <div className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
-                      {new Date(item.timestamp).toLocaleString()}
+                    <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                      {item.caption ? `${tripName} · ` : ''}
+                      <span className="font-mono">{new Date(item.timestamp).toLocaleString()}</span>
                     </div>
                     {item.latitude !== null && item.longitude !== null && (
                       <div className="text-[11px] text-slate-500 font-mono inline-flex items-center gap-1 mt-0.5">
@@ -199,14 +232,43 @@ export function MediaGalleryScreen() {
                       </div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(item.id)}
-                    className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
-                    aria-label="Delete media"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => downloadMediaRecord(item)}
+                      className="p-2 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100"
+                      aria-label="Download media"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                    {confirmDeleteId === item.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(item.id)}
+                          className="px-2 py-1 rounded-md bg-rose-600 text-white text-[11px] font-semibold"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-1.5 py-1 rounded-md text-[11px] text-slate-600 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        aria-label="Delete media"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -220,36 +282,136 @@ export function MediaGalleryScreen() {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl">
-            <div className="flex items-center justify-between mb-3">
-              <div className="text-sm font-semibold text-slate-900">
-                {sessionMap.get(activePreview.trackingId) || 'Trip Media'} ·{' '}
-                {new Date(activePreview.timestamp).toLocaleString()}
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-slate-900 truncate">
+                  {sessionMap.get(activePreview.trackingId) || 'Trip Media'}
+                </div>
+                <div className="text-xs font-mono text-slate-500">
+                  {new Date(activePreview.timestamp).toLocaleString()} ·{' '}
+                  {formatMediaBytes(activePreview.blob.size)}
+                  {activePreview.durationSec ? ` · ${activePreview.durationSec}s` : ''}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setActivePreview(null)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => downloadMediaRecord(activePreview)}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download
+                </button>
+                {confirmDeleteId === activePreview.id ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(activePreview.id)}
+                      className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white text-xs font-semibold"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="min-h-[36px] px-2.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(activePreview.id)}
+                    className="min-h-[36px] px-3 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePreview(null);
+                    setEditingCaption(false);
+                    setConfirmDeleteId(null);
+                  }}
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  aria-label="Close modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
+
             {activePreview.mediaType === 'video' ? (
               <video
                 src={objectUrls[activePreview.id]}
                 controls
                 playsInline
                 autoPlay
-                className="w-full max-h-[70vh] rounded-xl bg-slate-100"
+                className="w-full max-h-[65vh] rounded-xl bg-black"
               />
             ) : (
               <img
                 src={objectUrls[activePreview.id]}
                 alt={activePreview.caption || 'Trip capture'}
-                className="w-full max-h-[70vh] object-contain rounded-xl bg-slate-100"
+                className="w-full max-h-[65vh] object-contain rounded-xl bg-slate-100"
               />
             )}
+
+            {/* Caption editor */}
+            <div className="pt-1 border-t border-slate-100 flex items-center gap-2 text-xs">
+              {editingCaption ? (
+                <>
+                  <input
+                    autoFocus
+                    type="text"
+                    value={draftCaption}
+                    onChange={(e) => setDraftCaption(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleSaveCaption();
+                    }}
+                    placeholder="Add a caption..."
+                    maxLength={120}
+                    className="flex-1 min-h-[36px] rounded-lg border border-slate-300 px-3 text-slate-900 focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCaption()}
+                    className="min-h-[36px] px-3 rounded-lg bg-emerald-600 text-white font-semibold inline-flex items-center gap-1"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingCaption(false)}
+                    className="min-h-[36px] px-2 rounded-lg text-slate-600 hover:bg-slate-100"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="flex-1 text-slate-700 truncate">
+                    {activePreview.caption || 'No caption yet'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftCaption(activePreview.caption ?? '');
+                      setEditingCaption(true);
+                    }}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 font-semibold hover:bg-slate-100 inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    Edit Caption
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

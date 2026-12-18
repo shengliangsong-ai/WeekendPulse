@@ -112,6 +112,7 @@ export function TripSummaryView({
     showDateTitleOverlay: true,
     photoHoldSec: 3,
     includeSoundtrack: true,
+    includeClipAudio: true,
     audioFile: null,
     preferMp4: true,
   });
@@ -124,6 +125,8 @@ export function TripSummaryView({
     useState<GeneratedVideoResult | null>(null);
   const [generatedVideoUrl, setGeneratedVideoUrl] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [confirmClearVideos, setConfirmClearVideos] = useState(false);
+  const videoAbortRef = useRef<AbortController | null>(null);
 
   // YouTube Publishing State
   const [ytUser, setYtUser] = useState(getYouTubeUserInfo());
@@ -374,6 +377,18 @@ export function TripSummaryView({
     setMediaList((prev) => prev.filter((m) => m.id !== mediaId));
   };
 
+  const handleClearTripVideos = async () => {
+    const videos = mediaList.filter((m) => m.mediaType === 'video');
+    if (videos.length === 0) return;
+    for (const v of videos) {
+      await idbCache.deleteMediaRecord(v.id);
+    }
+    setMediaList((prev) => prev.filter((m) => m.mediaType !== 'video'));
+    setConfirmClearVideos(false);
+    setStatusNotice(`Cleared ${videos.length} video clip(s) to free storage.`);
+    window.setTimeout(() => setStatusNotice(null), 3500);
+  };
+
   const handleExportZip = async () => {
     if (!session) return;
     const res = await exportSessionsToZipArchive([session.id]);
@@ -415,6 +430,8 @@ export function TripSummaryView({
 
   const handleGenerateVideo = async () => {
     if (!session || generatingVideo) return;
+    const controller = new AbortController();
+    videoAbortRef.current = controller;
     setGeneratingVideo(true);
     setVideoProgress(0);
     setVideoError(null);
@@ -425,7 +442,8 @@ export function TripSummaryView({
         mediaList,
         videoConfig,
         speedUnit,
-        setVideoProgress
+        setVideoProgress,
+        controller.signal
       );
       if (generatedVideoUrl) {
         URL.revokeObjectURL(generatedVideoUrl);
@@ -434,12 +452,21 @@ export function TripSummaryView({
       setGeneratedVideo(result);
       setGeneratedVideoUrl(nextUrl);
     } catch (err) {
-      setVideoError(
-        err instanceof Error ? err.message : 'Failed generating trip memory video.'
-      );
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setVideoError('Video generation canceled.');
+      } else {
+        setVideoError(
+          err instanceof Error ? err.message : 'Failed generating trip memory video.'
+        );
+      }
     } finally {
+      videoAbortRef.current = null;
       setGeneratingVideo(false);
     }
+  };
+
+  const handleCancelVideo = () => {
+    videoAbortRef.current?.abort();
   };
 
   const handleDownloadGeneratedVideo = () => {
@@ -907,14 +934,45 @@ export function TripSummaryView({
           <h2 className="text-base font-bold text-slate-900">
             Trip Media ({mediaList.length})
           </h2>
-          <button
-            type="button"
-            onClick={() => addMediaInputRef.current?.click()}
-            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
-          >
-            <FolderPlus className="w-4 h-4 text-amber-600" />
-            Add Photos / Videos
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {mediaList.some((m) => m.mediaType === 'video') && (
+              confirmClearVideos ? (
+                <div className="flex items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleClearTripVideos()}
+                    className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white font-semibold"
+                  >
+                    Confirm Clear Videos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearVideos(false)}
+                    className="min-h-[36px] px-2.5 rounded-lg text-slate-600 hover:bg-slate-100"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearVideos(true)}
+                  className="min-h-[40px] px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear Videos
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => addMediaInputRef.current?.click()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <FolderPlus className="w-4 h-4 text-amber-600" />
+              Add Photos / Videos
+            </button>
+          </div>
           <input
             ref={addMediaInputRef}
             type="file"
@@ -1127,6 +1185,16 @@ export function TripSummaryView({
             Include Audio Track
           </label>
           <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={videoConfig.includeClipAudio ?? true}
+              onChange={(e) =>
+                setVideoConfig((c) => ({...c, includeClipAudio: e.target.checked}))
+              }
+            />
+            Blend Clip Audio
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
             <Music className="w-3.5 h-3.5 text-slate-500" />
             <span>Custom MP3:</span>
             <input
@@ -1229,7 +1297,17 @@ export function TripSummaryView({
                     : `GENERATE ${outLenLabel.toUpperCase()} VIDEO`}
                 </button>
 
-                {generatedVideo && generatedVideoUrl && (
+                {generatingVideo && (
+                  <button
+                    type="button"
+                    onClick={handleCancelVideo}
+                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-rose-300 bg-rose-50 text-rose-800 text-sm font-semibold hover:bg-rose-100"
+                  >
+                    Cancel Render
+                  </button>
+                )}
+
+                {generatedVideo && generatedVideoUrl && !generatingVideo && (
                   <button
                     type="button"
                     onClick={handleDownloadGeneratedVideo}

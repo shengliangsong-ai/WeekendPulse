@@ -168,6 +168,7 @@ export interface VideoExportConfig {
   showDateTitleOverlay: boolean;
   photoHoldSec: 2 | 3 | 4;
   includeSoundtrack: boolean;
+  includeClipAudio?: boolean;
   audioFile?: File | null;
   preferMp4: boolean;
 }

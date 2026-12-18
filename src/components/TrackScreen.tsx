@@ -6,19 +6,26 @@ import {
   Compass,
   Download,
   Edit3,
+  Flashlight,
   FolderPlus,
   MapPin,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
+  Moon,
   Pause,
   Play,
   RotateCcw,
   ShieldAlert,
   Square,
+  SwitchCamera,
   Trash2,
   Video,
   VideoOff,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 import {
@@ -31,6 +38,8 @@ import {
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
 import {
+  type CameraZoomCapabilities,
+  getMediaFileExtension,
   importExternalMediaFiles,
   InTripCameraController,
 } from '../services/mediaCaptureService';
@@ -66,7 +75,20 @@ export function TrackScreen({
 
   // Camera & Video state
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraFullscreen, setCameraFullscreen] = useState(false);
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchEnabled, setTorchEnabled] = useState(false);
+  const [dimMode, setDimMode] = useState(false);
+  const [zoomCaps, setZoomCaps] = useState<CameraZoomCapabilities>({
+    min: 1,
+    max: 4,
+    step: 0.1,
+    current: 1,
+    mode: 'digital',
+  });
+  const [shutterFlash, setShutterFlash] = useState(false);
   const [isRecordingClip, setIsRecordingClip] = useState(false);
   const [clipElapsedSec, setClipElapsedSec] = useState(0);
   const [audioEnabled, setAudioEnabled] = useState(false);
@@ -79,6 +101,8 @@ export function TrackScreen({
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const fileFallbackRef = useRef<HTMLInputElement | null>(null);
   const mediaUrlCacheRef = useRef<Record<string, string>>({});
+  const pinchRef = useRef<{startDist: number; startZoom: number} | null>(null);
+  const zoomUpdateQueueRef = useRef<number | null>(null);
 
   const activeSession = snapshot.session;
   const isRecording = snapshot.status === 'RECORDING';
@@ -158,6 +182,23 @@ export function TrackScreen({
     void video.play().catch(() => {});
   }, [cameraOpen, cameraStream]);
 
+  // Lock page scrolling while full-screen camera modal is active and support Escape to minimize
+  useEffect(() => {
+    if (!(cameraOpen && cameraFullscreen)) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !cameraController.isRecordingVideo()) {
+        setCameraFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cameraOpen, cameraFullscreen]);
+
   // Clean up camera stream if unmounted or visibility hidden while not recording video
   useEffect(() => {
     const onVisibility = () => {
@@ -216,6 +257,11 @@ export function TrackScreen({
       cameraController.closeCamera();
       setCameraStream(null);
       setCameraOpen(false);
+      setCameraFullscreen(false);
+      setDimMode(false);
+      setTorchSupported(false);
+      setTorchEnabled(false);
+      setZoomCaps({min: 1, max: 4, step: 0.1, current: 1, mode: 'digital'});
 
       const completed = await trackingSessionController.completeCurrentSession(false);
       if (completed) {
@@ -233,13 +279,57 @@ export function TrackScreen({
     }, 3500);
   };
 
+  const handleSetZoom = async (requested: number) => {
+    const clamped = Math.max(zoomCaps.min, Math.min(zoomCaps.max, Number(requested.toFixed(2))));
+    // Update UI immediately for responsive slider & pinch feedback
+    setZoomCaps((prev) => ({...prev, current: clamped}));
+    zoomUpdateQueueRef.current = clamped;
+    const updated = await cameraController.setZoom(clamped);
+    // Avoid overwriting a newer in-flight pinch/slider value
+    if (zoomUpdateQueueRef.current === clamped) {
+      setZoomCaps(updated);
+    }
+  };
+
+  const handleViewfinderTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 2) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 10) {
+      pinchRef.current = {startDist: dist, startZoom: zoomCaps.current};
+    }
+  };
+
+  const handleViewfinderTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 2 || !pinchRef.current) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= 10) return;
+    const scale = dist / pinchRef.current.startDist;
+    const targetZoom = pinchRef.current.startZoom * scale;
+    void handleSetZoom(targetZoom);
+  };
+
+  const handleViewfinderTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2) {
+      pinchRef.current = null;
+    }
+  };
+
   const handleOpenCamera = async (): Promise<boolean> => {
     setCameraError(null);
     setCameraNotice(null);
     try {
       const stream = await cameraController.openCamera(audioEnabled);
       setCameraStream(stream);
+      setCameraFacing(cameraController.getFacingMode());
+      setTorchSupported(cameraController.isTorchSupported());
+      setTorchEnabled(cameraController.getTorchEnabled());
+      setZoomCaps(cameraController.getZoomCapabilities());
       setCameraOpen(true);
+      setCameraFullscreen(true);
       return true;
     } catch (err) {
       setCameraError(
@@ -256,6 +346,31 @@ export function TrackScreen({
     cameraController.closeCamera();
     setCameraStream(null);
     setCameraOpen(false);
+    setCameraFullscreen(false);
+    setTorchSupported(false);
+    setTorchEnabled(false);
+    setZoomCaps({min: 1, max: 4, step: 0.1, current: 1, mode: 'digital'});
+  };
+
+  const handleFlipCamera = async () => {
+    if (!cameraOpen || isRecordingClip) return;
+    setCameraError(null);
+    try {
+      const stream = await cameraController.flipCamera();
+      setCameraStream(stream);
+      setCameraFacing(cameraController.getFacingMode());
+      setTorchSupported(cameraController.isTorchSupported());
+      setTorchEnabled(cameraController.getTorchEnabled());
+      setZoomCaps(cameraController.getZoomCapabilities());
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Unable to switch camera.');
+    }
+  };
+
+  const handleToggleTorch = async () => {
+    if (!cameraOpen || !torchSupported) return;
+    const next = await cameraController.setTorchEnabled(!torchEnabled);
+    setTorchEnabled(next);
   };
 
   const handleToggleAudio = async () => {
@@ -266,6 +381,10 @@ export function TrackScreen({
         const stream = await cameraController.setAudioEnabled(next);
         if (stream) {
           setCameraStream(stream);
+          setCameraFacing(cameraController.getFacingMode());
+          setTorchSupported(cameraController.isTorchSupported());
+          setTorchEnabled(cameraController.getTorchEnabled());
+          setZoomCaps(cameraController.getZoomCapabilities());
         }
       } catch {
         setCameraError('Could not toggle microphone permission on active stream.');
@@ -277,6 +396,8 @@ export function TrackScreen({
     if (!activeSession || !videoPreviewRef.current) return;
     setCameraError(null);
     try {
+      setShutterFlash(true);
+      window.setTimeout(() => setShutterFlash(false), 140);
       const rec = await cameraController.capturePhoto({
         trackingId: activeSession.id,
         videoElement: videoPreviewRef.current,
@@ -286,9 +407,10 @@ export function TrackScreen({
       });
       setSessionMedia((prev) => [...prev, rec]);
       markRecentlySaved(rec.id);
-      setCameraNotice('Photo saved and added below.');
-      window.setTimeout(() => setCameraNotice(null), 2500);
+      setCameraNotice('Photo saved.');
+      window.setTimeout(() => setCameraNotice(null), 2200);
     } catch (err) {
+      setShutterFlash(false);
       setCameraError(err instanceof Error ? err.message : 'Failed taking photo.');
     }
   };
@@ -301,8 +423,13 @@ export function TrackScreen({
         if (!cameraOpen) {
           const opened = await handleOpenCamera();
           if (!opened) return;
+          // Give the newly mounted <video> a brief window to decode metadata so zoom canvas gets dimensions
+          for (let i = 0; i < 12; i++) {
+            if (videoPreviewRef.current && videoPreviewRef.current.videoWidth > 0) break;
+            await new Promise((r) => window.setTimeout(r, 60));
+          }
         }
-        cameraController.startVideoRecording(audioEnabled);
+        cameraController.startVideoRecording(audioEnabled, videoPreviewRef.current);
         setClipElapsedSec(0);
         setIsRecordingClip(true);
       } catch (err) {
@@ -319,8 +446,8 @@ export function TrackScreen({
         setSessionMedia((prev) => [...prev, clip]);
         setIsRecordingClip(false);
         markRecentlySaved(clip.id);
-        setCameraNotice(`Video clip saved (${clip.durationSec}s) and added below.`);
-        window.setTimeout(() => setCameraNotice(null), 3000);
+        setCameraNotice(`Video saved (${clip.durationSec}s).`);
+        window.setTimeout(() => setCameraNotice(null), 2800);
       } catch (err) {
         setIsRecordingClip(false);
         setCameraError(err instanceof Error ? err.message : 'Failed saving video clip.');
@@ -752,6 +879,16 @@ export function TrackScreen({
             {snapshot.wakeLockActive && (
               <span className="text-emerald-700 font-semibold">Screen Awake</span>
             )}
+            {hasActiveOrPaused && (
+              <button
+                type="button"
+                onClick={() => setDimMode(true)}
+                className="font-sans font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 px-2.5 py-1 rounded-lg inline-flex items-center gap-1"
+              >
+                <Moon className="w-3.5 h-3.5" />
+                Dim Mode
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -797,35 +934,367 @@ export function TrackScreen({
                 </button>
               </div>
 
-              {cameraOpen ? (
-                <div className="relative mt-3 overflow-hidden rounded-xl bg-black aspect-video">
-                  <video
-                    ref={videoPreviewRef}
-                    muted
-                    playsInline
-                    autoPlay
-                    onLoadedMetadata={(e) => {
-                      void e.currentTarget.play().catch(() => {});
-                    }}
-                    className="w-full h-full object-cover"
-                  />
-                  {isRecordingClip && (
-                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-bold font-mono text-white shadow">
-                      <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                      REC {formatElapsedClock(clipElapsedSec).slice(3)}
-                    </div>
-                  )}
-                  {!isRecordingClip && (
-                    <button
-                      type="button"
-                      onClick={handleCloseCamera}
-                      className="absolute top-2 right-2 rounded-lg bg-slate-900/75 px-2.5 py-1 text-xs font-semibold text-white hover:bg-slate-900"
+              {cameraOpen ? (() => {
+                const digitalScale = zoomCaps.mode === 'digital' ? zoomCaps.current : 1;
+                const zoomPresets = [0.5, 1, 1.5, 2, 3, 4]
+                  .filter((z) => z >= zoomCaps.min - 0.01 && z <= zoomCaps.max + 0.01)
+                  .slice(0, 5);
+                const latestMedia =
+                  sessionMedia.length > 0 ? sessionMedia[sessionMedia.length - 1] : null;
+                const latestMediaUrl = latestMedia ? mediaUrls[latestMedia.id] : undefined;
+                const zoomStep = Math.max(0.25, zoomCaps.step >= 0.25 ? zoomCaps.step : 0.25);
+
+                return (
+                  <>
+                    {/* Placeholder inside card when camera is expanded into full-screen modal */}
+                    {cameraFullscreen && (
+                      <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-center">
+                        <p className="text-xs font-medium text-slate-600">
+                          Camera is open in full screen ({zoomCaps.current.toFixed(1)}×).
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setCameraFullscreen(false)}
+                          className="mt-2.5 min-h-[38px] px-4 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 inline-flex items-center gap-1.5"
+                        >
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          Show Inline Preview
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Single mounted <video> container — toggles classes cleanly without unmounting on iOS */}
+                    <div
+                      className={
+                        cameraFullscreen
+                          ? 'fixed inset-0 z-50 h-[100dvh] w-screen bg-black flex flex-col select-none'
+                          : 'relative mt-3 overflow-hidden rounded-xl bg-black aspect-video select-none'
+                      }
                     >
-                      Close Preview
-                    </button>
-                  )}
-                </div>
-              ) : (
+                      {/* Viewfinder stage with pinch-to-zoom */}
+                      <div
+                        className="relative flex-1 w-full overflow-hidden bg-black touch-none"
+                        onTouchStart={handleViewfinderTouchStart}
+                        onTouchMove={handleViewfinderTouchMove}
+                        onTouchEnd={handleViewfinderTouchEnd}
+                        onTouchCancel={handleViewfinderTouchEnd}
+                      >
+                        <video
+                          ref={videoPreviewRef}
+                          muted
+                          playsInline
+                          autoPlay
+                          onLoadedMetadata={(e) => {
+                            void e.currentTarget.play().catch(() => {});
+                          }}
+                          style={
+                            digitalScale > 1 || cameraFacing === 'user'
+                              ? {
+                                  transform: `${cameraFacing === 'user' ? 'scaleX(-1) ' : ''}scale(${digitalScale})`,
+                                }
+                              : undefined
+                          }
+                          className="w-full h-full object-cover origin-center transition-transform duration-75"
+                        />
+
+                        {/* Brief shutter flash overlay */}
+                        {shutterFlash && (
+                          <div className="pointer-events-none absolute inset-0 bg-white/85" />
+                        )}
+
+                        {/* Top controls overlay */}
+                        <div
+                          className={
+                            cameraFullscreen
+                              ? 'absolute top-0 inset-x-0 flex items-center justify-between gap-2 px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 bg-gradient-to-b from-black/70 to-transparent'
+                              : 'absolute top-0 inset-x-0 flex items-center justify-between gap-2 p-2 bg-gradient-to-b from-black/60 to-transparent'
+                          }
+                        >
+                          <div className="flex items-center gap-2">
+                            {isRecordingClip ? (
+                              <div className="flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-bold font-mono text-white shadow">
+                                <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                                REC {formatElapsedClock(clipElapsedSec).slice(3)}
+                              </div>
+                            ) : (
+                              <div className="rounded-full bg-black/60 backdrop-blur-xs px-2.5 py-1 text-xs font-bold font-mono text-white tabular-nums">
+                                {zoomCaps.current.toFixed(1)}×
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            {torchSupported && (
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleTorch()}
+                                className={`min-h-[38px] min-w-[38px] rounded-full backdrop-blur-xs inline-flex items-center justify-center ${
+                                  torchEnabled
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-black/60 text-white hover:bg-black/80'
+                                }`}
+                                aria-label={torchEnabled ? 'Turn off flashlight' : 'Turn on flashlight'}
+                              >
+                                <Flashlight className="w-4 h-4" />
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={isRecordingClip}
+                              onClick={() => void handleFlipCamera()}
+                              className="min-h-[38px] min-w-[38px] rounded-full bg-black/60 backdrop-blur-xs text-white hover:bg-black/80 disabled:opacity-40 inline-flex items-center justify-center"
+                              aria-label="Switch front or rear camera"
+                            >
+                              <SwitchCamera className="w-4 h-4" />
+                            </button>
+
+                            {cameraFullscreen && (
+                              <button
+                                type="button"
+                                disabled={isRecordingClip}
+                                onClick={() => void handleToggleAudio()}
+                                className={`min-h-[38px] px-2.5 rounded-full backdrop-blur-xs text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50 ${
+                                  audioEnabled
+                                    ? 'bg-emerald-600/90 text-white'
+                                    : 'bg-black/60 text-white'
+                                }`}
+                                aria-label={audioEnabled ? 'Mute microphone' : 'Enable microphone'}
+                              >
+                                {audioEnabled ? (
+                                  <Mic className="w-4 h-4" />
+                                ) : (
+                                  <MicOff className="w-4 h-4" />
+                                )}
+                                <span className="hidden sm:inline">
+                                  {audioEnabled ? 'Audio On' : 'Audio Off'}
+                                </span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => setCameraFullscreen((prev) => !prev)}
+                              className="min-h-[38px] min-w-[38px] rounded-full bg-black/60 backdrop-blur-xs text-white hover:bg-black/80 inline-flex items-center justify-center"
+                              aria-label={
+                                cameraFullscreen ? 'Minimize camera' : 'Open full-screen camera'
+                              }
+                            >
+                              {cameraFullscreen ? (
+                                <Minimize2 className="w-4 h-4" />
+                              ) : (
+                                <Maximize2 className="w-4 h-4" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isRecordingClip}
+                              onClick={handleCloseCamera}
+                              className="min-h-[38px] min-w-[38px] rounded-full bg-black/60 backdrop-blur-xs text-white hover:bg-black/80 disabled:opacity-40 inline-flex items-center justify-center"
+                              aria-label="Close camera"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Status / error toast inside full-screen viewfinder */}
+                        {cameraFullscreen && (cameraError || cameraNotice) && (
+                          <div className="pointer-events-none absolute top-[max(4rem,calc(env(safe-area-inset-top)+3.25rem))] inset-x-4 flex justify-center">
+                            {cameraError ? (
+                              <div className="rounded-xl bg-rose-600/95 px-3.5 py-2 text-xs font-semibold text-white shadow-lg max-w-sm text-center">
+                                {cameraError}
+                              </div>
+                            ) : (
+                              <div className="rounded-full bg-emerald-600/95 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg inline-flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {cameraNotice}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Compact inline zoom strip (non-fullscreen mode) */}
+                        {!cameraFullscreen && (
+                          <div className="absolute bottom-2 inset-x-2 flex items-center justify-center gap-1.5">
+                            <div className="inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-xs px-1.5 py-1 text-white">
+                              <button
+                                type="button"
+                                onClick={() => void handleSetZoom(zoomCaps.current - zoomStep)}
+                                disabled={zoomCaps.current <= zoomCaps.min + 0.01}
+                                className="h-7 w-7 rounded-full inline-flex items-center justify-center hover:bg-white/20 disabled:opacity-40"
+                                aria-label="Zoom out"
+                              >
+                                <ZoomOut className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSetZoom(zoomCaps.current >= 1.9 ? 1 : 2)
+                                }
+                                className="min-w-[44px] text-center text-xs font-bold font-mono tabular-nums hover:text-amber-300"
+                              >
+                                {zoomCaps.current.toFixed(1)}×
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleSetZoom(zoomCaps.current + zoomStep)}
+                                disabled={zoomCaps.current >= zoomCaps.max - 0.01}
+                                className="h-7 w-7 rounded-full inline-flex items-center justify-center hover:bg-white/20 disabled:opacity-40"
+                                aria-label="Zoom in"
+                              >
+                                <ZoomIn className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Full-screen bottom control dock (zoom presets + slider + shutter/video buttons) */}
+                      {cameraFullscreen && (
+                        <div className="bg-black/95 px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-4">
+                          {/* Zoom preset buttons & continuous slider */}
+                          <div className="max-w-md mx-auto space-y-2">
+                            <div className="flex items-center justify-center gap-1.5">
+                              {zoomPresets.map((preset) => {
+                                const active = Math.abs(zoomCaps.current - preset) < 0.08;
+                                return (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() => void handleSetZoom(preset)}
+                                    className={`min-w-[42px] h-8 rounded-full px-2.5 text-xs font-bold font-mono tabular-nums transition-colors ${
+                                      active
+                                        ? 'bg-amber-400 text-slate-950'
+                                        : 'bg-white/15 text-white hover:bg-white/25'
+                                    }`}
+                                  >
+                                    {preset}×
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => void handleSetZoom(zoomCaps.current - zoomStep)}
+                                disabled={zoomCaps.current <= zoomCaps.min + 0.01}
+                                className="h-9 w-9 rounded-full bg-white/15 text-white inline-flex items-center justify-center hover:bg-white/25 disabled:opacity-35 shrink-0"
+                                aria-label="Zoom out"
+                              >
+                                <ZoomOut className="w-4 h-4" />
+                              </button>
+                              <input
+                                type="range"
+                                min={zoomCaps.min}
+                                max={zoomCaps.max}
+                                step={zoomCaps.step}
+                                value={zoomCaps.current}
+                                onChange={(e) => void handleSetZoom(Number(e.target.value))}
+                                aria-label="Camera zoom level"
+                                className="flex-1 accent-amber-400 h-2 cursor-pointer"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleSetZoom(zoomCaps.current + zoomStep)}
+                                disabled={zoomCaps.current >= zoomCaps.max - 0.01}
+                                className="h-9 w-9 rounded-full bg-white/15 text-white inline-flex items-center justify-center hover:bg-white/25 disabled:opacity-35 shrink-0"
+                                aria-label="Zoom in"
+                              >
+                                <ZoomIn className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Shutter / Video / Latest media row */}
+                          <div className="max-w-md mx-auto grid grid-cols-3 items-center gap-4">
+                            {/* Latest captured media thumbnail */}
+                            <div className="flex justify-start">
+                              {latestMedia && latestMediaUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!isRecordingClip) {
+                                      setCameraFullscreen(false);
+                                      setPreviewMediaId(latestMedia.id);
+                                    }
+                                  }}
+                                  disabled={isRecordingClip}
+                                  className="relative h-14 w-14 rounded-xl overflow-hidden border-2 border-white/60 bg-slate-800 disabled:opacity-50"
+                                  aria-label="Preview latest captured media"
+                                >
+                                  {latestMedia.mediaType === 'video' ? (
+                                    <video
+                                      src={latestMediaUrl}
+                                      muted
+                                      playsInline
+                                      preload="metadata"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <img
+                                      src={latestMediaUrl}
+                                      alt="Latest capture"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  )}
+                                  <span className="absolute -top-1 -right-1 rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 leading-none">
+                                    {sessionMedia.length}
+                                  </span>
+                                </button>
+                              ) : (
+                                <div className="h-14 w-14 rounded-xl border border-white/20 bg-white/5 flex items-center justify-center text-[10px] font-semibold text-white/50">
+                                  0 files
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Primary circular Photo Shutter button */}
+                            <div className="flex flex-col items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleTakePhoto()}
+                                className="h-[72px] w-[72px] rounded-full border-4 border-white p-1 bg-transparent active:scale-95 transition-transform"
+                                aria-label="Take photo"
+                              >
+                                <span className="block w-full h-full rounded-full bg-white" />
+                              </button>
+                              <span className="text-[11px] font-semibold text-white/80">
+                                Photo
+                              </span>
+                            </div>
+
+                            {/* Video Record / Stop button */}
+                            <div className="flex flex-col items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleVideoRecord()}
+                                className={`h-14 w-14 rounded-full border-2 border-white flex items-center justify-center active:scale-95 transition-all ${
+                                  isRecordingClip ? 'bg-rose-600/20' : 'bg-white/10'
+                                }`}
+                                aria-label={isRecordingClip ? 'Stop video' : 'Record video'}
+                              >
+                                {isRecordingClip ? (
+                                  <span className="h-5 w-5 rounded-sm bg-rose-500" />
+                                ) : (
+                                  <span className="h-6 w-6 rounded-full bg-rose-500" />
+                                )}
+                              </button>
+                              <span className="text-[11px] font-semibold text-white/80 font-mono">
+                                {isRecordingClip
+                                  ? formatElapsedClock(clipElapsedSec).slice(3)
+                                  : 'Video'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                );
+              })() : (
                 <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-center">
                   <p className="text-xs text-slate-600">
                     Capture photos or video clips directly into this trip.
@@ -833,8 +1302,9 @@ export function TrackScreen({
                   <button
                     type="button"
                     onClick={() => void handleOpenCamera()}
-                    className="mt-3 min-h-[44px] w-full rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors"
+                    className="mt-3 min-h-[44px] w-full rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2"
                   >
+                    <Maximize2 className="w-4 h-4" />
                     Open Camera
                   </button>
                 </div>
@@ -1032,7 +1502,7 @@ export function TrackScreen({
           : null;
         const previewUrl = previewItem ? mediaUrls[previewItem.id] : undefined;
         if (!previewItem || !previewUrl) return null;
-        const ext = previewItem.mediaType === 'video' ? 'webm' : 'jpg';
+        const ext = getMediaFileExtension(previewItem.mimeType, previewItem.mediaType);
         return (
           <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl">
@@ -1101,6 +1571,69 @@ export function TrackScreen({
           </div>
         );
       })()}
+
+      {/* Pocket / Bike-Mount Low-Power Dim Mode Overlay */}
+      {dimMode && hasActiveOrPaused && (
+        <div
+          className="fixed inset-0 z-50 bg-black text-slate-300 flex flex-col items-center justify-between px-6 py-[max(2rem,env(safe-area-inset-top))] select-none"
+          role="dialog"
+          aria-label="Low-power tracking screen"
+        >
+          <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-slate-500">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isRecording ? 'bg-rose-600/80 animate-pulse' : 'bg-amber-600/80'
+              }`}
+            />
+            {isRecording ? 'Recording · Low Power' : 'Paused · Low Power'}
+          </div>
+
+          <div className="text-center space-y-5">
+            <div className="text-6xl sm:text-7xl font-mono font-light tabular-nums text-slate-200 tracking-tight">
+              {formatElapsedClock(snapshot.elapsedSec)}
+            </div>
+            <div className="flex items-center justify-center gap-8 text-center font-mono tabular-nums">
+              <div>
+                <div className="text-2xl sm:text-3xl text-slate-300">
+                  {formatDistance(snapshot.totalDistanceM, speedUnit)}
+                </div>
+                <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                  {distanceUnitLabel(speedUnit)}
+                </div>
+              </div>
+              <div>
+                <div className="text-2xl sm:text-3xl text-slate-300">
+                  {formatSpeed(snapshot.currentSpeedMps, speedUnit)}
+                </div>
+                <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                  {speedUnitLabel(speedUnit)}
+                </div>
+              </div>
+              <div>
+                <div className="text-2xl sm:text-3xl text-slate-300">
+                  {snapshot.pointsCount}
+                </div>
+                <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                  GPS pts
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-3 w-full max-w-xs text-center pb-[max(1rem,env(safe-area-inset-bottom))]">
+            <button
+              type="button"
+              onClick={() => setDimMode(false)}
+              className="w-full min-h-[52px] rounded-2xl border border-slate-700 bg-slate-900 text-slate-200 text-sm font-semibold hover:bg-slate-800"
+            >
+              Wake Screen
+            </button>
+            <p className="text-[11px] text-slate-600">
+              Keeps GPS &amp; wake lock active with dark OLED-friendly pixels.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Concise Screen-Awake Note */}
       <footer className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500 flex items-center gap-2">

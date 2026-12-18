@@ -25,12 +25,34 @@ export function pickSupportedVideoMimeType(hasAudio: boolean): string {
   return '';
 }
 
+export interface CameraZoomCapabilities {
+  min: number;
+  max: number;
+  step: number;
+  current: number;
+  mode: 'hardware' | 'digital';
+}
+
 export class InTripCameraController {
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
   private recordedChunks: BlobPart[] = [];
   private recordStartedAt = 0;
   private audioEnabled = false;
+  private facingMode: 'environment' | 'user' = 'environment';
+  private torchSupported = false;
+  private torchEnabled = false;
+
+  // Zoom state (hardware optical/sensor zoom when supported, digital crop fallback for iOS Safari)
+  private zoomLevel = 1;
+  private zoomMin = 1;
+  private zoomMax = 4;
+  private zoomStep = 0.1;
+  private hardwareZoomSupported = false;
+
+  // Offscreen canvas pipeline for baking digital zoom live into recorded video
+  private zoomRecordTimer: number | null = null;
+  private zoomRecordStream: MediaStream | null = null;
 
   isSupported(): boolean {
     return (
@@ -55,31 +77,168 @@ export class InTripCameraController {
     return this.audioEnabled;
   }
 
-  async openCamera(audioEnabled: boolean): Promise<MediaStream> {
+  getFacingMode(): 'environment' | 'user' {
+    return this.facingMode;
+  }
+
+  isTorchSupported(): boolean {
+    return this.torchSupported;
+  }
+
+  getTorchEnabled(): boolean {
+    return this.torchEnabled;
+  }
+
+  async setTorchEnabled(enabled: boolean): Promise<boolean> {
+    if (!this.torchSupported || !this.stream) {
+      this.torchEnabled = false;
+      return false;
+    }
+    const track = this.stream.getVideoTracks()[0];
+    if (!track) return false;
+    try {
+      await track.applyConstraints({
+        advanced: [{torch: enabled} as MediaTrackConstraintSet],
+      });
+      this.torchEnabled = enabled;
+    } catch {
+      this.torchEnabled = false;
+    }
+    return this.torchEnabled;
+  }
+
+  getZoomCapabilities(): CameraZoomCapabilities {
+    return {
+      min: this.zoomMin,
+      max: this.zoomMax,
+      step: this.zoomStep,
+      current: this.zoomLevel,
+      mode: this.hardwareZoomSupported ? 'hardware' : 'digital',
+    };
+  }
+
+  getDigitalPreviewScale(): number {
+    return this.hardwareZoomSupported ? 1 : this.zoomLevel;
+  }
+
+  private detectZoomCapabilities(stream: MediaStream): void {
+    const track = stream.getVideoTracks()[0];
+    this.hardwareZoomSupported = false;
+    this.torchSupported = false;
+    this.torchEnabled = false;
+    this.zoomMin = 1;
+    this.zoomMax = 4;
+    this.zoomStep = 0.1;
+    this.zoomLevel = 1;
+
+    if (!track || typeof track.getCapabilities !== 'function') return;
+
+    try {
+      const caps = track.getCapabilities() as MediaTrackCapabilities & {
+        zoom?: {min?: number; max?: number; step?: number};
+        torch?: boolean;
+      };
+      if (caps.torch === true) {
+        this.torchSupported = true;
+      }
+      const zoomCap = caps.zoom;
+      if (
+        zoomCap &&
+        typeof zoomCap.min === 'number' &&
+        typeof zoomCap.max === 'number' &&
+        zoomCap.max > zoomCap.min
+      ) {
+        const settings = track.getSettings() as MediaTrackSettings & {zoom?: number};
+        this.hardwareZoomSupported = true;
+        this.zoomMin = Math.max(0.5, Number(zoomCap.min.toFixed(2)));
+        this.zoomMax = Math.min(8, Number(zoomCap.max.toFixed(2)));
+        this.zoomStep =
+          typeof zoomCap.step === 'number' && zoomCap.step > 0 ? zoomCap.step : 0.1;
+        this.zoomLevel =
+          typeof settings.zoom === 'number'
+            ? Math.max(this.zoomMin, Math.min(this.zoomMax, settings.zoom))
+            : Math.max(this.zoomMin, Math.min(this.zoomMax, 1));
+      }
+    } catch {
+      // Stick with digital zoom fallback
+    }
+  }
+
+  async setZoom(requested: number): Promise<CameraZoomCapabilities> {
+    const clamped = Number(
+      Math.max(this.zoomMin, Math.min(this.zoomMax, requested)).toFixed(2)
+    );
+    this.zoomLevel = clamped;
+
+    if (this.hardwareZoomSupported && this.stream) {
+      const track = this.stream.getVideoTracks()[0];
+      if (track) {
+        try {
+          await track.applyConstraints({
+            advanced: [{zoom: clamped} as MediaTrackConstraintSet],
+          });
+        } catch {
+          // If hardware constraint fails mid-stream, fall back cleanly to digital zoom
+          this.hardwareZoomSupported = false;
+          this.zoomMin = 1;
+          this.zoomMax = Math.max(4, clamped);
+          this.zoomLevel = Math.max(1, Math.min(this.zoomMax, clamped));
+        }
+      }
+    }
+
+    return this.getZoomCapabilities();
+  }
+
+  private stopZoomRecordPipeline(): void {
+    if (this.zoomRecordTimer !== null) {
+      window.clearInterval(this.zoomRecordTimer);
+      this.zoomRecordTimer = null;
+    }
+    if (this.zoomRecordStream) {
+      for (const t of this.zoomRecordStream.getTracks()) {
+        if (t.kind === 'video') {
+          t.stop();
+        }
+      }
+      this.zoomRecordStream = null;
+    }
+  }
+
+  async openCamera(
+    audioEnabled: boolean,
+    facingMode: 'environment' | 'user' = this.facingMode
+  ): Promise<MediaStream> {
     if (!this.isSupported()) {
       throw new Error(
         'Camera API (getUserMedia) is unavailable in this browser. You can still attach photos/videos from your device library.'
       );
     }
 
-    if (this.stream && this.audioEnabled === audioEnabled && this.isStreamActive()) {
+    if (
+      this.stream &&
+      this.audioEnabled === audioEnabled &&
+      this.facingMode === facingMode &&
+      this.isStreamActive()
+    ) {
       return this.stream;
     }
 
     this.closeCamera();
     this.audioEnabled = audioEnabled;
+    this.facingMode = facingMode;
 
     const attempts: MediaStreamConstraints[] = [
       {
         video: {
-          facingMode: {ideal: 'environment'},
+          facingMode: {ideal: facingMode},
           width: {ideal: 1280},
           height: {ideal: 720},
         },
         audio: audioEnabled,
       },
       {
-        video: {facingMode: 'environment'},
+        video: {facingMode},
         audio: audioEnabled,
       },
       {
@@ -99,6 +258,7 @@ export class InTripCameraController {
           this.audioEnabled = false;
         }
         this.stream = stream;
+        this.detectZoomCapabilities(stream);
         return stream;
       } catch (err) {
         lastErr = err;
@@ -122,10 +282,17 @@ export class InTripCameraController {
     if (!this.isStreamActive()) {
       return null;
     }
-    return this.openCamera(audioEnabled);
+    return this.openCamera(audioEnabled, this.facingMode);
+  }
+
+  async flipCamera(): Promise<MediaStream> {
+    const nextFacing: 'environment' | 'user' =
+      this.facingMode === 'environment' ? 'user' : 'environment';
+    return this.openCamera(this.audioEnabled, nextFacing);
   }
 
   closeCamera(): void {
+    this.stopZoomRecordPipeline();
     if (this.recorder && this.recorder.state === 'recording') {
       try {
         this.recorder.stop();
@@ -140,6 +307,10 @@ export class InTripCameraController {
       }
       this.stream = null;
     }
+    this.zoomLevel = 1;
+    this.hardwareZoomSupported = false;
+    this.torchSupported = false;
+    this.torchEnabled = false;
   }
 
   async capturePhoto(params: {
@@ -163,7 +334,18 @@ export class InTripCameraController {
     if (!ctx) {
       throw new Error('Could not initialize camera capture canvas.');
     }
-    ctx.drawImage(videoElement, 0, 0, width, height);
+
+    // Apply center-crop digital zoom when hardware zoom isn't active
+    const scale = this.getDigitalPreviewScale();
+    if (scale > 1) {
+      const cropW = width / scale;
+      const cropH = height / scale;
+      const sx = (width - cropW) / 2;
+      const sy = (height - cropH) / 2;
+      ctx.drawImage(videoElement, sx, sy, cropW, cropH, 0, 0, width, height);
+    } else {
+      ctx.drawImage(videoElement, 0, 0, width, height);
+    }
 
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
@@ -173,6 +355,7 @@ export class InTripCameraController {
       );
     });
 
+    const zoomLabel = this.zoomLevel > 1.05 ? ` (${this.zoomLevel.toFixed(1)}×)` : '';
     const record: MediaRecord = {
       id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       trackingId,
@@ -183,7 +366,7 @@ export class InTripCameraController {
       latitude,
       longitude,
       accuracy,
-      caption: 'Captured during trip',
+      caption: `Captured during trip${zoomLabel}`,
       metadata: {width, height, source: 'camera'},
     };
 
@@ -191,7 +374,7 @@ export class InTripCameraController {
     return record;
   }
 
-  startVideoRecording(audioEnabled: boolean): void {
+  startVideoRecording(audioEnabled: boolean, videoElement?: HTMLVideoElement | null): void {
     if (!this.stream || !this.isStreamActive()) {
       throw new Error('Camera preview must be open before starting video capture.');
     }
@@ -202,11 +385,55 @@ export class InTripCameraController {
       return;
     }
 
+    this.stopZoomRecordPipeline();
+    let recordStream: MediaStream = this.stream;
+
+    // When hardware zoom isn't available (e.g. iPhone Safari), pipe video through a canvas
+    // so live zoom in/out during recording is baked directly into the saved clip.
+    if (
+      !this.hardwareZoomSupported &&
+      videoElement &&
+      videoElement.videoWidth > 0 &&
+      videoElement.videoHeight > 0 &&
+      typeof document.createElement('canvas').captureStream === 'function'
+    ) {
+      const width = videoElement.videoWidth;
+      const height = videoElement.videoHeight;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const drawFrame = () => {
+          const scale = this.getDigitalPreviewScale();
+          if (scale > 1) {
+            const cropW = width / scale;
+            const cropH = height / scale;
+            const sx = (width - cropW) / 2;
+            const sy = (height - cropH) / 2;
+            ctx.drawImage(videoElement, sx, sy, cropW, cropH, 0, 0, width, height);
+          } else {
+            ctx.drawImage(videoElement, 0, 0, width, height);
+          }
+        };
+        drawFrame();
+        const canvasStream = canvas.captureStream(30);
+        if (audioEnabled) {
+          for (const audioTrack of this.stream.getAudioTracks()) {
+            canvasStream.addTrack(audioTrack);
+          }
+        }
+        this.zoomRecordStream = canvasStream;
+        this.zoomRecordTimer = window.setInterval(drawFrame, 33);
+        recordStream = canvasStream;
+      }
+    }
+
     const mimeType = pickSupportedVideoMimeType(audioEnabled);
     this.recordedChunks = [];
     const recorder = mimeType
-      ? new MediaRecorder(this.stream, {mimeType, videoBitsPerSecond: 2_500_000})
-      : new MediaRecorder(this.stream);
+      ? new MediaRecorder(recordStream, {mimeType, videoBitsPerSecond: 2_500_000})
+      : new MediaRecorder(recordStream);
 
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) {
@@ -227,6 +454,7 @@ export class InTripCameraController {
   }): Promise<MediaRecord> {
     const rec = this.recorder;
     if (!rec || rec.state === 'inactive') {
+      this.stopZoomRecordPipeline();
       throw new Error('No active video recording to stop.');
     }
 
@@ -238,6 +466,8 @@ export class InTripCameraController {
       rec.onerror = () => reject(new Error('Failed finalizing captured video clip.'));
       rec.stop();
     });
+
+    this.stopZoomRecordPipeline();
 
     const durationSec = Math.max(
       1,

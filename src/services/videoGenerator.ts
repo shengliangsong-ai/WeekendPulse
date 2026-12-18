@@ -6,6 +6,7 @@ import {
   formatSpeed,
   speedUnitLabel,
 } from './gpsFilter';
+import {loadStoredOfflineMapFeatures} from './offlineMapPackService';
 import type {EventPhoto,RideEvent} from '../types/cycling';
 import type {
   GpsPointRecord,
@@ -1075,7 +1076,7 @@ async function preloadSessionMedia(
   points: GpsPointRecord[],
   mediaList: MediaRecord[]
 ): Promise<LoadedSessionMediaItem[]> {
-  const sorted = [...mediaList].sort((a, b) => a.timestamp - b.timestamp).slice(0, 16);
+  const sorted = [...mediaList].sort((a, b) => a.timestamp - b.timestamp).slice(0, 80);
   const startMs = session.startTime;
   const endMs = session.endTime ?? Math.max(startMs + 1000, session.lastUpdated);
   const spanMs = Math.max(1000, endMs - startMs);
@@ -1230,7 +1231,8 @@ export async function generateSessionMemoryVideo(
   mediaList: MediaRecord[],
   config: VideoExportConfig,
   speedUnit: SpeedUnit,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
 ): Promise<GeneratedVideoResult> {
   const isPortrait = config.aspectRatio === '9:16';
   const width = isPortrait ? 720 : 1280;
@@ -1245,7 +1247,17 @@ export async function generateSessionMemoryVideo(
   }
 
   const palette = getThemePalette(config.mapStyle);
-  const loadedMedia = await preloadSessionMedia(session, points, mediaList);
+  const [loadedMedia, storedFeatures] = await Promise.all([
+    preloadSessionMedia(session, points, mediaList),
+    loadStoredOfflineMapFeatures().catch(() => []),
+  ]);
+
+  if (signal?.aborted) {
+    for (const m of loadedMedia) {
+      URL.revokeObjectURL(m.objectUrl);
+    }
+    throw new DOMException('Video generation canceled.', 'AbortError');
+  }
 
   const timing = computeVideoDurationSec(
     session.totalDurationSec,
@@ -1340,6 +1352,68 @@ export async function generateSessionMemoryVideo(
     ? Math.max(...altPts.map((p) => p.altitude as number), minAltM + 10)
     : 100;
 
+  const clipAudioVideos = config.includeClipAudio
+    ? loadedMedia.filter((m) => Boolean(m.video && m.record.audioEnabled !== false))
+    : [];
+
+  let clipAudioCtx: AudioContext | null = null;
+  let clipAudioTrack: MediaStreamTrack | null = null;
+  const clipGainById = new Map<string, GainNode>();
+  if (clipAudioVideos.length > 0 && typeof window !== 'undefined') {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+    if (AudioCtx) {
+      try {
+        clipAudioCtx = new AudioCtx();
+        if (clipAudioCtx.state === 'suspended') {
+          await clipAudioCtx.resume();
+        }
+        const dest = clipAudioCtx.createMediaStreamDestination();
+        for (const m of clipAudioVideos) {
+          if (!m.video) continue;
+          try {
+            const srcNode = clipAudioCtx.createMediaElementSource(m.video);
+            const gain = clipAudioCtx.createGain();
+            gain.gain.value = 0;
+            srcNode.connect(gain);
+            gain.connect(dest);
+            m.video.muted = false;
+            clipGainById.set(m.record.id, gain);
+          } catch {
+            m.video.muted = true;
+          }
+        }
+        clipAudioTrack = dest.stream.getAudioTracks()[0] ?? null;
+      } catch {
+        // Fallback silently if AudioContext cannot bind clip audio
+      }
+    }
+  }
+
+  // Filter stored offline vector trail features to those overlapping the trip bounding box
+  const viewPadLat = latSpan * 0.25;
+  const viewPadLng = lngSpan * 0.25;
+  const nearbyFeatures = storedFeatures.filter((f) =>
+    f.coordinates.some(
+      ([lng, lat]) =>
+        lat >= minLat - viewPadLat &&
+        lat <= maxLat + viewPadLat &&
+        lng >= minLng - viewPadLng &&
+        lng <= maxLng + viewPadLng
+    )
+  );
+  const projectCoord = (lng: number, lat: number) => {
+    const padX = 48;
+    const padY = 44;
+    const nx = (lng - minLng) / lngSpan;
+    const ny = (lat - minLat) / latSpan;
+    return {
+      x: mapBox.x + padX + nx * (mapBox.w - padX * 2),
+      y: mapBox.y + mapBox.h - padY - ny * (mapBox.h - padY * 2),
+    };
+  };
+
   const {audioTrack, cleanup: cleanupAudio} = await setupRecapAudioStream(durationSec, {
     includeSoundtrack: config.includeSoundtrack,
     audioFile: config.audioFile ?? null,
@@ -1347,11 +1421,29 @@ export async function generateSessionMemoryVideo(
   });
 
   const canvasStream = canvas.captureStream(fps);
-  if (audioTrack) {
-    canvasStream.addTrack(audioTrack);
+  let finalAudioTrack: MediaStreamTrack | null = audioTrack ?? clipAudioTrack;
+  if (audioTrack && clipAudioTrack && clipAudioCtx) {
+    try {
+      const mixDest = clipAudioCtx.createMediaStreamDestination();
+      const bgSource = clipAudioCtx.createMediaStreamSource(new MediaStream([audioTrack]));
+      const bgGain = clipAudioCtx.createGain();
+      bgGain.gain.value = 0.65;
+      bgSource.connect(bgGain);
+      bgGain.connect(mixDest);
+
+      const clipSource = clipAudioCtx.createMediaStreamSource(new MediaStream([clipAudioTrack]));
+      clipSource.connect(mixDest);
+
+      finalAudioTrack = mixDest.stream.getAudioTracks()[0] ?? audioTrack;
+    } catch {
+      finalAudioTrack = audioTrack;
+    }
+  }
+  if (finalAudioTrack) {
+    canvasStream.addTrack(finalAudioTrack);
   }
 
-  const mimeType = getSupportedMimeType(Boolean(audioTrack), config.preferMp4);
+  const mimeType = getSupportedMimeType(Boolean(finalAudioTrack), config.preferMp4);
   const recorder = new MediaRecorder(
     canvasStream,
     mimeType ? {mimeType, videoBitsPerSecond: 4_500_000} : {videoBitsPerSecond: 4_500_000}
@@ -1398,6 +1490,13 @@ export async function generateSessionMemoryVideo(
 
   try {
     for (let frame = 0; frame <= totalFrames; frame++) {
+      if (signal?.aborted) {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+        await stopPromise;
+        throw new DOMException('Video generation canceled.', 'AbortError');
+      }
       const globalProgress = frame / totalFrames;
       const routeProgress = Math.min(1, globalProgress / routeShare);
 
@@ -1470,6 +1569,42 @@ export async function generateSessionMemoryVideo(
       ctx.roundRect(mapBox.x, mapBox.y, mapBox.w, mapBox.h, 18);
       ctx.fill();
       ctx.stroke();
+
+      // Draw cached offline vector trail / shoreline / road backdrop clipped to mapCard
+      if (nearbyFeatures.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(mapBox.x + 2, mapBox.y + 2, mapBox.w - 4, mapBox.h - 4, 16);
+        ctx.clip();
+        for (const feat of nearbyFeatures) {
+          if (feat.coordinates.length < 2) continue;
+          ctx.strokeStyle =
+            feat.kind === 'water'
+              ? config.mapStyle === 'light-trail'
+                ? 'rgba(56, 189, 248, 0.35)'
+                : 'rgba(56, 189, 248, 0.25)'
+              : feat.kind === 'road'
+                ? config.mapStyle === 'light-trail'
+                  ? 'rgba(100, 116, 139, 0.32)'
+                  : 'rgba(148, 163, 184, 0.26)'
+                : feat.kind === 'trail'
+                  ? config.mapStyle === 'light-trail'
+                    ? 'rgba(16, 185, 129, 0.35)'
+                    : 'rgba(52, 211, 153, 0.25)'
+                  : 'rgba(148, 163, 184, 0.22)';
+          ctx.lineWidth = feat.kind === 'water' ? 4 : feat.kind === 'road' ? 2.5 : 1.75;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          feat.coordinates.forEach(([lng, lat], ci) => {
+            const p = projectCoord(lng, lat);
+            if (ci === 0) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+          });
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       if (projected.length >= 2) {
         // Unlit base trail
@@ -1583,6 +1718,17 @@ export async function generateSessionMemoryVideo(
             Math.floor(finaleFrac * loadedMedia.length)
           );
           activeMedia = loadedMedia[idx];
+        }
+      }
+
+      // Smoothly cross-fade clip audio to whichever video clip is currently visible
+      if (clipGainById.size > 0 && clipAudioCtx) {
+        const activeId = activeMedia?.record.mediaType === 'video' ? activeMedia.record.id : null;
+        for (const [id, gainNode] of clipGainById.entries()) {
+          const target = id === activeId ? 0.85 : 0;
+          if (Math.abs(gainNode.gain.value - target) > 0.01) {
+            gainNode.gain.setTargetAtTime(target, clipAudioCtx.currentTime, 0.08);
+          }
         }
       }
 
@@ -1798,11 +1944,14 @@ export async function generateSessionMemoryVideo(
       blob,
       mimeType: outMime,
       durationSec,
-      hasAudio: Boolean(audioTrack),
+      hasAudio: Boolean(finalAudioTrack),
       isMp4: outMime.toLowerCase().includes('mp4'),
     };
   } finally {
     cleanupAudio();
+    if (clipAudioCtx) {
+      void clipAudioCtx.close().catch(() => {});
+    }
     for (const m of loadedMedia) {
       if (m.video) {
         try {
