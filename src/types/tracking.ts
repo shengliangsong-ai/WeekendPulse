@@ -159,6 +159,8 @@ export interface StorageQuotaInfo {
 }
 
 export interface VideoExportConfig {
+  pacingMode: 'time-scale' | 'fixed';
+  timeScale: number; // Fast-forward multiplier (default 100x)
   durationSec: 12 | 20 | 30 | 45;
   aspectRatio: '16:9' | '9:16';
   mapStyle: 'dark-topo' | 'midnight-slate' | 'light-trail';

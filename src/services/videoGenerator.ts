@@ -1090,6 +1090,10 @@ async function preloadSessionMedia(
             minute: '2-digit',
           });
 
+          const ptsStartMs = points.length > 0 ? points[0].timestamp : startMs;
+          const ptsSpanMs =
+            points.length > 1 ? Math.max(0, points[points.length - 1].timestamp - ptsStartMs) : 0;
+
           // Match nearest GPS point index when coordinates exist, else normalize by timestamp
           let norm = Math.max(0.05, Math.min(0.95, (record.timestamp - startMs) / spanMs));
           if (
@@ -1108,7 +1112,10 @@ async function preloadSessionMedia(
                 bestIdx = i;
               }
             }
-            norm = bestIdx / Math.max(1, points.length - 1);
+            norm =
+              ptsSpanMs > 0
+                ? (points[bestIdx].timestamp - ptsStartMs) / ptsSpanMs
+                : bestIdx / Math.max(1, points.length - 1);
           }
 
           if (record.mediaType === 'video') {
@@ -1161,10 +1168,61 @@ async function preloadSessionMedia(
   return loaded.filter((m): m is LoadedSessionMediaItem => m !== null);
 }
 
+export interface ComputedVideoTiming {
+  totalDurationSec: number;
+  routeDurationSec: number;
+  finaleSec: number;
+  routeShare: number;
+  effectiveScale: number;
+  clampedReason: 'min' | 'max' | null;
+}
+
+/**
+ * Computes output video duration from trip duration and requested fast-forward scale (default 100x),
+ * clamping route playback between 6s and 180s so both short test trips and 2h+ adventures render reliably.
+ */
+export function computeVideoDurationSec(
+  tripDurationSec: number,
+  config: Pick<VideoExportConfig, 'pacingMode' | 'timeScale' | 'durationSec' | 'photoHoldSec'>,
+  hasMedia: boolean
+): ComputedVideoTiming {
+  const safeTripSec = Math.max(1, tripDurationSec);
+  const finaleSec = hasMedia ? Math.min((config.photoHoldSec ?? 3) + 2, 7) : 2;
+
+  if (config.pacingMode === 'fixed') {
+    const totalDurationSec = config.durationSec;
+    const routeDurationSec = Math.max(4, totalDurationSec - finaleSec);
+    return {
+      totalDurationSec,
+      routeDurationSec,
+      finaleSec: totalDurationSec - routeDurationSec,
+      routeShare: Math.max(0.55, routeDurationSec / totalDurationSec),
+      effectiveScale: Number((safeTripSec / routeDurationSec).toFixed(1)),
+      clampedReason: null,
+    };
+  }
+
+  const requestedScale = Math.max(1, Math.min(2000, Number(config.timeScale) || 100));
+  const rawRouteSec = safeTripSec / requestedScale;
+  const routeDurationSec = Math.max(6, Math.min(180, Math.round(rawRouteSec)));
+  const totalDurationSec = routeDurationSec + finaleSec;
+  const clampedReason: 'min' | 'max' | null =
+    rawRouteSec < 6 ? 'min' : rawRouteSec > 180 ? 'max' : null;
+
+  return {
+    totalDurationSec,
+    routeDurationSec,
+    finaleSec,
+    routeShare: routeDurationSec / totalDurationSec,
+    effectiveScale: Number((safeTripSec / routeDurationSec).toFixed(1)),
+    clampedReason,
+  };
+}
+
 /**
  * Generates an animated trip memory video directly from an IndexedDB TrackingSession,
  * its recorded GPS path, captured/imported photos & video clips, custom aspect ratio
- * (16:9 or 9:16), map theme, optional soundtrack, and duration.
+ * (16:9 or 9:16), fast-forward time scale (default 100x), map theme, and optional soundtrack.
  */
 export async function generateSessionMemoryVideo(
   session: TrackingSession,
@@ -1189,11 +1247,19 @@ export async function generateSessionMemoryVideo(
   const palette = getThemePalette(config.mapStyle);
   const loadedMedia = await preloadSessionMedia(session, points, mediaList);
 
-  const durationSec = config.durationSec;
+  const timing = computeVideoDurationSec(
+    session.totalDurationSec,
+    config,
+    loadedMedia.length > 0
+  );
+  const durationSec = timing.totalDurationSec;
   const fps = 30;
   const totalFrames = durationSec * fps;
-  const finaleHoldSec = loadedMedia.length > 0 ? Math.min(config.photoHoldSec + 2, 7) : 2.5;
-  const routeShare = Math.max(0.55, (durationSec - finaleHoldSec) / durationSec);
+  const routeShare = timing.routeShare;
+  const speedBadgeText =
+    timing.effectiveScale >= 10
+      ? `${Math.round(timing.effectiveScale)}×`
+      : `${timing.effectiveScale.toFixed(1)}×`;
 
   // Prepare normalized map geometry (single dot if < 2 points)
   const rawPts =
@@ -1248,6 +1314,23 @@ export async function generateSessionMemoryVideo(
       point: pt,
     };
   });
+
+  // Precompute cumulative distance and timestamp span for accurate fast-forward playback
+  const cumDistM: number[] = [0];
+  for (let i = 1; i < rawPts.length; i++) {
+    const p0 = rawPts[i - 1];
+    const p1 = rawPts[i];
+    const segM = Math.hypot(
+      (p1.latitude - p0.latitude) * 111_111,
+      (p1.longitude - p0.longitude) * 88_000
+    );
+    cumDistM.push(cumDistM[i - 1] + segM);
+  }
+  const totalGeomDistM = cumDistM[cumDistM.length - 1] || 0;
+  const firstPtTs = rawPts.length > 0 ? rawPts[0].timestamp : session.startTime;
+  const lastPtTs =
+    rawPts.length > 1 ? rawPts[rawPts.length - 1].timestamp : session.endTime ?? firstPtTs;
+  const ptTimeSpanMs = Math.max(0, lastPtTs - firstPtTs);
 
   // Elevation profile samples derived strictly from recorded altitudes (no fake values)
   const altPts = rawPts.filter((p) => p.altitude !== null && Number.isFinite(p.altitude));
@@ -1310,12 +1393,36 @@ export async function generateSessionMemoryVideo(
 
   recorder.start(250);
   const frameIntervalMs = 1000 / fps;
+  const renderStartPerf = performance.now();
   let lastActiveVideoId: string | null = null;
 
   try {
     for (let frame = 0; frame <= totalFrames; frame++) {
       const globalProgress = frame / totalFrames;
       const routeProgress = Math.min(1, globalProgress / routeShare);
+
+      // Compute exact GPS segment index and fraction by elapsed timestamp when available
+      let segIdx = 0;
+      let segFrac = 0;
+      if (projected.length >= 2) {
+        if (ptTimeSpanMs > 0) {
+          const targetTs = firstPtTs + routeProgress * ptTimeSpanMs;
+          let lo = 0;
+          let hi = rawPts.length - 1;
+          while (lo < hi - 1) {
+            const mid = (lo + hi) >> 1;
+            if (rawPts[mid].timestamp <= targetTs) lo = mid;
+            else hi = mid;
+          }
+          segIdx = lo;
+          const dt = Math.max(1, rawPts[lo + 1].timestamp - rawPts[lo].timestamp);
+          segFrac = Math.max(0, Math.min(1, (targetTs - rawPts[lo].timestamp) / dt));
+        } else {
+          const exactFloat = routeProgress * (projected.length - 1);
+          segIdx = Math.min(projected.length - 2, Math.floor(exactFloat));
+          segFrac = exactFloat - segIdx;
+        }
+      }
 
       // Draw Background & subtle grid
       ctx.fillStyle = palette.bg;
@@ -1340,7 +1447,11 @@ export async function generateSessionMemoryVideo(
       if (config.showDateTitleOverlay) {
         ctx.fillStyle = palette.accent;
         ctx.font = '700 16px sans-serif';
-        ctx.fillText(`WEEKEND PULSE  ·  ${dateLabel.toUpperCase()}`, mapBox.x, 54);
+        ctx.fillText(
+          `WEEKEND PULSE  ·  ${dateLabel.toUpperCase()}  ·  ${speedBadgeText} SPEED`,
+          mapBox.x,
+          54
+        );
 
         ctx.fillStyle = palette.textPrimary;
         ctx.font = isPortrait ? '700 32px sans-serif' : '700 36px sans-serif';
@@ -1348,7 +1459,7 @@ export async function generateSessionMemoryVideo(
       } else {
         ctx.fillStyle = palette.textMuted;
         ctx.font = '600 15px monospace';
-        ctx.fillText('WEEKEND PULSE TRACK MEMORY', mapBox.x, 62);
+        ctx.fillText(`WEEKEND PULSE · ${speedBadgeText} FAST-FORWARD`, mapBox.x, 62);
       }
 
       // Map Card
@@ -1373,24 +1484,20 @@ export async function generateSessionMemoryVideo(
         });
         ctx.stroke();
 
-        // Active glowing trail up to routeProgress
-        const exactFloat = routeProgress * (projected.length - 1);
-        const lastIdx = Math.floor(exactFloat);
-        const frac = exactFloat - lastIdx;
-
+        // Active glowing trail up to timestamp-interpolated position
         ctx.strokeStyle = palette.accent;
         ctx.lineWidth = 6;
         ctx.beginPath();
-        for (let i = 0; i <= lastIdx; i++) {
+        for (let i = 0; i <= segIdx; i++) {
           if (i === 0) ctx.moveTo(projected[i].x, projected[i].y);
           else ctx.lineTo(projected[i].x, projected[i].y);
         }
-        let headX = projected[lastIdx].x;
-        let headY = projected[lastIdx].y;
-        if (lastIdx < projected.length - 1) {
-          const next = projected[lastIdx + 1];
-          headX = headX + (next.x - headX) * frac;
-          headY = headY + (next.y - headY) * frac;
+        let headX = projected[segIdx].x;
+        let headY = projected[segIdx].y;
+        if (segIdx < projected.length - 1) {
+          const next = projected[segIdx + 1];
+          headX = headX + (next.x - headX) * segFrac;
+          headY = headY + (next.y - headY) * segFrac;
           ctx.lineTo(headX, headY);
         }
         ctx.stroke();
@@ -1424,11 +1531,28 @@ export async function generateSessionMemoryVideo(
 
       // Media Pins on Map
       for (const m of loadedMedia) {
-        const pinIdx = Math.min(
-          Math.max(0, projected.length - 1),
-          Math.round(m.normalizedProgress * Math.max(0, projected.length - 1))
-        );
-        const pinPt = projected[pinIdx];
+        let pinPt = projected[0];
+        if (projected.length > 1) {
+          if (ptTimeSpanMs > 0) {
+            const targetTs = firstPtTs + m.normalizedProgress * ptTimeSpanMs;
+            let bestI = 0;
+            let bestDt = Infinity;
+            for (let i = 0; i < rawPts.length; i++) {
+              const dt = Math.abs(rawPts[i].timestamp - targetTs);
+              if (dt < bestDt) {
+                bestDt = dt;
+                bestI = i;
+              }
+            }
+            pinPt = projected[bestI];
+          } else {
+            const pinIdx = Math.min(
+              Math.max(0, projected.length - 1),
+              Math.round(m.normalizedProgress * Math.max(0, projected.length - 1))
+            );
+            pinPt = projected[pinIdx];
+          }
+        }
         if (!pinPt) continue;
         const reached = routeProgress >= m.normalizedProgress - 0.02;
         ctx.fillStyle = reached
@@ -1596,12 +1720,15 @@ export async function generateSessionMemoryVideo(
         ctx.fill();
         ctx.stroke();
 
-        const liveDistM = session.totalDistanceM * routeProgress;
+        let liveDistM = session.totalDistanceM * routeProgress;
+        if (projected.length >= 2 && totalGeomDistM > 0) {
+          const curGeomM =
+            cumDistM[segIdx] +
+            ((cumDistM[segIdx + 1] ?? cumDistM[segIdx]) - cumDistM[segIdx]) * segFrac;
+          liveDistM = session.totalDistanceM * Math.min(1, curGeomM / totalGeomDistM);
+        }
         const liveElapsedSec = Math.round(session.totalDurationSec * routeProgress);
-        const curPtIdx = Math.min(
-          Math.max(0, rawPts.length - 1),
-          Math.round(routeProgress * Math.max(0, rawPts.length - 1))
-        );
+        const curPtIdx = segIdx;
         const liveSpeedMps =
           rawPts[curPtIdx]?.speed !== null && rawPts[curPtIdx]?.speed !== undefined
             ? (rawPts[curPtIdx].speed as number)
@@ -1611,7 +1738,7 @@ export async function generateSessionMemoryVideo(
         const speedUnitText = speedUnitLabel(speedUnit);
         const stats: Array<[string, string]> = [
           ['DISTANCE', `${formatDistance(liveDistM, speedUnit)} ${distUnit}`],
-          ['ELAPSED TIME', formatElapsedClock(liveElapsedSec)],
+          ['TRIP TIME', `${formatElapsedClock(liveElapsedSec)} (${speedBadgeText})`],
           [
             'SPEED / AVG',
             `${formatSpeed(liveSpeedMps, speedUnit)} ${speedUnitText} · Avg ${formatSpeed(
@@ -1658,7 +1785,9 @@ export async function generateSessionMemoryVideo(
       if (frame % 5 === 0) {
         onProgress?.(Math.min(99, Math.round((frame / totalFrames) * 100)));
       }
-      await new Promise((r) => setTimeout(r, frameIntervalMs));
+      const nextFrameAt = renderStartPerf + (frame + 1) * frameIntervalMs;
+      const delayMs = Math.max(0, nextFrameAt - performance.now());
+      await new Promise((r) => setTimeout(r, delayMs));
     }
 
     recorder.stop();

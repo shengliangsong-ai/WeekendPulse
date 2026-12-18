@@ -41,6 +41,7 @@ import {
 } from '../services/syncArchiveService';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
+  computeVideoDurationSec,
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
 } from '../services/videoGenerator';
@@ -100,8 +101,10 @@ export function TripSummaryView({
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const addMediaInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Customizable Video Studio State (default matches light daylight theme)
+  // Customizable Video Studio State (default: 100x fast-forward + daylight theme)
   const [videoConfig, setVideoConfig] = useState<VideoExportConfig>({
+    pacingMode: 'time-scale',
+    timeScale: 100,
     durationSec: 20,
     aspectRatio: '16:9',
     mapStyle: 'light-trail',
@@ -112,6 +115,9 @@ export function TripSummaryView({
     audioFile: null,
     preferMp4: true,
   });
+  const [speedPresetMode, setSpeedPresetMode] = useState<
+    '10' | '25' | '50' | '100' | '200' | '400' | 'custom' | 'fixed'
+  >('100');
   const [generatingVideo, setGeneratingVideo] = useState(false);
   const [videoProgress, setVideoProgress] = useState(0);
   const [generatedVideo, setGeneratedVideo] =
@@ -1013,21 +1019,42 @@ export function TripSummaryView({
           </label>
 
           <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Video Length</span>
+            <span className="font-semibold text-slate-700">Speed Scale</span>
             <select
-              value={videoConfig.durationSec}
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  durationSec: Number(e.target.value) as VideoExportConfig['durationSec'],
-                }))
-              }
+              value={speedPresetMode}
+              onChange={(e) => {
+                const mode = e.target.value as
+                  | '10'
+                  | '25'
+                  | '50'
+                  | '100'
+                  | '200'
+                  | '400'
+                  | 'custom'
+                  | 'fixed';
+                setSpeedPresetMode(mode);
+                if (mode === 'fixed') {
+                  setVideoConfig((c) => ({...c, pacingMode: 'fixed'}));
+                } else if (mode === 'custom') {
+                  setVideoConfig((c) => ({...c, pacingMode: 'time-scale'}));
+                } else {
+                  setVideoConfig((c) => ({
+                    ...c,
+                    pacingMode: 'time-scale',
+                    timeScale: Number(mode),
+                  }));
+                }
+              }}
               className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
             >
-              <option value={12}>12 seconds</option>
-              <option value={20}>20 seconds</option>
-              <option value={30}>30 seconds</option>
-              <option value={45}>45 seconds</option>
+              <option value="10">10× Fast-Forward</option>
+              <option value="25">25× Fast-Forward</option>
+              <option value="50">50× Fast-Forward</option>
+              <option value="100">100× Fast-Forward (Default)</option>
+              <option value="200">200× Hyperlapse</option>
+              <option value="400">400× Express</option>
+              <option value="custom">Custom Scale (×)</option>
+              <option value="fixed">Fixed Length</option>
             </select>
           </label>
 
@@ -1117,30 +1144,105 @@ export function TripSummaryView({
           </label>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            disabled={generatingVideo}
-            onClick={() => void handleGenerateVideo()}
-            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
-          >
-            <Film className="w-4 h-4" />
-            {generatingVideo
-              ? `Rendering Video (${videoProgress}%)...`
-              : 'GENERATE VIDEO'}
-          </button>
+        {(speedPresetMode === 'custom' || speedPresetMode === 'fixed') && (
+          <div className="flex flex-wrap items-center gap-3 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
+            {speedPresetMode === 'custom' ? (
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
+                <span>Custom Fast-Forward Scale:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={videoConfig.timeScale}
+                  onChange={(e) =>
+                    setVideoConfig((c) => ({
+                      ...c,
+                      pacingMode: 'time-scale',
+                      timeScale: Math.max(1, Math.min(2000, Number(e.target.value) || 1)),
+                    }))
+                  }
+                  className="w-24 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+                />
+                <span className="font-mono text-slate-500">× real time</span>
+              </label>
+            ) : (
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
+                <span>Fixed Video Length:</span>
+                <select
+                  value={videoConfig.durationSec}
+                  onChange={(e) =>
+                    setVideoConfig((c) => ({
+                      ...c,
+                      pacingMode: 'fixed',
+                      durationSec: Number(e.target.value) as VideoExportConfig['durationSec'],
+                    }))
+                  }
+                  className="min-h-[36px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+                >
+                  <option value={12}>12 seconds</option>
+                  <option value={20}>20 seconds</option>
+                  <option value={30}>30 seconds</option>
+                  <option value={45}>45 seconds</option>
+                </select>
+              </label>
+            )}
+          </div>
+        )}
 
-          {generatedVideo && generatedVideoUrl && (
-            <button
-              type="button"
-              onClick={handleDownloadGeneratedVideo}
-              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
-            >
-              <Download className="w-4 h-4 text-emerald-600" />
-              Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
-            </button>
-          )}
-        </div>
+        {(() => {
+          const timing = computeVideoDurationSec(
+            session.totalDurationSec,
+            videoConfig,
+            mediaList.length > 0
+          );
+          const mins = Math.floor(timing.totalDurationSec / 60);
+          const secs = timing.totalDurationSec % 60;
+          const outLenLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+          return (
+            <>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Trip <strong>{formatElapsedClock(session.totalDurationSec)}</strong> → Video{' '}
+                  <strong>{outLenLabel}</strong> ({timing.routeDurationSec}s route at{' '}
+                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro)
+                </span>
+                {timing.clampedReason === 'min' && (
+                  <span className="text-slate-500">Minimum 6s route floor applied</span>
+                )}
+                {timing.clampedReason === 'max' && (
+                  <span className="text-amber-700 font-medium">
+                    Capped at 3m route length for browser encoding
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={generatingVideo}
+                  onClick={() => void handleGenerateVideo()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
+                >
+                  <Film className="w-4 h-4" />
+                  {generatingVideo
+                    ? `Rendering Video (${videoProgress}% · ${outLenLabel})...`
+                    : `GENERATE ${outLenLabel.toUpperCase()} VIDEO`}
+                </button>
+
+                {generatedVideo && generatedVideoUrl && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadGeneratedVideo}
+                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4 text-emerald-600" />
+                    Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
+                  </button>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
         {videoError && (
           <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
