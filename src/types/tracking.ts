@@ -171,6 +171,7 @@ export interface VideoExportConfig {
   includeClipAudio?: boolean;
   audioFile?: File | null;
   preferMp4: boolean;
+  maxFileSizeMb?: number | null;
 }
 
 export interface LiveTrackingSnapshot {

@@ -1220,6 +1220,68 @@ export function computeVideoDurationSec(
   };
 }
 
+export interface ComputedVideoBitrate {
+  videoBitsPerSecond: number;
+  audioBitsPerSecond: number;
+  estimatedMb: number;
+  constrainedByFloor: boolean;
+}
+
+const DEFAULT_VIDEO_BPS = 4_500_000;
+const MIN_VIDEO_BPS = 400_000;
+const DEFAULT_AUDIO_BPS = 128_000;
+
+/**
+ * Evenly downsamples an array while always preserving both the first and last entries.
+ */
+export function downsampleEvenly<T>(items: T[], maxCount: number): T[] {
+  if (items.length <= maxCount || maxCount < 2) return items;
+  const result: T[] = [];
+  const step = (items.length - 1) / (maxCount - 1);
+  for (let i = 0; i < maxCount; i++) {
+    result.push(items[Math.round(i * step)]);
+  }
+  return result;
+}
+
+/**
+ * Calculates MediaRecorder video/audio bitrates to respect an optional max file size cap (MB).
+ */
+export function computeTargetVideoBitrate(
+  durationSec: number,
+  maxFileSizeMb: number | null | undefined,
+  hasAudio: boolean
+): ComputedVideoBitrate {
+  const safeDuration = Math.max(1, durationSec);
+  if (!maxFileSizeMb || !Number.isFinite(maxFileSizeMb) || maxFileSizeMb <= 0) {
+    const audioBitsPerSecond = hasAudio ? DEFAULT_AUDIO_BPS : 0;
+    const estimatedMb = ((DEFAULT_VIDEO_BPS + audioBitsPerSecond) * safeDuration) / (8 * 1024 * 1024);
+    return {
+      videoBitsPerSecond: DEFAULT_VIDEO_BPS,
+      audioBitsPerSecond,
+      estimatedMb: Number(estimatedMb.toFixed(1)),
+      constrainedByFloor: false,
+    };
+  }
+
+  // Reserve ~10% headroom for container/VBR overhead so actual output stays under target cap
+  const totalBudgetBps = (maxFileSizeMb * 1024 * 1024 * 8 * 0.9) / safeDuration;
+  const audioBitsPerSecond = hasAudio
+    ? Math.max(64_000, Math.min(DEFAULT_AUDIO_BPS, Math.round(totalBudgetBps * 0.18)))
+    : 0;
+  const rawVideoBps = Math.floor(totalBudgetBps - audioBitsPerSecond);
+  const constrainedByFloor = rawVideoBps < MIN_VIDEO_BPS;
+  const videoBitsPerSecond = Math.max(MIN_VIDEO_BPS, Math.min(DEFAULT_VIDEO_BPS, rawVideoBps));
+  const estimatedMb = ((videoBitsPerSecond + audioBitsPerSecond) * safeDuration) / (8 * 1024 * 1024);
+
+  return {
+    videoBitsPerSecond,
+    audioBitsPerSecond,
+    estimatedMb: Number(estimatedMb.toFixed(1)),
+    constrainedByFloor,
+  };
+}
+
 /**
  * Generates an animated trip memory video directly from an IndexedDB TrackingSession,
  * its recorded GPS path, captured/imported photos & video clips, custom aspect ratio
@@ -1344,12 +1406,13 @@ export async function generateSessionMemoryVideo(
     rawPts.length > 1 ? rawPts[rawPts.length - 1].timestamp : session.endTime ?? firstPtTs;
   const ptTimeSpanMs = Math.max(0, lastPtTs - firstPtTs);
 
-  // Elevation profile samples derived strictly from recorded altitudes (no fake values)
+  // Elevation profile samples evenly downsampled across the ENTIRE trip (no truncation)
   const altPts = rawPts.filter((p) => p.altitude !== null && Number.isFinite(p.altitude));
   const hasRealElevation = altPts.length >= 2;
-  const minAltM = hasRealElevation ? Math.min(...altPts.map((p) => p.altitude as number)) : 0;
+  const elevSamples = hasRealElevation ? downsampleEvenly(altPts, 180) : [];
+  const minAltM = hasRealElevation ? Math.min(...elevSamples.map((p) => p.altitude as number)) : 0;
   const maxAltM = hasRealElevation
-    ? Math.max(...altPts.map((p) => p.altitude as number), minAltM + 10)
+    ? Math.max(...elevSamples.map((p) => p.altitude as number), minAltM + 10)
     : 100;
 
   const clipAudioVideos = config.includeClipAudio
@@ -1444,10 +1507,19 @@ export async function generateSessionMemoryVideo(
   }
 
   const mimeType = getSupportedMimeType(Boolean(finalAudioTrack), config.preferMp4);
-  const recorder = new MediaRecorder(
-    canvasStream,
-    mimeType ? {mimeType, videoBitsPerSecond: 4_500_000} : {videoBitsPerSecond: 4_500_000}
+  const bitrate = computeTargetVideoBitrate(
+    durationSec,
+    config.maxFileSizeMb,
+    Boolean(finalAudioTrack)
   );
+  const recorderOptions: MediaRecorderOptions = {
+    ...(mimeType ? {mimeType} : {}),
+    videoBitsPerSecond: bitrate.videoBitsPerSecond,
+    ...(finalAudioTrack && bitrate.audioBitsPerSecond > 0
+      ? {audioBitsPerSecond: bitrate.audioBitsPerSecond}
+      : {}),
+  };
+  const recorder = new MediaRecorder(canvasStream, recorderOptions);
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) {
@@ -1806,43 +1878,111 @@ export async function generateSessionMemoryVideo(
       ctx.fill();
       ctx.stroke();
 
-      if (hasRealElevation) {
-        const samplePts = altPts.slice(0, 120);
+      if (hasRealElevation && elevSamples.length >= 2) {
+        const elevStartTs = elevSamples[0].timestamp;
+        const elevSpanMs = Math.max(0, elevSamples[elevSamples.length - 1].timestamp - elevStartTs);
         const getXY = (i: number) => {
-          const px =
-            elevBox.x + 20 + (i / Math.max(1, samplePts.length - 1)) * (elevBox.w - 40);
-          const normY = ((samplePts[i].altitude as number) - minAltM) / (maxAltM - minAltM);
+          const timeFrac =
+            elevSpanMs > 0
+              ? (elevSamples[i].timestamp - elevStartTs) / elevSpanMs
+              : i / Math.max(1, elevSamples.length - 1);
+          const px = elevBox.x + 20 + timeFrac * (elevBox.w - 40);
+          const normY = ((elevSamples[i].altitude as number) - minAltM) / (maxAltM - minAltM);
           const py = elevBox.y + elevBox.h - 22 - normY * (elevBox.h - 48);
           return {x: px, y: py};
         };
 
+        // Determine synced elevation cursor position matching routeProgress / active timestamp
+        const targetElevTs =
+          ptTimeSpanMs > 0 ? firstPtTs + routeProgress * ptTimeSpanMs : elevStartTs;
+        let curElevIdx = 0;
+        let curElevFrac = 0;
+        if (elevSpanMs > 0) {
+          let lo = 0;
+          let hi = elevSamples.length - 1;
+          while (lo < hi - 1) {
+            const mid = (lo + hi) >> 1;
+            if (elevSamples[mid].timestamp <= targetElevTs) lo = mid;
+            else hi = mid;
+          }
+          curElevIdx = lo;
+          const dt = Math.max(1, elevSamples[lo + 1].timestamp - elevSamples[lo].timestamp);
+          curElevFrac = Math.max(0, Math.min(1, (targetElevTs - elevSamples[lo].timestamp) / dt));
+        } else {
+          const fl = routeProgress * (elevSamples.length - 1);
+          curElevIdx = Math.min(elevSamples.length - 2, Math.floor(fl));
+          curElevFrac = fl - curElevIdx;
+        }
+        const curP0 = getXY(curElevIdx);
+        const curP1 = getXY(Math.min(elevSamples.length - 1, curElevIdx + 1));
+        const cursorX = curP0.x + (curP1.x - curP0.x) * curElevFrac;
+        const cursorY = curP0.y + (curP1.y - curP0.y) * curElevFrac;
+        const curAltM =
+          (elevSamples[curElevIdx].altitude as number) +
+          ((elevSamples[Math.min(elevSamples.length - 1, curElevIdx + 1)].altitude as number) -
+            (elevSamples[curElevIdx].altitude as number)) *
+            curElevFrac;
+
+        // Subtle base fill & unlit curve across full trip
         ctx.fillStyle = palette.accentSoft;
         ctx.beginPath();
         const f0 = getXY(0);
         ctx.moveTo(f0.x, elevBox.y + elevBox.h - 22);
-        for (let i = 0; i < samplePts.length; i++) {
+        for (let i = 0; i < elevSamples.length; i++) {
           const p = getXY(i);
           ctx.lineTo(p.x, p.y);
         }
-        const fEnd = getXY(samplePts.length - 1);
+        const fEnd = getXY(elevSamples.length - 1);
         ctx.lineTo(fEnd.x, elevBox.y + elevBox.h - 22);
         ctx.closePath();
         ctx.fill();
 
-        ctx.strokeStyle = palette.accent;
-        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = palette.trailBase;
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        for (let i = 0; i < samplePts.length; i++) {
+        for (let i = 0; i < elevSamples.length; i++) {
           const p = getXY(i);
           if (i === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
         }
         ctx.stroke();
 
+        // Active glowing curve up to synced cursor
+        ctx.strokeStyle = palette.accent;
+        ctx.lineWidth = 2.75;
+        ctx.beginPath();
+        for (let i = 0; i <= curElevIdx; i++) {
+          const p = getXY(i);
+          if (i === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        }
+        ctx.lineTo(cursorX, cursorY);
+        ctx.stroke();
+
+        // Vertical guide line + synced marker dot
+        ctx.strokeStyle = palette.accentSoft;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cursorX, elevBox.y + 30);
+        ctx.lineTo(cursorX, elevBox.y + elevBox.h - 20);
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(cursorX, cursorY, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = palette.accent;
+        ctx.beginPath();
+        ctx.arc(cursorX, cursorY, 3, 0, Math.PI * 2);
+        ctx.fill();
+
         ctx.fillStyle = palette.textMuted;
         ctx.font = '600 13px monospace';
         ctx.fillText(
-          `ELEVATION GAIN +${formatElevation(session.elevationGainM, speedUnit)}`,
+          `ELEVATION GAIN +${formatElevation(session.elevationGainM, speedUnit)}  ·  NOW ${formatElevation(
+            curAltM,
+            speedUnit
+          )}`,
           elevBox.x + 20,
           elevBox.y + 24
         );

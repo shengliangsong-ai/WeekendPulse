@@ -41,6 +41,7 @@ import {
 } from '../services/syncArchiveService';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
+  computeTargetVideoBitrate,
   computeVideoDurationSec,
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
@@ -115,6 +116,7 @@ export function TripSummaryView({
     includeClipAudio: true,
     audioFile: null,
     preferMp4: true,
+    maxFileSizeMb: null,
   });
   const [speedPresetMode, setSpeedPresetMode] = useState<
     '10' | '25' | '50' | '100' | '200' | '400' | 'custom' | 'fixed'
@@ -1058,7 +1060,7 @@ export function TripSummaryView({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
           <label className="block space-y-1">
             <span className="font-semibold text-slate-700">Aspect Ratio</span>
             <select
@@ -1149,6 +1151,27 @@ export function TripSummaryView({
               <option value={2}>2s per finale slide</option>
               <option value={3}>3s per finale slide</option>
               <option value={4}>4s per finale slide</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="font-semibold text-slate-700">Max File Size</span>
+            <select
+              value={videoConfig.maxFileSizeMb ?? 'auto'}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setVideoConfig((c) => ({
+                  ...c,
+                  maxFileSizeMb: raw === 'auto' ? null : Number(raw),
+                }));
+              }}
+              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
+            >
+              <option value="auto">Auto (Best Quality)</option>
+              <option value="10">10 MB (Compact)</option>
+              <option value="25">25 MB (Balanced)</option>
+              <option value="50">50 MB (High Quality)</option>
+              <option value="100">100 MB (Max Detail)</option>
             </select>
           </label>
         </div>
@@ -1263,6 +1286,16 @@ export function TripSummaryView({
             videoConfig,
             mediaList.length > 0
           );
+          const videoClipCount = mediaList.filter((m) => m.mediaType === 'video').length;
+          const hasAnyAudio =
+            videoConfig.includeSoundtrack ||
+            Boolean(videoConfig.audioFile) ||
+            Boolean(videoConfig.includeClipAudio && videoClipCount > 0);
+          const bitrate = computeTargetVideoBitrate(
+            timing.totalDurationSec,
+            videoConfig.maxFileSizeMb,
+            hasAnyAudio
+          );
           const mins = Math.floor(timing.totalDurationSec / 60);
           const secs = timing.totalDurationSec % 60;
           const outLenLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
@@ -1272,17 +1305,30 @@ export function TripSummaryView({
                 <span>
                   Trip <strong>{formatElapsedClock(session.totalDurationSec)}</strong> → Video{' '}
                   <strong>{outLenLabel}</strong> ({timing.routeDurationSec}s route at{' '}
-                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro)
+                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro) · Est.{' '}
+                  <strong>~{bitrate.estimatedMb} MB</strong> (
+                  {(bitrate.videoBitsPerSecond / 1_000_000).toFixed(1)} Mbps)
                 </span>
-                {timing.clampedReason === 'min' && (
+                {bitrate.constrainedByFloor && (
+                  <span className="text-amber-700 font-medium">
+                    Raise speed scale for a smaller file at good quality
+                  </span>
+                )}
+                {!bitrate.constrainedByFloor && timing.clampedReason === 'min' && (
                   <span className="text-slate-500">Minimum 6s route floor applied</span>
                 )}
-                {timing.clampedReason === 'max' && (
+                {!bitrate.constrainedByFloor && timing.clampedReason === 'max' && (
                   <span className="text-amber-700 font-medium">
                     Capped at 3m route length for browser encoding
                   </span>
                 )}
               </div>
+
+              {videoClipCount > 12 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                  This trip has {videoClipCount} video clips. Rendering preloads them into browser memory, so longer exports may run slower on mobile devices.
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-3">
                 <button
