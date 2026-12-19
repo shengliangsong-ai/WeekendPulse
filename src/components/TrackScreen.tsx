@@ -1099,9 +1099,28 @@ export function TrackScreen({
                           </div>
                         </div>
 
+                        {/* Compact live trip stats readout inside full-screen viewfinder */}
+                        {cameraFullscreen && hasActiveOrPaused && (
+                          <div className="pointer-events-none absolute top-[max(3.6rem,calc(env(safe-area-inset-top)+2.95rem))] inset-x-4 flex justify-center">
+                            <div className="inline-flex items-center gap-3 rounded-full bg-black/55 backdrop-blur-xs border border-white/15 px-3.5 py-1 text-[11px] font-mono font-semibold tabular-nums text-white shadow">
+                              <span>{formatElapsedClock(snapshot.elapsedSec)}</span>
+                              <span className="text-white/40">·</span>
+                              <span>
+                                {formatDistance(snapshot.totalDistanceM, speedUnit)}{' '}
+                                {distanceUnitLabel(speedUnit)}
+                              </span>
+                              <span className="text-white/40">·</span>
+                              <span>
+                                {formatSpeed(snapshot.currentSpeedMps, speedUnit)}{' '}
+                                {speedUnitLabel(speedUnit)}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
                         {/* Status / error toast inside full-screen viewfinder */}
                         {cameraFullscreen && (cameraError || cameraNotice) && (
-                          <div className="pointer-events-none absolute top-[max(4rem,calc(env(safe-area-inset-top)+3.25rem))] inset-x-4 flex justify-center">
+                          <div className="pointer-events-none absolute top-[max(5.75rem,calc(env(safe-area-inset-top)+5.1rem))] inset-x-4 flex justify-center">
                             {cameraError ? (
                               <div className="rounded-xl bg-rose-600/95 px-3.5 py-2 text-xs font-semibold text-white shadow-lg max-w-sm text-center">
                                 {cameraError}

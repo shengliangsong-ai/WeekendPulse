@@ -27,6 +27,7 @@ export interface StoredRideVideo {
   createdAt: string;
   durationSec: number;
   isMp4?: boolean;
+  sizeBytes?: number;
 }
 
 interface MetaRecord<T = unknown> {
@@ -371,7 +372,68 @@ export const idbCache = {
   },
 
   // === Saved Generated Recap Videos ===
-  saveVideo: (video: StoredRideVideo) => putOne('videos', video),
+  saveVideo: (video: StoredRideVideo) =>
+    putOne('videos', {
+      ...video,
+      sizeBytes: video.sizeBytes ?? video.blob.size,
+    }),
   getVideo: (eventId: string) => getOne<StoredRideVideo>('videos', eventId),
   deleteVideo: (eventId: string) => deleteOne('videos', eventId),
+  getVideoKeys: async (): Promise<string[]> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('videos', 'readonly');
+      const store = tx.objectStore('videos');
+      const req = store.getAllKeys();
+      req.onsuccess = () =>
+        resolve(((req.result as IDBValidKey[]) ?? []).map((k) => String(k)));
+      req.onerror = () => reject(req.error);
+    });
+  },
+  getVideoSizesMap: async (): Promise<Map<string, number>> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const out = new Map<string, number>();
+      const tx = db.transaction('videos', 'readonly');
+      const store = tx.objectStore('videos');
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(out);
+          return;
+        }
+        const rec = cursor.value as StoredRideVideo;
+        out.set(String(cursor.key), rec.sizeBytes ?? rec.blob?.size ?? 0);
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  getMediaStatsByTrip: async (): Promise<
+    Map<string, {photos: number; clips: number; bytes: number}>
+  > => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const out = new Map<string, {photos: number; clips: number; bytes: number}>();
+      const tx = db.transaction('media', 'readonly');
+      const store = tx.objectStore('media');
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve(out);
+          return;
+        }
+        const m = cursor.value as MediaRecord;
+        const cur = out.get(m.trackingId) ?? {photos: 0, clips: 0, bytes: 0};
+        if (m.mediaType === 'video') cur.clips += 1;
+        else cur.photos += 1;
+        cur.bytes += m.blob?.size ?? 0;
+        out.set(m.trackingId, cur);
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  },
 };

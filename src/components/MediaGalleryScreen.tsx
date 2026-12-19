@@ -1,5 +1,19 @@
-import {Camera, Check, Download, Edit3, Filter, FolderPlus, MapPin, Trash2, Video, X} from 'lucide-react';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {
+  Camera,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Edit3,
+  Filter,
+  FolderPlus,
+  MapPin,
+  Search,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {idbCache} from '../services/indexedDb';
 import {
   downloadMediaRecord,
@@ -13,6 +27,9 @@ export function MediaGalleryScreen() {
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [tripFilter, setTripFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'photo' | 'video'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'largest'>('newest');
+  const [importNotice, setImportNotice] = useState<{kind: 'ok' | 'err'; text: string} | null>(null);
   const [objectUrls, setObjectUrls] = useState<Record<string, string>>({});
   const [activePreview, setActivePreview] = useState<MediaRecord | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -33,24 +50,84 @@ export function MediaGalleryScreen() {
     void loadAll();
   }, [loadAll]);
 
+  const sessionMap = useMemo(
+    () => new Map(sessions.map((s) => [s.id, s.title])),
+    [sessions]
+  );
+
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return media
+      .filter((m) => {
+        if (tripFilter !== 'all' && m.trackingId !== tripFilter) return false;
+        if (typeFilter !== 'all' && m.mediaType !== typeFilter) return false;
+        if (q) {
+          const tripTitle = (sessionMap.get(m.trackingId) ?? '').toLowerCase();
+          const caption = (m.caption ?? '').toLowerCase();
+          if (!tripTitle.includes(q) && !caption.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'oldest') return a.timestamp - b.timestamp;
+        if (sortBy === 'largest') return b.blob.size - a.blob.size;
+        return b.timestamp - a.timestamp;
+      });
+  }, [media, tripFilter, typeFilter, searchQuery, sortBy, sessionMap]);
+
+  // Only allocate ObjectURLs for currently filtered media items (plus active preview)
   useEffect(() => {
+    const items = [...filtered];
+    if (activePreview && !items.some((m) => m.id === activePreview.id)) {
+      items.push(activePreview);
+    }
     const map: Record<string, string> = {};
-    for (const item of media) {
+    for (const item of items) {
       map[item.id] = URL.createObjectURL(item.blob);
     }
     setObjectUrls(map);
     return () => {
       Object.values(map).forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [media]);
+  }, [filtered, activePreview]);
 
-  const sessionMap = new Map(sessions.map((s) => [s.id, s.title]));
+  const activeIndex = activePreview
+    ? filtered.findIndex((m) => m.id === activePreview.id)
+    : -1;
 
-  const filtered = media.filter((m) => {
-    if (tripFilter !== 'all' && m.trackingId !== tripFilter) return false;
-    if (typeFilter !== 'all' && m.mediaType !== typeFilter) return false;
-    return true;
-  });
+  const stepPreview = useCallback(
+    (delta: number) => {
+      if (filtered.length === 0 || activeIndex < 0) return;
+      const nextIdx = (activeIndex + delta + filtered.length) % filtered.length;
+      const nextItem = filtered[nextIdx];
+      setActivePreview(nextItem);
+      setDraftCaption(nextItem.caption ?? '');
+      setEditingCaption(false);
+      setConfirmDeleteId(null);
+    },
+    [filtered, activeIndex]
+  );
+
+  // Keyboard shortcuts inside preview modal (Esc to close, Left/Right to browse)
+  useEffect(() => {
+    if (!activePreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (editingCaption) {
+          setEditingCaption(false);
+        } else {
+          setActivePreview(null);
+          setConfirmDeleteId(null);
+        }
+      } else if (!editingCaption && e.key === 'ArrowRight') {
+        stepPreview(1);
+      } else if (!editingCaption && e.key === 'ArrowLeft') {
+        stepPreview(-1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activePreview, editingCaption, stepPreview]);
 
   const handleDelete = async (id: string) => {
     await idbCache.deleteMediaRecord(id);
@@ -78,15 +155,31 @@ export function MediaGalleryScreen() {
     if (!files || files.length === 0) return;
     const targetSessionId =
       tripFilter !== 'all' ? tripFilter : sessions[0]?.id;
-    if (!targetSessionId) return;
+    if (!targetSessionId) {
+      setImportNotice({kind: 'err', text: 'Create or record a trip before importing media.'});
+      return;
+    }
     const targetSession = sessions.find((s) => s.id === targetSessionId);
-    await importExternalMediaFiles({
-      files: Array.from(files),
-      trackingId: targetSessionId,
-      fallbackLat: targetSession?.startCoordinates?.latitude ?? null,
-      fallbackLng: targetSession?.startCoordinates?.longitude ?? null,
-    });
-    await loadAll();
+    setImportNotice(null);
+    try {
+      const imported = await importExternalMediaFiles({
+        files: Array.from(files),
+        trackingId: targetSessionId,
+        fallbackLat: targetSession?.startCoordinates?.latitude ?? null,
+        fallbackLng: targetSession?.startCoordinates?.longitude ?? null,
+      });
+      await loadAll();
+      setImportNotice({
+        kind: 'ok',
+        text: `Imported ${imported.length} file${imported.length === 1 ? '' : 's'} into "${targetSession?.title ?? 'trip'}".`,
+      });
+      window.setTimeout(() => setImportNotice(null), 4000);
+    } catch (err) {
+      setImportNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Could not import selected media files.',
+      });
+    }
   };
 
   return (
@@ -126,9 +219,19 @@ export function MediaGalleryScreen() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-          <div className="inline-flex items-center gap-1.5 text-slate-500 mr-1">
+          <div className="relative flex-1 min-w-[180px]">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search captions or trip names..."
+              className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 pl-8 pr-3 text-slate-900 focus:bg-white focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="inline-flex items-center gap-1.5 text-slate-500 mr-0.5">
             <Filter className="w-3.5 h-3.5" />
-            Filter:
           </div>
 
           <select
@@ -155,7 +258,30 @@ export function MediaGalleryScreen() {
             <option value="photo">Photos Only</option>
             <option value="video">Videos Only</option>
           </select>
+
+          <select
+            aria-label="Sort media"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'newest' | 'oldest' | 'largest')}
+            className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-800"
+          >
+            <option value="newest">Sort: Newest</option>
+            <option value="oldest">Sort: Oldest</option>
+            <option value="largest">Sort: Largest File</option>
+          </select>
         </div>
+
+        {importNotice && (
+          <p
+            className={`mt-3 rounded-lg border px-3 py-2 text-xs font-medium ${
+              importNotice.kind === 'ok'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : 'border-rose-200 bg-rose-50 text-rose-900'
+            }`}
+          >
+            {importNotice.text}
+          </p>
+        )}
       </section>
 
       {filtered.length === 0 ? (
@@ -345,21 +471,43 @@ export function MediaGalleryScreen() {
               </div>
             </div>
 
-            {activePreview.mediaType === 'video' ? (
-              <video
-                src={objectUrls[activePreview.id]}
-                controls
-                playsInline
-                autoPlay
-                className="w-full max-h-[65vh] rounded-xl bg-black"
-              />
-            ) : (
-              <img
-                src={objectUrls[activePreview.id]}
-                alt={activePreview.caption || 'Trip capture'}
-                className="w-full max-h-[65vh] object-contain rounded-xl bg-slate-100"
-              />
-            )}
+            <div className="relative">
+              {activePreview.mediaType === 'video' ? (
+                <video
+                  src={objectUrls[activePreview.id]}
+                  controls
+                  playsInline
+                  autoPlay
+                  className="w-full max-h-[65vh] rounded-xl bg-black"
+                />
+              ) : (
+                <img
+                  src={objectUrls[activePreview.id]}
+                  alt={activePreview.caption || 'Trip capture'}
+                  className="w-full max-h-[65vh] object-contain rounded-xl bg-slate-100"
+                />
+              )}
+              {filtered.length > 1 && activeIndex >= 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => stepPreview(-1)}
+                    aria-label="Previous media item"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 border border-slate-200 text-slate-900 shadow flex items-center justify-center hover:bg-white"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepPreview(1)}
+                    aria-label="Next media item"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 border border-slate-200 text-slate-900 shadow flex items-center justify-center hover:bg-white"
+                  >
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+            </div>
 
             {/* Caption editor */}
             <div className="pt-1 border-t border-slate-100 flex items-center gap-2 text-xs">

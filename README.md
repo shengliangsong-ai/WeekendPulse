@@ -24,7 +24,7 @@
 - **Portable Exports & Imports:** Export or import verified **ZIP** archives, import **GPX** files, and download individual **JSON**, **GPX**, or printable **PDF** trip summaries.
 
 ### 3. Media Gallery, Video Studio, Showcase & YouTube
-- **Media Gallery (`Media` Tab):** Browse saved photos and clips with MIME-aware download, file size badges, inline caption editing (saved to IndexedDB), and delete confirmation.
+- **Media Gallery (`Media` Tab):** Browse saved photos and clips with caption/trip search, sorting (newest, oldest, largest file), MIME-aware download, file size badges, inline caption editing, keyboard preview navigation (`Esc` / arrows), and delete confirmation.
 - **Trip Video Studio (`Trips` → select trip):**
   - **Fast-Forward Pacing:** Default **100×** time scale (presets `10×`–`400×`, custom scale, or fixed length `12s`–`45s`), clamping route playback between 6s and 180s for reliable browser encoding.
   - **Full-Trip Elevation & Route Coloring:** Evenly downsamples the entire trip's elevation profile (start to finish) with a live cursor readout, and optionally color-codes the route line by **Speed** (`Slow → Fast`) or **Elevation** (`Low → Peak`) over cached offline map features.
@@ -67,7 +67,7 @@ npm start      # Runs production server
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/api/health` | `GET` | Health check (`{ ok: true, app: 'weekend-pulse' }`). |
+| `/api/health` | `GET` | Health check returning `{ ok: true, app: 'weekend-pulse', version }` for Home Screen update checks. |
 | `/api/elevation` | `GET` | Cached Google Elevation API proxy (`?lat=&lng=` or `?diagnostic=1`). |
 | `/api/sync-relay` | `POST` | Single-request verified ZIP upload (≤ 60 MB) returning a 6-digit code (30-min TTL). |
 | `/api/sync-relay/init` | `POST` | Initializes a chunked relay upload session (up to 250 MB total). |
@@ -93,9 +93,9 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │   │   ├── TripsScreen.tsx            # Trip history, 6-digit relay send/receive, QR code, ZIP/GPX sync
 │   │   ├── TripSummaryView.tsx        # Trip studio: map, charts, media filter, video studio & YouTube upload
 │   │   ├── TripShowcaseView.tsx       # Dynamic editorial trip template with video hero & moment timeline
-│   │   ├── MediaGalleryScreen.tsx     # Saved photos/clips gallery with download, size badges & captions
-│   │   ├── SettingsScreen.tsx         # Units, elevation/geocode toggles, offline map packs & storage info
-│   │   ├── OfflineTrailMap.tsx        # Interactive offline vector map & GPS track renderer
+│   │   ├── MediaGalleryScreen.tsx     # Saved photos/clips gallery with search, sort, captions & keyboard preview
+│   │   ├── SettingsScreen.tsx         # Units, sensors, offline packs, per-trip storage breakdown & version updates
+│   │   ├── OfflineTrailMap.tsx        # Offline vector & Google Map renderer with Route/Speed/Elev coloring
 │   │   ├── ElevationProfileChart.tsx  # Interactive elevation chart synced with map hover
 │   │   ├── SpeedProfileChart.tsx      # Interactive speed chart synced with map hover
 │   │   └── PWAInstallButton.tsx       # Home Screen install prompt & offline helper
@@ -108,11 +108,13 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │       ├── elevationService.ts        # Multi-source elevation lookup & backfill
 │       ├── geocodingService.ts        # Optional reverse geocoding for start/end addresses
 │       ├── exifGps.ts                 # EXIF GPS extraction for imported photos
-│       ├── syncArchiveService.ts      # SHA-256 ZIP export/import, GPX import/export & chunked relay client
-│       ├── tripPdfService.ts          # Printable PDF summary generator
+│       ├── syncArchiveService.ts      # SHA-256 ZIP export/import (incl. recap video), GPX & chunked relay client
+│       ├── pwaUpdate.ts               # Build version metadata, /api/health update check & safe cache reload
+│       ├── tripHtmlExport.ts          # Standalone offline HTML showcase exporter
+│       ├── tripPdfService.ts          # Printable PDF summary generator (incl. Trip Notes)
 │       ├── videoGenerator.ts          # Canvas + MediaRecorder video renderer, size cap & YouTube chapters
 │       ├── wearableBluetooth.ts       # Optional Web Bluetooth heart rate monitor client
-│       └── youtubeAuth.ts             # In-memory Google OAuth, resumable upload, cancel & error parsing
+│       └── youtubeAuth.ts             # In-memory Google OAuth, resumable upload, cancel & thumbnail resize
 ├── .env.example
 └── metadata.json
 ```

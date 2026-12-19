@@ -5,6 +5,7 @@ import App from './App.tsx';
 import './index.css';
 
 import {
+  checkForAppUpdate,
   markPwaUpdateAvailable,
   setPwaRegistration,
   setPwaUpdateHandler,
@@ -19,15 +20,14 @@ const updateSW = registerSW({
   },
   onRegisteredSW(_swUrl, reg) {
     setPwaRegistration(reg);
-    if (!reg) return;
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void reg.update().catch(() => {});
+        void checkForAppUpdate();
       }
     });
     window.setInterval(() => {
       if (navigator.onLine) {
-        void reg.update().catch(() => {});
+        void checkForAppUpdate();
       }
     }, 60 * 60 * 1000);
   },

@@ -15,6 +15,30 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const SYNC_RELAY_DIR = path.resolve(DATA_DIR, 'sync-relay');
 
+let APP_VERSION = '1.0.0';
+let APP_BUILD_TIME: string | null = null;
+try {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
+  ) as {version?: string};
+  if (pkg.version) APP_VERSION = pkg.version;
+} catch {
+  // Keep fallback version
+}
+try {
+  const metaPath = path.resolve(__dirname, 'dist', 'build-meta.json');
+  if (fs.existsSync(metaPath)) {
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+      version?: string;
+      buildTime?: string;
+    };
+    if (meta.version) APP_VERSION = meta.version;
+    if (meta.buildTime) APP_BUILD_TIME = meta.buildTime;
+  }
+} catch {
+  // Ignore missing build-meta.json in dev
+}
+
 const RELAY_TTL_MS = 30 * 60 * 1000;
 const MAX_RELAY_SLOTS = 15;
 const MAX_RELAY_SINGLE_LIMIT = '60mb';
@@ -110,7 +134,13 @@ async function startServer() {
   app.use(express.json({limit: '2mb'}));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ok: true, app: 'weekend-pulse'});
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      app: 'weekend-pulse',
+      version: APP_VERSION,
+      buildTime: APP_BUILD_TIME,
+    });
   });
 
   // Cached Google Elevation API proxy & diagnostic endpoint

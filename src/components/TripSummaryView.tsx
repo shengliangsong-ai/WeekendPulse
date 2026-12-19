@@ -32,6 +32,7 @@ import {
   formatElapsedClock,
   formatElevation,
   formatSpeed,
+  haversineMeters,
   speedUnitLabel,
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
@@ -260,38 +261,54 @@ export function TripSummaryView({
   const elevationSamples: ElevationSample[] = useMemo(() => {
     if (points.length < 2) return [];
     const totalM = Math.max(1, session?.totalDistanceM ?? 1);
-    const out: ElevationSample[] = [];
+    const raw: Array<{
+      pt: GpsPointRecord;
+      distM: number;
+      altM: number;
+    }> = [];
     let accDistM = 0;
     for (let i = 0; i < points.length; i++) {
       const pt = points[i];
       if (i > 0) {
         const prev = points[i - 1];
-        const dx = Math.hypot(
-          (pt.latitude - prev.latitude) * 111_111,
-          (pt.longitude - prev.longitude) * 88_000
+        accDistM += haversineMeters(
+          prev.latitude,
+          prev.longitude,
+          pt.latitude,
+          pt.longitude
         );
-        accDistM += dx;
       }
       if (pt.altitude !== null && Number.isFinite(pt.altitude)) {
-        const distMi =
-          speedUnit === 'mph'
-            ? Number(((accDistM / 1609.344) || (i / (points.length - 1)) * (totalM / 1609.344)).toFixed(2))
-            : Number(((accDistM / 1000) || (i / (points.length - 1)) * (totalM / 1000)).toFixed(2));
-        const elevDisplay =
-          speedUnit === 'mph'
-            ? Math.round(pt.altitude * 3.28084)
-            : Math.round(pt.altitude);
-        out.push({
-          distanceMi: distMi,
-          elevationFt: elevDisplay,
-          lat: pt.latitude,
-          lng: pt.longitude,
-          gradePct: 0,
-          ...(pt.heartRateBpm != null ? {heartRateBpm: pt.heartRateBpm} : {}),
-        });
+        raw.push({pt, distM: accDistM, altM: pt.altitude});
       }
     }
-    return out;
+    return raw.map((item, idx) => {
+      const {pt, distM, altM} = item;
+      const prevIdx = Math.max(0, idx - 2);
+      const nextIdx = Math.min(raw.length - 1, idx + 2);
+      let gradePct = 0;
+      if (nextIdx > prevIdx) {
+        const runM = raw[nextIdx].distM - raw[prevIdx].distM;
+        const riseM = raw[nextIdx].altM - raw[prevIdx].altM;
+        if (runM >= 10) {
+          gradePct = Math.max(-35, Math.min(35, Number(((riseM / runM) * 100).toFixed(1))));
+        }
+      }
+      const distMi =
+        speedUnit === 'mph'
+          ? Number(((distM / 1609.344) || (idx / Math.max(1, raw.length - 1)) * (totalM / 1609.344)).toFixed(2))
+          : Number(((distM / 1000) || (idx / Math.max(1, raw.length - 1)) * (totalM / 1000)).toFixed(2));
+      const elevDisplay =
+        speedUnit === 'mph' ? Math.round(altM * 3.28084) : Math.round(altM);
+      return {
+        distanceMi: distMi,
+        elevationFt: elevDisplay,
+        lat: pt.latitude,
+        lng: pt.longitude,
+        gradePct,
+        ...(pt.heartRateBpm != null ? {heartRateBpm: pt.heartRateBpm} : {}),
+      };
+    });
   }, [points, session?.totalDistanceM, speedUnit]);
 
   const speedSamples: SpeedSample[] = useMemo(() => {
@@ -302,9 +319,11 @@ export function TripSummaryView({
       const pt = points[i];
       if (i > 0) {
         const prev = points[i - 1];
-        accDistM += Math.hypot(
-          (pt.latitude - prev.latitude) * 111_111,
-          (pt.longitude - prev.longitude) * 88_000
+        accDistM += haversineMeters(
+          prev.latitude,
+          prev.longitude,
+          pt.latitude,
+          pt.longitude
         );
       }
       out.push({

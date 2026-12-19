@@ -47,6 +47,18 @@ interface SettingsScreenProps {
 export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [mapAssets, setMapAssets] = useState<MapAssetRecord[]>([]);
   const [quota, setQuota] = useState<StorageQuotaInfo | null>(null);
+  const [tripStorage, setTripStorage] = useState<
+    Array<{
+      id: string;
+      title: string;
+      photoCount: number;
+      clipCount: number;
+      mediaBytes: number;
+      recapBytes: number;
+      totalBytes: number;
+    }>
+  >([]);
+  const [confirmClearTripId, setConfirmClearTripId] = useState<string | null>(null);
   const [diag, setDiag] = useState<ElevationDiagnosticReport | null>(null);
   const [runningDiag, setRunningDiag] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -60,12 +72,30 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
-    const [assets, q] = await Promise.all([
+    const [assets, q, sessions, mediaByTrip, videoSizes] = await Promise.all([
       idbCache.getAllMapAssets(),
       idbCache.getStorageQuota(),
+      idbCache.getAllTrackingSessions(),
+      idbCache.getMediaStatsByTrip().catch(() => new Map()),
+      idbCache.getVideoSizesMap().catch(() => new Map()),
     ]);
     setMapAssets(assets);
     setQuota(q);
+
+    const rows = sessions.map((s) => {
+      const stats = mediaByTrip.get(s.id) ?? {photos: 0, clips: 0, bytes: 0};
+      const recapBytes = videoSizes.get(s.id) ?? 0;
+      return {
+        id: s.id,
+        title: s.title,
+        photoCount: stats.photos,
+        clipCount: stats.clips,
+        mediaBytes: stats.bytes,
+        recapBytes,
+        totalBytes: stats.bytes + recapBytes,
+      };
+    });
+    setTripStorage(rows.sort((a, b) => b.totalBytes - a.totalBytes));
   }, []);
 
   useEffect(() => {
@@ -171,16 +201,36 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     setNotice('All saved trips, GPS tracks, and media have been cleared.');
   };
 
+  const handleClearTripVideos = async (tripId: string) => {
+    const media = await idbCache.getMediaForSession(tripId);
+    for (const m of media) {
+      if (m.mediaType === 'video') {
+        await idbCache.deleteMediaRecord(m.id);
+      }
+    }
+    await idbCache.deleteVideo(tripId).catch(() => {});
+    setConfirmClearTripId(null);
+    await refreshSystemState();
+    setNotice('Cleared video clips and saved recap video for that trip.');
+    window.setTimeout(() => setNotice(null), 3500);
+  };
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     setUpdateMessage(null);
     try {
       const result = await checkForAppUpdate();
-      if (result === 'update-found') {
-        setUpdateMessage('A newer version is ready — tap Reload Latest Version to apply it.');
-      } else if (result === 'offline') {
+      if (result.status === 'update-found') {
+        setUpdateMessage(
+          result.remoteVersion && result.remoteVersion !== APP_VERSION
+            ? `Version v${result.remoteVersion} is available (currently on v${APP_VERSION}) — tap Reload Latest Version to apply it.`
+            : result.remoteBuildTime
+              ? `A newer build of v${APP_VERSION} is available — tap Reload Latest Version to apply it.`
+              : 'A newer version is ready — tap Reload Latest Version to apply it.'
+        );
+      } else if (result.status === 'offline') {
         setUpdateMessage('You are offline. Reconnect to check for app updates.');
-      } else if (result === 'unsupported') {
+      } else if (result.status === 'unsupported') {
         setUpdateMessage('Tap Reload Latest Version to pull the newest files from the server.');
       } else {
         setUpdateMessage(`You are up to date on v${APP_VERSION}.`);
@@ -474,6 +524,63 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
           </div>
         ) : (
           <p className="text-xs text-slate-500">Checking browser storage quota...</p>
+        )}
+
+        {tripStorage.some((r) => r.totalBytes > 0) && (
+          <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 text-xs overflow-hidden">
+            {tripStorage
+              .filter((r) => r.totalBytes > 0)
+              .slice(0, 8)
+              .map((row) => (
+                <div
+                  key={row.id}
+                  className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-900 truncate">{row.title}</div>
+                    <div className="text-[11px] font-mono text-slate-500">
+                      {row.photoCount} photo{row.photoCount === 1 ? '' : 's'} · {row.clipCount} clip
+                      {row.clipCount === 1 ? '' : 's'}
+                      {row.recapBytes > 0
+                        ? ` · recap ${(row.recapBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono font-semibold text-slate-700">
+                      {(row.totalBytes / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                    {(row.clipCount > 0 || row.recapBytes > 0) &&
+                      (confirmClearTripId === row.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleClearTripVideos(row.id)}
+                            className="px-2 py-1 rounded bg-rose-600 text-white text-[11px] font-semibold"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearTripId(null)}
+                            className="px-1.5 py-1 rounded text-[11px] text-slate-600"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearTripId(row.id)}
+                          className="text-[11px] font-semibold text-rose-700 hover:underline"
+                        >
+                          Clear videos
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              ))}
+          </div>
         )}
 
         <div className="flex flex-wrap items-center gap-3 pt-2">
