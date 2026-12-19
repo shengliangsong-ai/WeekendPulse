@@ -416,6 +416,7 @@ export default function App() {
           {activeTab === 'live' && (
             <LiveRoomScreen
               snapshot={liveRoomSnap}
+              speedUnit={prefs.unit}
               initialRoomCode={initialRoomCode}
               onConsumeRoomCode={() => setInitialRoomCode(null)}
             />

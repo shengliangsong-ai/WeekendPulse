@@ -768,6 +768,37 @@ class LiveRoomClient {
       if (this.snapshot.connectionStatus === 'connected') {
         this.send({type: 'location:clear'});
       }
+      return;
+    }
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.geolocation &&
+      typeof navigator.geolocation.getCurrentPosition === 'function'
+    ) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (
+            !this.snapshot.shareLocationEnabled ||
+            this.snapshot.connectionStatus !== 'connected'
+          ) {
+            return;
+          }
+          this.syncLocation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            pos.coords.accuracy
+          );
+        },
+        (err) => {
+          if (!this.snapshot.shareLocationEnabled) return;
+          if (err && err.code === 1) {
+            this.setError(
+              'Location permission denied. Allow location access in your browser to share a live pin.'
+            );
+          }
+        },
+        {enableHighAccuracy: true, timeout: 10_000, maximumAge: 10_000}
+      );
     }
   }
 

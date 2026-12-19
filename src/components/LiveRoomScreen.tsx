@@ -22,11 +22,18 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  distanceUnitLabel,
+  formatDistance,
+  haversineMeters,
+} from '../services/gpsFilter';
 import {liveRoomClient} from '../services/liveRoomClient';
 import type {LiveRoomStateSnapshot} from '../types/liveRoom';
+import type {SpeedUnit} from '../types/tracking';
 
 interface LiveRoomScreenProps {
   snapshot: LiveRoomStateSnapshot;
+  speedUnit?: SpeedUnit;
   initialRoomCode?: string | null;
   onConsumeRoomCode?: () => void;
 }
@@ -189,6 +196,7 @@ function VideoTile({
 
 export function LiveRoomScreen({
   snapshot,
+  speedUnit = 'mph',
   initialRoomCode = null,
   onConsumeRoomCode,
 }: LiveRoomScreenProps) {
@@ -226,11 +234,23 @@ export function LiveRoomScreen({
     chatEndRef.current?.scrollIntoView({behavior: 'smooth', block: 'end'});
   }, [snapshot.messages.length]);
 
+  const hasSharedLocations = useMemo(
+    () => snapshot.peers.some((p) => Boolean(p.location)),
+    [snapshot.peers]
+  );
+
   useEffect(() => {
     if (!snapshot.activeSpeakerId || !snapshot.speakerStartedAt) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
   }, [snapshot.activeSpeakerId, snapshot.speakerStartedAt]);
+
+  useEffect(() => {
+    if (!hasSharedLocations) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(id);
+  }, [hasSharedLocations]);
 
   useEffect(() => {
     if (
@@ -878,6 +898,8 @@ export function LiveRoomScreen({
           {/* Optional Live Group Location Map (off by default) */}
           {(() => {
             const locatedPeers = snapshot.peers.filter((p) => Boolean(p.location));
+            const selfPeer =
+              locatedPeers.find((p) => p.id === snapshot.selfPeerId) ?? null;
             const lats = locatedPeers.map((p) => p.location!.lat);
             const lngs = locatedPeers.map((p) => p.location!.lng);
             const minLat = lats.length ? Math.min(...lats) : 0;
@@ -914,10 +936,22 @@ export function LiveRoomScreen({
 
                 {locatedPeers.length === 0 ? (
                   <p className="text-xs text-slate-500">
-                    Off by default for privacy. When someone actively recording turns on <strong>Share My Location</strong>, their live pin updates here every ~10 seconds (zero Maps API quota used).
+                    {snapshot.shareLocationEnabled ? (
+                      'Waiting for GPS fix — also updates automatically while recording.'
+                    ) : (
+                      <>
+                        Off by default for privacy. When someone turns on{' '}
+                        <strong>Share My Location</strong>, their live pin drops right away and updates automatically while tracking (zero Maps API quota used).
+                      </>
+                    )}
                   </p>
                 ) : (
                   <div className="space-y-2.5">
+                    {snapshot.shareLocationEnabled && !selfPeer && (
+                      <p className="text-[11px] text-emerald-700 font-medium">
+                        Waiting for your GPS fix — also updates automatically while recording.
+                      </p>
+                    )}
                     <svg
                       viewBox="0 0 360 160"
                       className="w-full h-40 rounded-xl border border-slate-200 bg-slate-50"
@@ -961,6 +995,17 @@ export function LiveRoomScreen({
                       {locatedPeers.map((p) => {
                         const loc = p.location!;
                         const ageSec = Math.max(0, Math.round((nowMs - loc.updatedAt) / 1000));
+                        const ageLabel =
+                          ageSec < 60 ? `${ageSec}s ago` : `${Math.round(ageSec / 60)}m ago`;
+                        const distanceFromSelf =
+                          selfPeer?.location && p.id !== selfPeer.id
+                            ? haversineMeters(
+                                selfPeer.location.lat,
+                                selfPeer.location.lng,
+                                loc.lat,
+                                loc.lng
+                              )
+                            : null;
                         return (
                           <span
                             key={p.id}
@@ -972,7 +1017,10 @@ export function LiveRoomScreen({
                             />
                             <span className="font-sans font-semibold">{p.name}</span>
                             <span className="text-slate-400">
-                              {loc.lat.toFixed(4)}, {loc.lng.toFixed(4)} · {ageSec}s ago
+                              {distanceFromSelf !== null
+                                ? `${formatDistance(distanceFromSelf, speedUnit)} ${distanceUnitLabel(speedUnit)} away · `
+                                : `${loc.lat.toFixed(4)}, ${loc.lng.toFixed(4)} · `}
+                              {ageLabel}
                             </span>
                           </span>
                         );
