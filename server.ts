@@ -913,11 +913,72 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
     return n;
   };
 
+  const haversineMeters = (
+    lat1: number,
+    lng1: number,
+    lat2: number,
+    lng2: number
+  ): number => {
+    const R = 6_371_000;
+    const toRad = (d: number) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  };
+
+  const pushSafetyBreadcrumb = (
+    room: SafetyRoomRecord,
+    crumb: {lat: number; lng: number; accuracyM?: number; timestamp: number}
+  ): void => {
+    room.state.latestLocation = crumb;
+    const prev = room.state.breadcrumbs[room.state.breadcrumbs.length - 1];
+    if (
+      !prev ||
+      crumb.timestamp - prev.timestamp >= 20_000 ||
+      haversineMeters(prev.lat, prev.lng, crumb.lat, crumb.lng) >= 5
+    ) {
+      room.state.breadcrumbs.push(crumb);
+      if (room.state.breadcrumbs.length > MAX_SAFETY_BREADCRUMBS) {
+        room.state.breadcrumbs.splice(
+          0,
+          room.state.breadcrumbs.length - MAX_SAFETY_BREADCRUMBS
+        );
+      }
+    }
+  };
+
+  const serializeSafetyState = (
+    room: SafetyRoomRecord,
+    includeAudioClips: boolean
+  ) => ({
+    ...room.state,
+    audioClips: includeAudioClips ? room.state.audioClips : undefined,
+    audioClipCount: room.state.audioClips.length,
+  });
+
+  const sendSafetyStateToMember = (
+    member: SafetyMember,
+    room: SafetyRoomRecord,
+    includeAudioClips: boolean
+  ): void => {
+    if (member.ws.readyState !== WebSocket.OPEN) return;
+    member.ws.send(
+      JSON.stringify({
+        type: 'safety:state',
+        state: serializeSafetyState(room, includeAudioClips && member.role === 'parent'),
+        parentCount: countSafetyParents(room),
+      })
+    );
+  };
+
   const broadcastSafetyState = (room: SafetyRoomRecord): void => {
     const parentCount = countSafetyParents(room);
     const payload = JSON.stringify({
       type: 'safety:state',
-      state: room.state,
+      state: serializeSafetyState(room, false),
       parentCount,
     });
     for (const m of room.members) {
@@ -1069,7 +1130,19 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         room.members.add(member);
         room.lastActivityAt = Date.now();
         activeMember = member;
-        broadcastSafetyState(room);
+        // Send full state (including existing audio clips for parents) to the joining socket,
+        // and send a lightweight state update (no base64 audio re-broadcast) to everyone else.
+        sendSafetyStateToMember(member, room, true);
+        const lightweightPayload = JSON.stringify({
+          type: 'safety:state',
+          state: serializeSafetyState(room, false),
+          parentCount: countSafetyParents(room),
+        });
+        for (const m of room.members) {
+          if (m !== member && m.ws.readyState === WebSocket.OPEN) {
+            m.ws.send(lightweightPayload);
+          }
+        }
         return;
       }
 
@@ -1123,11 +1196,7 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
             ...(Number.isFinite(rawAcc) && rawAcc >= 0 ? {accuracyM: Math.round(rawAcc)} : {}),
             timestamp: now,
           };
-          room.state.latestLocation = crumb;
-          room.state.breadcrumbs.push(crumb);
-          if (room.state.breadcrumbs.length > MAX_SAFETY_BREADCRUMBS) {
-            room.state.breadcrumbs.splice(0, room.state.breadcrumbs.length - MAX_SAFETY_BREADCRUMBS);
-          }
+          pushSafetyBreadcrumb(room, crumb);
         }
 
         broadcastSafetyState(room);
@@ -1184,11 +1253,7 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
           ...(Number.isFinite(rawAcc) && rawAcc >= 0 ? {accuracyM: Math.round(rawAcc)} : {}),
           timestamp: now,
         };
-        room.state.latestLocation = crumb;
-        room.state.breadcrumbs.push(crumb);
-        if (room.state.breadcrumbs.length > MAX_SAFETY_BREADCRUMBS) {
-          room.state.breadcrumbs.splice(0, room.state.breadcrumbs.length - MAX_SAFETY_BREADCRUMBS);
-        }
+        pushSafetyBreadcrumb(room, crumb);
         broadcastSafetyState(room);
         return;
       }
@@ -1228,10 +1293,12 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         }
         const clipPayload = JSON.stringify({type: 'safety:audio-clip', clip});
         for (const m of room.members) {
-          if (m.ws.readyState === WebSocket.OPEN) {
+          // Deliver audio clips only to parents to avoid echoing 500 KB back to the child's phone
+          if (m.role === 'parent' && m.ws.readyState === WebSocket.OPEN) {
             m.ws.send(clipPayload);
           }
         }
+        broadcastSafetyState(room);
         return;
       }
 

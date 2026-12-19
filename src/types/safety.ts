@@ -28,6 +28,7 @@ export interface SafetyRoomState {
   latestLocation: SafetyBreadcrumb | null;
   breadcrumbs: SafetyBreadcrumb[];
   audioClips: SafetyAudioClip[];
+  audioClipCount?: number;
   note: string | null;
 }
 

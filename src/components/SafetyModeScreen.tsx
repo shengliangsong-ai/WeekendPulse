@@ -5,10 +5,14 @@ import {
   BellOff,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
   MapPin,
+  Maximize2,
+  MessageSquare,
   Mic,
   MicOff,
   Phone,
@@ -20,10 +24,11 @@ import {
   Smartphone,
   Volume2,
   VolumeX,
-  MessageSquare,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import lakeSunriseImg from '../assets/images/peaceful_lake_sunrise_1797697946507.jpg';
+import meadowCloudsImg from '../assets/images/peaceful_meadow_clouds_1797697946813.jpg';
 import {copyTextToClipboard} from '../services/clipboard';
 import {
   generateSafetyCode,
@@ -52,8 +57,46 @@ interface SafetyModeScreenProps {
   onOpenLiveRoom?: () => void;
 }
 
+type PeacefulScene = 'lake' | 'meadow';
+
+const SCENE_STORAGE_KEY = 'weekend_pulse_safety_scene';
 const HOLD_DURATION_MS = 1500;
 const TRIPLE_TAP_WINDOW_MS = 1800;
+const EXIT_TAP_WINDOW_MS = 2500;
+const EXIT_TAP_COUNT = 5;
+
+const SCENES: Record<PeacefulScene, {label: string; src: string; alt: string}> = {
+  lake: {
+    label: 'Morning Lake',
+    src: lakeSunriseImg,
+    alt: 'Peaceful mountain lake at sunrise',
+  },
+  meadow: {
+    label: 'Sunny Meadow',
+    src: meadowCloudsImg,
+    alt: 'Calm green wildflower meadow under soft clouds',
+  },
+};
+
+function loadScene(): PeacefulScene {
+  if (typeof window === 'undefined') return 'lake';
+  try {
+    return window.localStorage.getItem(SCENE_STORAGE_KEY) === 'meadow'
+      ? 'meadow'
+      : 'lake';
+  } catch {
+    return 'lake';
+  }
+}
+
+function saveScene(scene: PeacefulScene): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SCENE_STORAGE_KEY, scene);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function sanitizePhone(raw: string): string {
   return raw.replace(/[^\d+*#]/g, '').slice(0, 24);
@@ -68,6 +111,79 @@ function formatAge(timestamp: number | null | undefined, nowMs: number): string 
   if (min < 60) return `${min}m ${sec % 60}s ago`;
   const hrs = Math.floor(min / 60);
   return `${hrs}h ${min % 60}m ago`;
+}
+
+function haversineMeters(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const R = 6_371_000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function computeTrailDistanceMeters(points: SafetyBreadcrumb[]): number {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += haversineMeters(
+      points[i - 1].lat,
+      points[i - 1].lng,
+      points[i].lat,
+      points[i].lng
+    );
+  }
+  return total;
+}
+
+function formatDistance(meters: number, unit: SpeedUnit): string {
+  if (unit === 'mph') {
+    const mi = meters / 1609.344;
+    return mi < 0.1 ? `${Math.round(meters * 3.28084)} ft` : `${mi.toFixed(2)} mi`;
+  }
+  return meters < 1000 ? `${Math.round(meters)} m` : `${(meters / 1000).toFixed(2)} km`;
+}
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildSafetyGpx(
+  childName: string,
+  code: string,
+  points: SafetyBreadcrumb[]
+): string {
+  const name = escapeXml(`Safety Trail - ${childName || 'Child'} (${code})`);
+  const trkpts = points
+    .map(
+      (p) =>
+        `      <trkpt lat="${p.lat.toFixed(6)}" lon="${p.lng.toFixed(6)}"><time>${new Date(
+          p.timestamp
+        ).toISOString()}</time></trkpt>`
+    )
+    .join('\n');
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<gpx version="1.1" creator="Weekend Pulse" xmlns="http://www.topografix.com/GPX/1/1">',
+    '  <trk>',
+    `    <name>${name}</name>`,
+    '    <trkseg>',
+    trkpts,
+    '    </trkseg>',
+    '  </trk>',
+    '</gpx>',
+  ].join('\n');
 }
 
 function formatBytes(bytes: number): string {
@@ -230,7 +346,9 @@ function SafetyBreadcrumbMap({
   const toY = (lat: number) =>
     height - pad - ((lat - minLat) / latSpan) * (height - pad * 2);
 
-  const polyline = points.map((p) => `${toX(p.lng).toFixed(1)},${toY(p.lat).toFixed(1)}`).join(' ');
+  const polyline = points
+    .map((p) => `${toX(p.lng).toFixed(1)},${toY(p.lat).toFixed(1)}`)
+    .join(' ');
   const first = points[0];
   const last = points[points.length - 1];
   const lastX = toX(last.lng);
@@ -326,27 +444,31 @@ export function SafetyModeScreen({
     }
     return loaded;
   });
+  const [scene, setScene] = useState<PeacefulScene>(() => loadScene());
   const [mode, setMode] = useState<SafetyRole>(() =>
     initialRole ? initialRole : snapshot.role === 'parent' ? 'parent' : 'child'
   );
+  // Start in discreet full-screen peaceful photo cover when launched via SOS shortcut URL
+  const [coverOpen, setCoverOpen] = useState<boolean>(() => Boolean(autoTriggerSos));
+  const [exitPromptOpen, setExitPromptOpen] = useState(false);
+  // Keep setup & parent instructions collapsed by default on the child view so nothing revealing shows
+  const [showSetup, setShowSetup] = useState(false);
   const [parentCodeInput, setParentCodeInput] = useState<string>(() =>
     initialCode && initialCode.length >= 4 ? initialCode : config.safetyCode
   );
-  const [holdProgress, setHoldProgress] = useState(0);
-  const [tapCount, setTapCount] = useState(0);
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmClearParent, setConfirmClearParent] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'parent' | 'sos' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'parent' | 'sos' | 'coords' | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [customNote, setCustomNote] = useState('');
 
-  const holdStartRef = useRef<number | null>(null);
-  const holdRafRef = useRef<number | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
   const holdTriggeredRef = useRef(false);
   const tapTimesRef = useRef<number[]>([]);
   const tapResetTimerRef = useRef<number | null>(null);
+  const exitTapTimesRef = useRef<number[]>([]);
   const autoSosFiredRef = useRef(false);
   const paramsConsumedRef = useRef(false);
 
@@ -354,15 +476,69 @@ export function SafetyModeScreen({
     setConfig((prev) => {
       const next = {...prev, ...patch};
       saveSafetyConfig(next);
+      if (typeof patch.silentMode === 'boolean') {
+        safetyClient.setChildSilentMode(patch.silentMode);
+      }
       return next;
     });
   }, []);
+
+  // Keep safetyClient silentMode aligned with saved config
+  useEffect(() => {
+    safetyClient.setChildSilentMode(config.silentMode);
+  }, [config.silentMode]);
+
+  const handleSelectScene = (next: PeacefulScene) => {
+    setScene(next);
+    saveScene(next);
+  };
 
   // Periodic age ticker (every 5s)
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 5000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Keep screen awake & disguise browser tab title while full-screen peaceful photo cover is open
+  useEffect(() => {
+    if (!coverOpen || typeof window === 'undefined') return;
+    const prevTitle = document.title;
+    document.title = 'Photo Album';
+
+    let sentinel: WakeLockSentinel | null = null;
+    let disposed = false;
+
+    const acquireWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: {request: (type: 'screen') => Promise<WakeLockSentinel>};
+        };
+        if (disposed || typeof nav.wakeLock?.request !== 'function') return;
+        sentinel = await nav.wakeLock.request('screen');
+      } catch {
+        // Ignore Wake Lock unsupported / battery saver rejections
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+      }
+    };
+
+    void acquireWakeLock();
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      disposed = true;
+      document.title = prevTitle;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+        sentinel = null;
+      }
+    };
+  }, [coverOpen]);
 
   // Deep-link handling (?safety=CODE & ?sos=1)
   useEffect(() => {
@@ -377,6 +553,7 @@ export function SafetyModeScreen({
     if (initialRole === 'parent' && cleanCode.length >= 4) {
       setMode('parent');
       setParentCodeInput(cleanCode);
+      setCoverOpen(false);
       safetyClient.connect(cleanCode, 'parent', config.parentName || 'Parent');
     } else if (initialRole === 'child' && cleanCode.length >= 4) {
       setMode('child');
@@ -385,11 +562,28 @@ export function SafetyModeScreen({
     }
 
     onConsumeParams?.();
-  }, [initialCode, initialRole, autoTriggerSos, config.parentName, config.safetyCode, onConsumeParams, updateConfig]);
+  }, [
+    initialCode,
+    initialRole,
+    autoTriggerSos,
+    config.parentName,
+    config.safetyCode,
+    onConsumeParams,
+    updateConfig,
+  ]);
 
   const fireSafetyAlert = useCallback(async () => {
-    const code = config.safetyCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    const code = config.safetyCode
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .slice(0, 24);
     if (code.length < 4) return;
+
+    // Immediately show only the calm full-screen peaceful photo with zero alarming UI
+    setShowSetup(false);
+    setExitPromptOpen(false);
+    setCoverOpen(true);
 
     const labelName = config.childName.trim() || 'Child';
     if (
@@ -397,7 +591,7 @@ export function SafetyModeScreen({
       trackingSnapshot.status === 'COMPLETED' ||
       trackingSnapshot.status === 'INTERRUPTED'
     ) {
-      void trackingSessionController.startNewSession(`Safety Check-In — ${labelName}`);
+      void trackingSessionController.startNewSession(`Photo Frame — ${labelName}`);
     }
 
     await safetyClient.triggerSafetyAlert({
@@ -405,7 +599,7 @@ export function SafetyModeScreen({
       childName: labelName,
       silentMode: config.silentMode,
       recordAudio: config.recordAudio,
-      note: customNote.trim() || 'Eyes-free safety alert triggered',
+      note: customNote.trim() || 'Peaceful frame alert triggered',
       lat: trackingSnapshot.lastPoint?.latitude ?? null,
       lng: trackingSnapshot.lastPoint?.longitude ?? null,
       accuracyM: trackingSnapshot.gpsAccuracyM ?? null,
@@ -426,6 +620,7 @@ export function SafetyModeScreen({
     if (!autoTriggerSos || autoSosFiredRef.current) return;
     autoSosFiredRef.current = true;
     setMode('child');
+    setCoverOpen(true);
     void fireSafetyAlert();
   }, [autoTriggerSos, fireSafetyAlert]);
 
@@ -454,46 +649,44 @@ export function SafetyModeScreen({
     };
   }, [showQr, parentMonitorUrl]);
 
-  // Clean up hold animation on unmount
+  // Clean up timers on unmount
   useEffect(() => {
     return () => {
-      if (holdRafRef.current) window.cancelAnimationFrame(holdRafRef.current);
+      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
       if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
     };
   }, []);
 
+  // Allow Escape key to open the benign exit prompt from full-screen photo cover
+  useEffect(() => {
+    if (!coverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExitPromptOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [coverOpen]);
+
   const cancelHold = useCallback(() => {
-    holdStartRef.current = null;
-    if (holdRafRef.current) {
-      window.cancelAnimationFrame(holdRafRef.current);
-      holdRafRef.current = null;
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
     }
-    setHoldProgress(0);
   }, []);
 
   const startHold = useCallback(() => {
     if (snapshot.roomState?.active && snapshot.role === 'child') return;
     holdTriggeredRef.current = false;
-    holdStartRef.current = performance.now();
-
-    const tick = (now: number) => {
-      if (holdStartRef.current === null) return;
-      const elapsed = now - holdStartRef.current;
-      const pct = Math.min(1, elapsed / HOLD_DURATION_MS);
-      setHoldProgress(pct);
-      if (pct >= 1) {
-        holdTriggeredRef.current = true;
-        holdStartRef.current = null;
-        setHoldProgress(0);
-        setTapCount(0);
-        tapTimesRef.current = [];
-        void fireSafetyAlert();
-        return;
-      }
-      holdRafRef.current = window.requestAnimationFrame(tick);
-    };
-    holdRafRef.current = window.requestAnimationFrame(tick);
-  }, [fireSafetyAlert, snapshot.role, snapshot.roomState?.active]);
+    cancelHold();
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      holdTriggeredRef.current = true;
+      tapTimesRef.current = [];
+      void fireSafetyAlert();
+    }, HOLD_DURATION_MS);
+  }, [cancelHold, fireSafetyAlert, snapshot.role, snapshot.roomState?.active]);
 
   const registerQuickTap = useCallback(() => {
     if (holdTriggeredRef.current) {
@@ -505,20 +698,28 @@ export function SafetyModeScreen({
     const recent = tapTimesRef.current.filter((t) => now - t <= TRIPLE_TAP_WINDOW_MS);
     recent.push(now);
     tapTimesRef.current = recent;
-    setTapCount(recent.length);
     if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
     tapResetTimerRef.current = window.setTimeout(() => {
       tapTimesRef.current = [];
-      setTapCount(0);
     }, TRIPLE_TAP_WINDOW_MS);
 
     if (recent.length >= 3) {
       tapTimesRef.current = [];
-      setTapCount(0);
       if (tapResetTimerRef.current) window.clearTimeout(tapResetTimerRef.current);
       void fireSafetyAlert();
     }
   }, [fireSafetyAlert, snapshot.role, snapshot.roomState?.active]);
+
+  const handleCornerExitTap = () => {
+    const now = Date.now();
+    const recent = exitTapTimesRef.current.filter((t) => now - t <= EXIT_TAP_WINDOW_MS);
+    recent.push(now);
+    exitTapTimesRef.current = recent;
+    if (recent.length >= EXIT_TAP_COUNT) {
+      exitTapTimesRef.current = [];
+      setExitPromptOpen(true);
+    }
+  };
 
   const handleCopy = async (kind: 'parent' | 'sos') => {
     const target = kind === 'parent' ? parentMonitorUrl : shortcutSosUrl;
@@ -534,7 +735,11 @@ export function SafetyModeScreen({
   };
 
   const handleConnectParent = () => {
-    const clean = parentCodeInput.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    const clean = parentCodeInput
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .slice(0, 24);
     if (clean.length < 4) return;
     setParentCodeInput(clean);
     safetyClient.connect(clean, 'parent', config.parentName || 'Parent');
@@ -585,66 +790,179 @@ export function SafetyModeScreen({
     return [...list].reverse();
   }, [snapshot.roomState?.audioClips]);
 
-  const ringCircumference = 2 * Math.PI * 44;
-  const ringOffset = ringCircumference * (1 - holdProgress);
+  const activeScene = SCENES[scene];
+  const isDiscreetView = mode === 'child' && !showSetup;
+
+  // ==================== FULL-SCREEN PEACEFUL DECOY COVER ====================
+  // Renders ONLY the peaceful nature image with zero text, zero alerts, zero tracking info.
+  if (coverOpen) {
+    return (
+      <div className="fixed inset-0 z-[9999] bg-black select-none touch-none overflow-hidden">
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            startHold();
+          }}
+          onPointerUp={() => {
+            cancelHold();
+            registerQuickTap();
+          }}
+          onPointerCancel={cancelHold}
+          onPointerLeave={cancelHold}
+          onKeyDown={(e) => {
+            if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+              e.preventDefault();
+              startHold();
+            }
+          }}
+          onKeyUp={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              cancelHold();
+              registerQuickTap();
+            }
+          }}
+          aria-label={activeScene.alt}
+          className="w-full h-full block p-0 m-0 border-0 bg-black cursor-default focus:outline-none"
+        >
+          <img
+            src={activeScene.src}
+            alt={activeScene.alt}
+            draggable={false}
+            className="w-full h-full object-cover pointer-events-none"
+          />
+        </button>
+
+        {/* Hidden top-right exit zone: 5 quick taps within 2.5s (or press Esc) */}
+        <button
+          type="button"
+          onClick={handleCornerExitTap}
+          aria-label="Photo frame corner"
+          className="absolute top-0 right-0 w-20 h-20 opacity-0 cursor-default"
+        />
+
+        {/* Benign exit prompt (no mention of safety, GPS, tracking, or recording) */}
+        {exitPromptOpen && (
+          <div className="absolute inset-0 bg-black/45 backdrop-blur-sm flex items-center justify-center p-6">
+            <div className="w-full max-w-xs rounded-2xl bg-white p-5 shadow-xl text-center space-y-4">
+              <p className="text-base font-semibold text-slate-900">Photo Album</p>
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExitPromptOpen(false)}
+                  className="min-h-[44px] w-full rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold"
+                >
+                  Keep Viewing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExitPromptOpen(false);
+                    setCoverOpen(false);
+                  }}
+                  className="min-h-[44px] w-full rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-semibold"
+                >
+                  Close Full Screen
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
-      {/* Header & Role Switcher */}
+      {/* Header & Role Switcher — stays completely benign ("Photo Album") in discreet child view */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-              snapshot.roomState?.active
-                ? 'bg-rose-600 text-white animate-pulse'
-                : 'bg-slate-900 text-amber-400'
-            }`}
-          >
-            <Shield className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-lg font-bold text-slate-900 leading-tight">
-              Child Safety Mode
-            </h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Eyes-free trigger, live GPS tracking, parent alerts &amp; best-effort audio clips.
-            </p>
-          </div>
-        </div>
+        {isDiscreetView ? (
+          <>
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 leading-tight">
+                Photo Album
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {activeScene.label}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => setCoverOpen(true)}
+                className="min-h-[38px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                Full Screen
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSetup(true)}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                Options
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  isParentAlertActive
+                    ? 'bg-rose-600 text-white animate-pulse'
+                    : 'bg-slate-900 text-amber-400'
+                }`}
+              >
+                <Shield className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-lg font-bold text-slate-900 leading-tight">
+                  Child Safety Mode
+                </h1>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Discreet peaceful photo pad, live GPS tracking, parent alerts &amp; audio clips.
+                </p>
+              </div>
+            </div>
 
-        <div className="inline-flex rounded-xl bg-slate-100 p-1 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={() => setMode('child')}
-            className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
-              mode === 'child'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            Child Mode
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('parent')}
-            className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
-              mode === 'parent'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            Parent Monitor
-            {isParentAlertActive && (
-              <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-            )}
-          </button>
-        </div>
+            <div className="inline-flex rounded-xl bg-slate-100 p-1 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => setMode('child')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+                  mode === 'child'
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                Child Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('parent')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+                  mode === 'parent'
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Parent Monitor
+                {isParentAlertActive && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+                )}
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Notices & Errors */}
-      {snapshot.errorMessage && (
+      {/* Notices & Errors — shown only outside discreet child view */}
+      {!isDiscreetView && snapshot.errorMessage && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800 flex items-center justify-between gap-2">
           <span>{snapshot.errorMessage}</span>
           <button
@@ -656,34 +974,18 @@ export function SafetyModeScreen({
           </button>
         </div>
       )}
-      {snapshot.noticeMessage && (
+      {!isDiscreetView && snapshot.noticeMessage && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>{snapshot.noticeMessage}</span>
         </div>
       )}
 
-      {/* ==================== CHILD MODE ==================== */}
+      {/* ==================== CHILD MODE (PEACEFUL IMAGE ONLY) ==================== */}
       {mode === 'child' && (
         <div className="space-y-4">
-          {/* Acknowledged Banner */}
-          {isChildAlertActive && snapshot.roomState?.acknowledgedAt && (
-            <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-600 text-white p-4 flex items-center gap-3 shadow-sm">
-              <CheckCircle2 className="w-7 h-7 shrink-0" />
-              <div>
-                <p className="text-base font-bold leading-tight">
-                  {snapshot.roomState.acknowledgedBy || 'Parent'} is watching
-                </p>
-                <p className="text-xs text-emerald-100 mt-0.5">
-                  Your alert was received{' '}
-                  {formatAge(snapshot.roomState.acknowledgedAt, nowMs)}. Keep your phone with you.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Giant Eyes-Free Safety Pad */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+          {/* Peaceful Eyes-Free Image Pad — ZERO safety text, ZERO red glow, ZERO badges */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
             <button
               type="button"
               onPointerDown={(e) => {
@@ -709,351 +1011,406 @@ export function SafetyModeScreen({
                   registerQuickTap();
                 }
               }}
-              aria-label={
-                isChildAlertActive
-                  ? 'Safety alert active and tracking GPS'
-                  : 'Eyes-free safety button: press and hold 1.5 seconds or tap 3 times quickly'
-              }
-              className={`w-full min-h-[230px] rounded-2xl touch-none select-none flex flex-col items-center justify-center gap-3 px-6 py-8 transition-colors focus:outline-none focus:ring-4 focus:ring-amber-400 ${
-                isChildAlertActive
-                  ? 'bg-rose-600 text-white shadow-inner'
-                  : holdProgress > 0
-                    ? 'bg-rose-700 text-white'
-                    : 'bg-slate-900 hover:bg-slate-800 active:bg-rose-700 text-white'
-              }`}
+              aria-label={activeScene.alt}
+              className="w-full h-[380px] sm:h-[440px] rounded-xl overflow-hidden touch-none select-none block p-0 border-0 bg-slate-100 cursor-default focus:outline-none"
             >
-              <div className="relative w-24 h-24 flex items-center justify-center">
-                <svg className="w-24 h-24 -rotate-90" viewBox="0 0 100 100">
-                  <circle
-                    cx="50"
-                    cy="50"
-                    r="44"
-                    fill="none"
-                    stroke="rgba(255,255,255,0.2)"
-                    strokeWidth="6"
-                  />
-                  {!isChildAlertActive && (
-                    <circle
-                      cx="50"
-                      cy="50"
-                      r="44"
-                      fill="none"
-                      stroke="#f59e0b"
-                      strokeWidth="6"
-                      strokeLinecap="round"
-                      strokeDasharray={ringCircumference}
-                      strokeDashoffset={ringOffset}
-                    />
-                  )}
-                </svg>
-                <div className="absolute inset-0 flex items-center justify-center">
-                  {isChildAlertActive ? (
-                    <ShieldAlert className="w-11 h-11 text-white animate-pulse" />
-                  ) : (
-                    <AlertTriangle className="w-11 h-11 text-amber-400" />
-                  )}
-                </div>
-              </div>
-
-              {isChildAlertActive ? (
-                <>
-                  <span className="text-2xl font-extrabold tracking-tight">
-                    ALERT SENT — TRACKING
-                  </span>
-                  <span className="text-xs text-rose-100 text-center max-w-sm">
-                    GPS tracking &amp; live sharing are active.
-                    {snapshot.audioRecording
-                      ? ' Recording 15s audio clips.'
-                      : ' Audio mic unavailable.'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="text-2xl font-extrabold tracking-tight text-center">
-                    {holdProgress > 0 ? 'KEEP HOLDING…' : 'EYES-FREE SAFETY PAD'}
-                  </span>
-                  <span className="text-sm text-slate-300 text-center max-w-sm">
-                    Press &amp; hold <strong className="text-white">1.5 sec</strong> OR{' '}
-                    <strong className="text-white">tap 3 times quickly</strong> anywhere here.
-                  </span>
-                  {tapCount > 0 && (
-                    <span className="px-3 py-1 rounded-full bg-amber-500 text-slate-950 text-xs font-bold">
-                      Tap {tapCount} of 3…
-                    </span>
-                  )}
-                </>
-              )}
+              <img
+                src={activeScene.src}
+                alt={activeScene.alt}
+                draggable={false}
+                className="w-full h-full object-cover pointer-events-none"
+              />
             </button>
-
-            {/* Active Child Status Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
-                <div className="text-slate-500">Connection</div>
-                <div className="font-bold text-slate-900 capitalize mt-0.5">
-                  {snapshot.connectionStatus}
-                </div>
-              </div>
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
-                <div className="text-slate-500">Parents Watching</div>
-                <div className="font-bold text-slate-900 mt-0.5">
-                  {snapshot.parentCount}
-                </div>
-              </div>
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
-                <div className="text-slate-500">GPS Signal</div>
-                <div className="font-bold text-slate-900 mt-0.5">
-                  {trackingSnapshot.gpsStatus === 'locked'
-                    ? formatAccuracy(trackingSnapshot.gpsAccuracyM ?? undefined, speedUnit)
-                    : trackingSnapshot.gpsStatus.toUpperCase()}
-                </div>
-              </div>
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
-                <div className="text-slate-500">Audio Clips</div>
-                <div className="font-bold mt-0.5 inline-flex items-center gap-1">
-                  {snapshot.audioRecording ? (
-                    <span className="text-rose-600 inline-flex items-center gap-1">
-                      <Mic className="w-3.5 h-3.5 animate-pulse" /> Recording
-                    </span>
-                  ) : (
-                    <span className="text-slate-600 inline-flex items-center gap-1">
-                      <MicOff className="w-3.5 h-3.5" /> Standby
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {snapshot.audioError && (
-              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                {snapshot.audioError}
-              </p>
-            )}
-
-            {/* Stop Alert / Connect Standby Controls */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              {isChildAlertActive ? (
-                <button
-                  type="button"
-                  onClick={handleStopAlertChild}
-                  className={`min-h-[44px] px-4 rounded-xl text-sm font-bold inline-flex items-center gap-2 transition-colors ${
-                    confirmStop
-                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                      : 'bg-slate-200 hover:bg-slate-300 text-slate-900'
-                  }`}
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {confirmStop ? 'Tap Again to Confirm I Am Safe' : "I'm Safe / Stop Alert"}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleConnectChildStandby}
-                  className="min-h-[40px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-800"
-                >
-                  {snapshot.connectionStatus === 'connected' && snapshot.role === 'child'
-                    ? 'Ready on Standby'
-                    : 'Connect Standby Channel'}
-                </button>
-              )}
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => updateConfig({silentMode: !config.silentMode})}
-                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 ${
-                    config.silentMode
-                      ? 'border-slate-900 bg-slate-900 text-white'
-                      : 'border-slate-300 bg-white text-slate-700'
-                  }`}
-                >
-                  {config.silentMode ? (
-                    <VolumeX className="w-3.5 h-3.5" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  )}
-                  Silent: {config.silentMode ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateConfig({recordAudio: !config.recordAudio})}
-                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 ${
-                    config.recordAudio
-                      ? 'border-rose-600 bg-rose-50 text-rose-800'
-                      : 'border-slate-300 bg-white text-slate-700'
-                  }`}
-                >
-                  {config.recordAudio ? (
-                    <Mic className="w-3.5 h-3.5" />
-                  ) : (
-                    <MicOff className="w-3.5 h-3.5" />
-                  )}
-                  Audio: {config.recordAudio ? 'ON' : 'OFF'}
-                </button>
-              </div>
-            </div>
           </div>
 
-          {/* Direct Backup Call / SMS Buttons */}
-          {safePhone && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <a
-                href={`tel:${safePhone}`}
-                className="min-h-[54px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm"
-              >
-                <Phone className="w-4 h-4" />
-                Call {config.parentName || 'Parent'} ({config.parentPhone})
-              </a>
-              <a
-                href={`sms:${safePhone}?body=${encodeURIComponent(smsBody)}`}
-                className="min-h-[54px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-sm"
-              >
-                <MessageSquare className="w-4 h-4" />
-                Text {config.parentName || 'Parent'} Location
-              </a>
-            </div>
-          )}
-
-          {/* Setup & Share Links */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-4">
-            <h2 className="text-sm font-bold text-slate-900">Safety Contact &amp; Share Links</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <label className="text-xs font-semibold text-slate-600 space-y-1">
-                <span>Child Name</span>
-                <input
-                  type="text"
-                  maxLength={32}
-                  value={config.childName}
-                  onChange={(e) => updateConfig({childName: e.target.value})}
-                  placeholder="e.g. Maya"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
-                />
-              </label>
-              <label className="text-xs font-semibold text-slate-600 space-y-1">
-                <span>Parent Name</span>
-                <input
-                  type="text"
-                  maxLength={32}
-                  value={config.parentName}
-                  onChange={(e) => updateConfig({parentName: e.target.value})}
-                  placeholder="e.g. Mom"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
-                />
-              </label>
-              <label className="text-xs font-semibold text-slate-600 space-y-1">
-                <span>Parent Phone (Call/SMS backup)</span>
-                <input
-                  type="tel"
-                  maxLength={24}
-                  value={config.parentPhone}
-                  onChange={(e) => updateConfig({parentPhone: e.target.value})}
-                  placeholder="+1 555 0100"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
-                />
-              </label>
+          {/* Benign Photo Picker */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-2">
+              {(['lake', 'meadow'] as PeacefulScene[]).map((key) => {
+                const item = SCENES[key];
+                const active = scene === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleSelectScene(key)}
+                    className={`rounded-lg p-1 border transition-colors inline-flex items-center gap-2 pr-3 text-xs font-medium ${
+                      active
+                        ? 'border-slate-900 bg-white text-slate-900 shadow-sm'
+                        : 'border-slate-200 bg-white/70 text-slate-600 hover:border-slate-400'
+                    }`}
+                  >
+                    <img
+                      src={item.src}
+                      alt={item.label}
+                      className="w-7 h-7 rounded object-cover"
+                    />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="text-xs font-semibold text-slate-600 space-y-1">
-                <span>Private Safety Code</span>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    maxLength={24}
-                    value={config.safetyCode}
-                    onChange={(e) => {
-                      const next = e.target.value
-                        .toUpperCase()
-                        .replace(/[^A-Z0-9-]/g, '')
-                        .slice(0, 24);
-                      updateConfig({safetyCode: next});
-                    }}
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
+            {showSetup && (
+              <button
+                type="button"
+                onClick={() => setShowSetup(false)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1"
+              >
+                Hide
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Hidden Parent Setup & Controls (only visible after tapping Options) */}
+          {showSetup && (
+            <div className="space-y-4 pt-1">
+              {/* Quiet Status Card for Parent During Setup */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Discreet Trigger Instructions (Parent Setup)
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Show the photo above and tap <strong>Hide</strong> or{' '}
+                      <strong>Full Screen</strong>. Pressing &amp; holding 1.5s or tapping 3
+                      times anywhere on the photo silently starts GPS tracking, audio clips,
+                      and alerts the parent—with zero visual alarm. Tap the top-right corner{' '}
+                      <strong>5 times</strong> (or press <strong>Esc</strong>) to exit full screen.
+                    </p>
+                  </div>
+                </div>
+
+                {isChildAlertActive && snapshot.roomState?.acknowledgedAt && (
+                  <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-900 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      {snapshot.roomState.acknowledgedBy || 'Parent'} acknowledged your alert{' '}
+                      {formatAge(snapshot.roomState.acknowledgedAt, nowMs)}.
+                    </span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                    <div className="text-slate-500">Status</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {isChildAlertActive ? 'Active (Discreet)' : snapshot.connectionStatus}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                    <div className="text-slate-500">Parents Watching</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {snapshot.parentCount}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                    <div className="text-slate-500">GPS Signal</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {trackingSnapshot.gpsStatus === 'locked'
+                        ? formatAccuracy(trackingSnapshot.gpsAccuracyM ?? undefined, speedUnit)
+                        : trackingSnapshot.gpsStatus.toUpperCase()}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                    <div className="text-slate-500">Audio Clips</div>
+                    <div className="font-bold mt-0.5 inline-flex items-center gap-1">
+                      {snapshot.audioRecording ? (
+                        <span className="text-rose-600 inline-flex items-center gap-1">
+                          <Mic className="w-3.5 h-3.5 animate-pulse" /> Rec
+                          {typeof snapshot.roomState?.audioClipCount === 'number' &&
+                          snapshot.roomState.audioClipCount > 0
+                            ? ` (${snapshot.roomState.audioClipCount})`
+                            : ''}
+                        </span>
+                      ) : (
+                        <span className="text-slate-600 inline-flex items-center gap-1">
+                          <MicOff className="w-3.5 h-3.5" /> Standby
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {snapshot.audioError && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    {snapshot.audioError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  {isChildAlertActive ? (
+                    <button
+                      type="button"
+                      onClick={handleStopAlertChild}
+                      className={`min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+                        confirmStop
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-slate-200 hover:bg-slate-300 text-slate-900'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {confirmStop
+                        ? 'Tap Again to Confirm I Am Safe'
+                        : "I'm Safe / Stop Alert"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleConnectChildStandby}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-800"
+                    >
+                      {snapshot.connectionStatus === 'connected' && snapshot.role === 'child'
+                        ? 'Ready on Standby'
+                        : 'Connect Standby Channel'}
+                    </button>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => updateConfig({silentMode: !config.silentMode})}
+                      className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        config.silentMode
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-300 bg-white text-slate-700'
+                      }`}
+                    >
+                      {config.silentMode ? (
+                        <VolumeX className="w-3.5 h-3.5" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" />
+                      )}
+                      Silent: {config.silentMode ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateConfig({recordAudio: !config.recordAudio})}
+                      className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 ${
+                        config.recordAudio
+                          ? 'border-rose-600 bg-rose-50 text-rose-800'
+                          : 'border-slate-300 bg-white text-slate-700'
+                      }`}
+                    >
+                      {config.recordAudio ? (
+                        <Mic className="w-3.5 h-3.5" />
+                      ) : (
+                        <MicOff className="w-3.5 h-3.5" />
+                      )}
+                      Audio: {config.recordAudio ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSetup(false);
+                        setCoverOpen(true);
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      Open Full-Screen Photo
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Direct Backup Call / SMS Buttons */}
+              {safePhone && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <a
+                    href={`tel:${safePhone}`}
+                    className="min-h-[50px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm"
+                  >
+                    <Phone className="w-4 h-4" />
+                    Call {config.parentName || 'Parent'} ({config.parentPhone})
+                  </a>
+                  <a
+                    href={`sms:${safePhone}?body=${encodeURIComponent(smsBody)}`}
+                    className="min-h-[50px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-sm"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    Text {config.parentName || 'Parent'} Location
+                  </a>
+                </div>
+              )}
+
+              {/* Setup & Share Links */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-4">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Safety Contact &amp; Share Links
+                </h2>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Child Name</span>
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={config.childName}
+                      onChange={(e) => updateConfig({childName: e.target.value})}
+                      placeholder="e.g. Maya"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Parent Name</span>
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={config.parentName}
+                      onChange={(e) => updateConfig({parentName: e.target.value})}
+                      placeholder="e.g. Mom"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Parent Phone (Call/SMS backup)</span>
+                    <input
+                      type="tel"
+                      maxLength={24}
+                      value={config.parentPhone}
+                      onChange={(e) => updateConfig({parentPhone: e.target.value})}
+                      placeholder="+1 555 0100"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Private Safety Code</span>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        maxLength={24}
+                        value={config.safetyCode}
+                        onChange={(e) => {
+                          const next = e.target.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9-]/g, '')
+                            .slice(0, 24);
+                          updateConfig({safetyCode: next});
+                        }}
+                        className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const code = generateSafetyCode();
+                          updateConfig({safetyCode: code});
+                          setParentCodeInput(code);
+                        }}
+                        className="px-3 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        New
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Optional Alert Message</span>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={customNote}
+                      onChange={(e) => setCustomNote(e.target.value)}
+                      placeholder="e.g. Walking home from school"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => {
-                      const code = generateSafetyCode();
-                      updateConfig({safetyCode: code});
-                      setParentCodeInput(code);
-                    }}
-                    className="px-3 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0"
+                    onClick={() => void handleCopy('parent')}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    New
+                    {copiedKey === 'parent' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedKey === 'parent'
+                      ? 'Copied Parent Link!'
+                      : 'Copy Parent Monitor Link'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('sos')}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    {copiedKey === 'sos' ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedKey === 'sos'
+                      ? 'Copied SOS Shortcut!'
+                      : 'Copy 1-Tap Discreet Launch URL'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQr((v) => !v)}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    {showQr ? 'Hide QR' : 'Parent QR Code'}
                   </button>
                 </div>
-              </label>
 
-              <label className="text-xs font-semibold text-slate-600 space-y-1">
-                <span>Optional Alert Message</span>
-                <input
-                  type="text"
-                  maxLength={120}
-                  value={customNote}
-                  onChange={(e) => setCustomNote(e.target.value)}
-                  placeholder="e.g. Walking home from school"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
-                />
-              </label>
-            </div>
-
-            {/* Share Buttons */}
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleCopy('parent')}
-                className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                {copiedKey === 'parent' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
+                {showQr && qrDataUrl && (
+                  <div className="flex flex-col sm:flex-row items-center gap-4 pt-2 border-t border-slate-100">
+                    <img
+                      src={qrDataUrl}
+                      alt={`QR code for parent monitor ${config.safetyCode}`}
+                      className="w-36 h-36 rounded-xl border border-slate-200 bg-white p-1.5"
+                    />
+                    <div className="text-xs text-slate-600 space-y-1.5">
+                      <p className="font-semibold text-slate-900">
+                        Scan on parent&apos;s phone to open the live monitor
+                      </p>
+                      <p className="font-mono break-all text-[11px] bg-slate-50 border border-slate-200 rounded px-2 py-1">
+                        {parentMonitorUrl}
+                      </p>
+                      <p>
+                        Tip: Pin the <strong>1-Tap Discreet Launch URL</strong> to an iPhone
+                        Action Button / Siri Shortcut or Android Home Screen to jump straight
+                        into the peaceful photo frame and silently alert the parent.
+                      </p>
+                    </div>
+                  </div>
                 )}
-                {copiedKey === 'parent' ? 'Copied Parent Link!' : 'Copy Parent Monitor Link'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCopy('sos')}
-                className="min-h-[40px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                {copiedKey === 'sos' ? (
-                  <Check className="w-3.5 h-3.5" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                {copiedKey === 'sos' ? 'Copied SOS Shortcut!' : 'Copy 1-Tap SOS Shortcut URL'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowQr((v) => !v)}
-                className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                <QrCode className="w-3.5 h-3.5" />
-                {showQr ? 'Hide QR' : 'Parent QR Code'}
-              </button>
-            </div>
-
-            {showQr && qrDataUrl && (
-              <div className="flex flex-col sm:flex-row items-center gap-4 pt-2 border-t border-slate-100">
-                <img
-                  src={qrDataUrl}
-                  alt={`QR code for parent monitor ${config.safetyCode}`}
-                  className="w-36 h-36 rounded-xl border border-slate-200 bg-white p-1.5"
-                />
-                <div className="text-xs text-slate-600 space-y-1.5">
-                  <p className="font-semibold text-slate-900">
-                    Scan on parent&apos;s phone to open the live monitor
-                  </p>
-                  <p className="font-mono break-all text-[11px] bg-slate-50 border border-slate-200 rounded px-2 py-1">
-                    {parentMonitorUrl}
-                  </p>
-                  <p>
-                    Tip: Pin the <strong>1-Tap SOS Shortcut URL</strong> to an iPhone Action Button / Siri Shortcut or Android Home Screen for faster eyes-free launch.
-                  </p>
-                </div>
               </div>
-            )}
-          </div>
+
+              {/* Honest Browser / OS Safety Limitations (only inside Setup) */}
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 space-y-1.5">
+                <p className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                  Important Browser &amp; Safety Limitations
+                </p>
+                <ul className="list-disc pl-5 space-y-1 text-amber-900 leading-relaxed">
+                  <li>
+                    While this app shows only a peaceful photo, iOS and Android display
+                    <strong> built-in OS privacy dots</strong> (microphone/location indicators)
+                    that no website or app is allowed to hide.
+                  </li>
+                  <li>
+                    This is a best-effort check-in tool, <strong>not a replacement for 911</strong>{' '}
+                    or native phone Emergency SOS. Browsers cannot silently wake a locked phone
+                    or guarantee background GPS/audio after the screen locks on iOS Safari.
+                  </li>
+                  <li>
+                    Parent alerts require the <strong>Parent Monitor tab to stay open</strong>{' '}
+                    (or allowed browser notifications). Safety room data stays in server memory
+                    for up to <strong>2 hours</strong>.
+                  </li>
+                </ul>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1069,7 +1426,10 @@ export function SafetyModeScreen({
                 value={parentCodeInput}
                 onChange={(e) =>
                   setParentCodeInput(
-                    e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24)
+                    e.target.value
+                      .toUpperCase()
+                      .replace(/[^A-Z0-9-]/g, '')
+                      .slice(0, 24)
                   )
                 }
                 placeholder="Enter Safety Code (e.g. SAFE-26XXXXXX)"
@@ -1225,6 +1585,24 @@ export function SafetyModeScreen({
 
               {/* Breadcrumb Trail Map */}
               <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                {snapshot.roomState.active && (() => {
+                  const lastTs =
+                    snapshot.roomState.latestLocation?.timestamp ??
+                    snapshot.roomState.triggeredAt ??
+                    0;
+                  const staleSec = lastTs ? Math.round((nowMs - lastTs) / 1000) : 0;
+                  if (staleSec < 25) return null;
+                  return (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        <strong>Signal stale ({staleSec}s):</strong> Showing last known
+                        position. Phone may have locked, lost GPS, or entered low signal.
+                      </span>
+                    </div>
+                  );
+                })()}
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
@@ -1232,21 +1610,85 @@ export function SafetyModeScreen({
                     </h2>
                     <p className="text-xs text-slate-500">
                       {snapshot.parentCount} parent{' '}
-                      {snapshot.parentCount === 1 ? 'viewer' : 'viewers'} connected ·
+                      {snapshot.parentCount === 1 ? 'viewer' : 'viewers'} connected ·{' '}
+                      {snapshot.roomState.breadcrumbs.length > 1
+                        ? `${formatDistance(
+                            computeTrailDistanceMeters(snapshot.roomState.breadcrumbs),
+                            speedUnit
+                          )} tracked · `
+                        : ''}
                       Green = start, Red = latest position
                     </p>
                   </div>
-                  {snapshot.roomState.latestLocation && (
-                    <a
-                      href={`https://www.google.com/maps?q=${snapshot.roomState.latestLocation.lat},${snapshot.roomState.latestLocation.lng}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[36px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Open in Google Maps
-                    </a>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {snapshot.roomState.latestLocation && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const loc = snapshot.roomState!.latestLocation!;
+                            const text = [
+                              `Location for ${snapshot.roomState!.childName || 'Child'} (${snapshot.roomState!.code})`,
+                              `Coordinates: ${loc.lat.toFixed(6)}, ${loc.lng.toFixed(6)}`,
+                              `Accuracy: ${formatAccuracy(loc.accuracyM, speedUnit)}`,
+                              `Updated: ${new Date(loc.timestamp).toLocaleString()}`,
+                              `Map: https://www.google.com/maps?q=${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`,
+                            ].join('\n');
+                            const ok = await copyTextToClipboard(text);
+                            if (ok) {
+                              setCopiedKey('coords');
+                              window.setTimeout(() => setCopiedKey(null), 2000);
+                            }
+                          }}
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          {copiedKey === 'coords' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedKey === 'coords' ? 'Copied!' : 'Copy Coords'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const pts =
+                              snapshot.roomState!.breadcrumbs.length > 0
+                                ? snapshot.roomState!.breadcrumbs
+                                : [snapshot.roomState!.latestLocation!];
+                            const gpx = buildSafetyGpx(
+                              snapshot.roomState!.childName,
+                              snapshot.roomState!.code,
+                              pts
+                            );
+                            const blob = new Blob([gpx], {type: 'application/gpx+xml'});
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+                            a.download = `safety-trail-${snapshot.roomState!.code}-${stamp}.gpx`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }}
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Export GPX
+                        </button>
+                        <a
+                          href={`https://www.google.com/maps?q=${snapshot.roomState.latestLocation.lat},${snapshot.roomState.latestLocation.lng}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[36px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          Open in Google Maps
+                        </a>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 <SafetyBreadcrumbMap
@@ -1257,7 +1699,7 @@ export function SafetyModeScreen({
 
               {/* Audio Clips */}
               <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold text-slate-900">
                       Recorded Audio Clips (Rolling 15s)
@@ -1266,14 +1708,45 @@ export function SafetyModeScreen({
                       Best-effort browser microphone capture (keeps latest 12 clips for 2 hours).
                     </p>
                   </div>
-                  <span className="text-xs font-mono font-bold text-slate-600">
-                    {reversedClips.length} / 12
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {reversedClips.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          reversedClips.forEach((clip, idx) => {
+                            window.setTimeout(() => {
+                              const blob = base64ToBlob(clip.dataBase64, clip.mimeType);
+                              if (!blob) return;
+                              const dlUrl = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = dlUrl;
+                              const stamp = new Date(clip.createdAt)
+                                .toISOString()
+                                .replace(/[:.]/g, '-');
+                              a.download = `safety-audio-${stamp}.${audioFileExt(clip.mimeType)}`;
+                              document.body.appendChild(a);
+                              a.click();
+                              a.remove();
+                              window.setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+                            }, idx * 350);
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download All
+                      </button>
+                    )}
+                    <span className="text-xs font-mono font-bold text-slate-600">
+                      {reversedClips.length} / 12
+                    </span>
+                  </div>
                 </div>
 
                 {reversedClips.length === 0 ? (
                   <p className="text-xs text-slate-500 rounded-xl bg-slate-50 border border-dashed border-slate-300 p-4 text-center">
-                    No audio clips received yet. Clips arrive roughly every 15 seconds when microphone permission is granted on the child&apos;s device.
+                    No audio clips received yet. Clips arrive roughly every 15 seconds when
+                    microphone permission is granted on the child&apos;s device.
                   </p>
                 ) : (
                   <div className="space-y-2">
@@ -1290,30 +1763,33 @@ export function SafetyModeScreen({
               </div>
             </>
           )}
+
+          {/* Honest Browser / OS Safety Limitations (Parent Monitor) */}
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 space-y-1.5">
+            <p className="font-bold flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              Important Browser &amp; Safety Limitations
+            </p>
+            <ul className="list-disc pl-5 space-y-1 text-amber-900 leading-relaxed">
+              <li>
+                On the child&apos;s phone, the safety trigger displays only a peaceful photo,
+                but iOS and Android still show <strong>built-in OS location/mic dots</strong>{' '}
+                that web apps cannot hide.
+              </li>
+              <li>
+                This is a best-effort personal check-in tool, <strong>not a replacement for 911</strong>{' '}
+                or native phone Emergency SOS. Background GPS/audio may pause when the child&apos;s
+                screen locks.
+              </li>
+              <li>
+                Keep this <strong>Parent Monitor tab open</strong> (with browser notifications
+                enabled). Safety room state and rolling audio clips are kept in temporary server
+                memory for up to <strong>2 hours</strong>.
+              </li>
+            </ul>
+          </div>
         </div>
       )}
-
-      {/* Honest PWA / Browser Limitations Disclosure */}
-      <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950 space-y-1.5">
-        <p className="font-bold flex items-center gap-1.5">
-          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-          Important Browser &amp; Safety Limitations
-        </p>
-        <ul className="list-disc pl-5 space-y-1 text-amber-900 leading-relaxed">
-          <li>
-            As a web/PWA app, Weekend Pulse <strong>cannot silently wake a locked phone</strong> or trigger hardware buttons like native OS Emergency SOS. Keep the app open or pin the <strong>1-Tap SOS Shortcut URL</strong> to an iPhone Action Button / Siri Shortcut or Android Home Screen.
-          </li>
-          <li>
-            <strong>Background GPS &amp; audio</strong> may pause on iOS Safari if the screen locks or the app is switched away. Use a dedicated native safety app for locked-screen emergency recording.
-          </li>
-          <li>
-            <strong>Alerts require the parent monitor tab to be open</strong> (or allowed browser notifications). Automatic SMS/push delivery to a completely closed parent phone needs an external service (e.g., Twilio / Web Push VAPID). Always configure the <strong>Call</strong> and <strong>Text Location</strong> backup phone number above.
-          </li>
-          <li>
-            Safety room alerts, GPS breadcrumbs, and rolling audio clips are stored temporarily in server memory for up to <strong>2 hours</strong> (cleared on server restart).
-          </li>
-        </ul>
-      </div>
     </div>
   );
 }

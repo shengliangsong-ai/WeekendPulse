@@ -133,6 +133,8 @@ class SafetyClient {
   private desiredName = '';
   private lastLocationSentAt = 0;
   private pendingTriggerPayload: Record<string, unknown> | null = null;
+  private childSilentMode = true;
+  private lastNotifiedTriggeredAt: number | null = null;
 
   private audioStream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
@@ -209,6 +211,10 @@ class SafetyClient {
   setSoundAlertsEnabled(enabled: boolean) {
     this.snapshot = {...this.snapshot, soundAlertsEnabled: enabled};
     this.emit();
+  }
+
+  setChildSilentMode(silent: boolean) {
+    this.childSilentMode = silent;
   }
 
   async requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
@@ -397,21 +403,67 @@ class SafetyClient {
       }
       const type = msg.type;
       if (type === 'safety:state') {
-        const state = msg.state as SafetyRoomState;
+        const incoming = msg.state as Partial<SafetyRoomState> & SafetyRoomState;
         const parentCount = Number(msg.parentCount ?? 0);
+        const prevClips =
+          this.snapshot.roomState && this.snapshot.roomState.code === incoming.code
+            ? this.snapshot.roomState.audioClips
+            : [];
+        const mergedClips = Array.isArray(incoming.audioClips)
+          ? incoming.audioClips
+          : incoming.audioClipCount === 0
+            ? []
+            : prevClips;
+        const nextState: SafetyRoomState = {
+          ...incoming,
+          audioClips: mergedClips,
+          audioClipCount:
+            typeof incoming.audioClipCount === 'number'
+              ? incoming.audioClipCount
+              : mergedClips.length,
+        };
+        const prevActive = Boolean(this.snapshot.roomState?.active);
         this.snapshot = {
           ...this.snapshot,
           connectionStatus: 'connected',
-          roomState: state,
+          roomState: nextState,
           parentCount,
           errorMessage: null,
         };
         this.emit();
+
+        // If parent cleared the alert remotely, immediately stop the child's microphone
+        if (
+          this.snapshot.role === 'child' &&
+          prevActive &&
+          !nextState.active &&
+          this.snapshot.audioRecording
+        ) {
+          this.stopAudioRecording();
+        }
+
+        // Notify late-joining parents once per active alert trigger timestamp
+        if (
+          this.snapshot.role === 'parent' &&
+          nextState.active &&
+          nextState.triggeredAt &&
+          this.lastNotifiedTriggeredAt !== nextState.triggeredAt
+        ) {
+          this.lastNotifiedTriggeredAt = nextState.triggeredAt;
+          this.playAlertTone('alert');
+          this.vibratePattern([250, 100, 250, 100, 400]);
+          this.showBrowserNotification(
+            `Active Safety Alert: ${nextState.childName || 'Child'}`,
+            `${nextState.note || 'Safety check-in active'} — monitoring live GPS & audio.`
+          );
+        }
         return;
       }
       if (type === 'safety:alert') {
         const childName = String(msg.childName ?? 'Child');
         const note = String(msg.note ?? 'Safety check-in triggered');
+        const triggeredAt = typeof msg.triggeredAt === 'number' ? msg.triggeredAt : null;
+        if (triggeredAt) this.lastNotifiedTriggeredAt = triggeredAt;
         this.playAlertTone('alert');
         this.vibratePattern([250, 100, 250, 100, 400]);
         this.showBrowserNotification(
@@ -424,7 +476,9 @@ class SafetyClient {
       if (type === 'safety:ack') {
         const by = String(msg.acknowledgedBy ?? 'Parent');
         this.vibratePattern([80, 50, 80]);
-        this.playAlertTone('ack');
+        if (!this.childSilentMode) {
+          this.playAlertTone('ack');
+        }
         this.setNotice(`${by} acknowledged your alert and is monitoring.`);
         return;
       }
@@ -480,7 +534,8 @@ class SafetyClient {
     lng?: number | null;
     accuracyM?: number | null;
   }): Promise<void> {
-    // Tactile eyes-free confirmation
+    // Tactile eyes-free confirmation (keep audio completely silent in Silent Mode)
+    this.childSilentMode = params.silentMode;
     this.vibratePattern([120, 60, 120, 60, 320]);
     if (!params.silentMode) {
       this.playAlertTone('confirm');

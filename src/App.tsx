@@ -3,11 +3,11 @@ import {
   Compass,
   ExternalLink,
   FolderOpen,
+  Image as ImageIcon,
   Navigation,
   Radio,
   RefreshCw,
   Settings,
-  Shield,
   ShieldAlert,
   Volume2,
   VolumeX,
@@ -437,46 +437,49 @@ export default function App() {
                   setActiveTab('safety');
                 }}
                 className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
-                  safetySnap.roomState?.active
+                  safetySnap.role === 'parent' && safetySnap.roomState?.active
                     ? 'bg-rose-600 border-rose-700 text-white animate-pulse'
                     : activeTab === 'safety'
                       ? 'bg-slate-900 border-slate-900 text-amber-400'
                       : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
                 }`}
-                aria-label="Open Child Safety Mode"
+                aria-label={
+                  safetySnap.role === 'parent' ? 'Open Monitor' : 'Open Photo Album'
+                }
               >
-                {safetySnap.roomState?.active ? (
+                {safetySnap.role === 'parent' && safetySnap.roomState?.active ? (
                   <ShieldAlert className="w-3.5 h-3.5" />
                 ) : (
-                  <Shield className="w-3.5 h-3.5" />
+                  <ImageIcon className="w-3.5 h-3.5" />
                 )}
-                <span>Safety</span>
+                <span>{safetySnap.role === 'parent' ? 'Monitor' : 'Album'}</span>
               </button>
               <PWAInstallButton compact />
             </div>
           </div>
 
-          {/* Persistent Child Safety Alert Strip when away from Safety tab */}
-          {safetySnap.roomState?.active && activeTab !== 'safety' && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('safety')}
-              className="w-full border-t border-rose-700 bg-rose-600 hover:bg-rose-700 text-white px-4 py-1.5 text-xs font-bold flex items-center justify-between gap-3 transition-colors"
-            >
-              <span className="inline-flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 animate-pulse shrink-0" />
-                <span>
-                  {safetySnap.role === 'parent'
-                    ? `SAFETY ALERT: ${safetySnap.roomState.childName || 'Child'} needs attention`
-                    : 'SAFETY ALERT ACTIVE — Tracking & sharing location'}
+          {/* Persistent Child Safety Alert Strip — PARENT VIEW ONLY (never revealed on child device) */}
+          {safetySnap.role === 'parent' &&
+            safetySnap.roomState?.active &&
+            activeTab !== 'safety' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('safety')}
+                className="w-full border-t border-rose-700 bg-rose-600 hover:bg-rose-700 text-white px-4 py-1.5 text-xs font-bold flex items-center justify-between gap-3 transition-colors"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 animate-pulse shrink-0" />
+                  <span>
+                    {`SAFETY ALERT: ${safetySnap.roomState.childName || 'Child'} needs attention`}
+                  </span>
                 </span>
-              </span>
-              <span className="underline shrink-0">Open Safety</span>
-            </button>
-          )}
+                <span className="underline shrink-0">Open Safety</span>
+              </button>
+            )}
 
-          {/* Persistent Recording Status Strip across all tabs */}
-          {isLiveOrPaused && (
+          {/* Persistent Recording Status Strip across all tabs — hidden during discreet child alert */}
+          {isLiveOrPaused &&
+            !(safetySnap.role === 'child' && safetySnap.roomState?.active) && (
             <button
               type="button"
               onClick={() => setActiveTab('track')}
