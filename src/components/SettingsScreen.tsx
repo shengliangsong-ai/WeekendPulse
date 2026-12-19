@@ -194,7 +194,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     a.href = url;
     a.download = res.fileName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleClearAllData = async () => {

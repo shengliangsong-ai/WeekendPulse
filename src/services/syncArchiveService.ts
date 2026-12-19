@@ -75,7 +75,7 @@ export function downloadGpxForSession(
   a.href = url;
   a.download = `${session.id}.gpx`;
   a.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function extensionFromMime(mimeType: string, fallbackType: 'photo' | 'video'): string {

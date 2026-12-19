@@ -1,7 +1,10 @@
 import {
+  ArrowLeftRight,
   Camera,
   Copy,
   Download,
+  Flag,
+  Globe2,
   LogOut,
   MapPin,
   Maximize2,
@@ -9,9 +12,11 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Play,
   QrCode,
   Radio,
   Send,
+  Share2,
   SwitchCamera,
   Users,
   Video,
@@ -25,17 +30,49 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {
   distanceUnitLabel,
   formatDistance,
+  formatElapsedClock,
+  formatElevation,
+  formatSpeed,
   haversineMeters,
+  speedUnitLabel,
 } from '../services/gpsFilter';
 import {liveRoomClient} from '../services/liveRoomClient';
-import type {LiveRoomStateSnapshot} from '../types/liveRoom';
-import type {SpeedUnit} from '../types/tracking';
+import {trackingSessionController} from '../services/sessionManager';
+import type {
+  LiveRoomStateSnapshot,
+  RecentRoomEntry,
+} from '../types/liveRoom';
+import type {LiveTrackingSnapshot, SpeedUnit} from '../types/tracking';
 
 interface LiveRoomScreenProps {
   snapshot: LiveRoomStateSnapshot;
+  trackingSnapshot?: LiveTrackingSnapshot;
   speedUnit?: SpeedUnit;
   initialRoomCode?: string | null;
   onConsumeRoomCode?: () => void;
+}
+
+const CHAT_ROOM_CODE_REGEX = /\b\d{2}[A-Z0-9]{4,10}-\d{1,4}\b/gi;
+
+function extractOtherRoomCodes(text: string, currentRoomId: string | null): string[] {
+  const matches = text.match(CHAT_ROOM_CODE_REGEX);
+  if (!matches) return [];
+  const unique = new Set<string>();
+  const current = currentRoomId?.toUpperCase() ?? '';
+  for (const m of matches) {
+    const code = m.toUpperCase();
+    if (code !== current) unique.add(code);
+  }
+  return Array.from(unique);
+}
+
+function formatPeerDistance(meters: number, unit: SpeedUnit): string {
+  const val = unit === 'mph' ? meters / 1609.344 : meters / 1000;
+  const label = distanceUnitLabel(unit);
+  if (val >= 100) {
+    return `${Math.round(val).toLocaleString()} ${label}`;
+  }
+  return `${formatDistance(meters, unit)} ${label}`;
 }
 
 const ROOM_PREFIX_KEY = 'weekend_pulse_room_prefix';
@@ -196,6 +233,7 @@ function VideoTile({
 
 export function LiveRoomScreen({
   snapshot,
+  trackingSnapshot,
   speedUnit = 'mph',
   initialRoomCode = null,
   onConsumeRoomCode,
@@ -206,6 +244,15 @@ export function LiveRoomScreen({
   const [nameInput, setNameInput] = useState(
     () => snapshot.displayName || ''
   );
+  const [groupInput, setGroupInput] = useState(
+    () => snapshot.groupLabel || ''
+  );
+  const [recentRooms, setRecentRooms] = useState<RecentRoomEntry[]>(() =>
+    liveRoomClient.getRecentRooms()
+  );
+  const [showSwitchRoom, setShowSwitchRoom] = useState(false);
+  const [switchCodeInput, setSwitchCodeInput] = useState('');
+  const [autoStartOnCountdown, setAutoStartOnCountdown] = useState(true);
   const [chatInput, setChatInput] = useState('');
   const [handsFreeMode, setHandsFreeMode] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -218,6 +265,16 @@ export function LiveRoomScreen({
   );
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const triggeredStartAtRef = useRef<number | null>(null);
+  const groupDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (groupDebounceRef.current) {
+        window.clearTimeout(groupDebounceRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (initialRoomCode) {
@@ -231,6 +288,10 @@ export function LiveRoomScreen({
   }, []);
 
   useEffect(() => {
+    setRecentRooms(liveRoomClient.getRecentRooms());
+  }, [snapshot.roomId, snapshot.groupLabel]);
+
+  useEffect(() => {
     chatEndRef.current?.scrollIntoView({behavior: 'smooth', block: 'end'});
   }, [snapshot.messages.length]);
 
@@ -239,11 +300,54 @@ export function LiveRoomScreen({
     [snapshot.peers]
   );
 
+  const hasEventCountdown = Boolean(snapshot.eventStart);
+
   useEffect(() => {
     if (!snapshot.activeSpeakerId || !snapshot.speakerStartedAt) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
   }, [snapshot.activeSpeakerId, snapshot.speakerStartedAt]);
+
+  useEffect(() => {
+    if (!hasEventCountdown) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 200);
+    return () => window.clearInterval(id);
+  }, [hasEventCountdown]);
+
+  // Synchronized global event start trigger across time zones using server UTC clock offset
+  useEffect(() => {
+    const ev = snapshot.eventStart;
+    if (!ev) return;
+    const serverNowMs = nowMs + snapshot.serverClockOffsetMs;
+    const remainingMs = ev.startAtMs - serverNowMs;
+    if (remainingMs <= 0 && triggeredStartAtRef.current !== ev.startAtMs) {
+      triggeredStartAtRef.current = ev.startAtMs;
+      if (
+        autoStartOnCountdown &&
+        trackingSnapshot &&
+        (trackingSnapshot.status === 'IDLE' ||
+          trackingSnapshot.status === 'COMPLETED' ||
+          trackingSnapshot.status === 'INTERRUPTED')
+      ) {
+        const title = snapshot.groupLabel
+          ? `${snapshot.groupLabel} — ${snapshot.roomId ?? 'Live Event'}`
+          : `${ev.label}${snapshot.roomId ? ` (${snapshot.roomId})` : ''}`;
+        void trackingSessionController.startNewSession(title);
+      }
+    }
+    if (remainingMs < -8_000) {
+      liveRoomClient.clearEventStart();
+    }
+  }, [
+    snapshot.eventStart,
+    snapshot.serverClockOffsetMs,
+    snapshot.groupLabel,
+    snapshot.roomId,
+    nowMs,
+    autoStartOnCountdown,
+    trackingSnapshot,
+  ]);
 
   useEffect(() => {
     if (!hasSharedLocations) return;
@@ -281,30 +385,46 @@ export function LiveRoomScreen({
   // Desktop Spacebar Push-to-Talk shortcut (ignored while typing)
   useEffect(() => {
     if (!inRoom || handsFreeMode) return;
+    let spaceHolding = false;
     const isEditable = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
     };
+    const releaseIfHolding = () => {
+      if (!spaceHolding) return;
+      spaceHolding = false;
+      const snap = liveRoomClient.getSnapshot();
+      const queued = snap.selfPeerId ? snap.pttQueue.includes(snap.selfPeerId) : false;
+      if (!queued) {
+        liveRoomClient.releaseTalk();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space' || e.repeat || isEditable(e.target)) return;
       e.preventDefault();
+      spaceHolding = true;
       void liveRoomClient.requestTalk();
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code !== 'Space' || isEditable(e.target)) return;
       e.preventDefault();
-      if (snapshot.activeSpeakerId === snapshot.selfPeerId) {
-        liveRoomClient.releaseTalk();
-      }
+      releaseIfHolding();
+    };
+    const onVisibility = () => {
+      if (document.hidden) releaseIfHolding();
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseIfHolding);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseIfHolding);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [inRoom, handsFreeMode, snapshot.activeSpeakerId, snapshot.selfPeerId]);
+  }, [inRoom, handsFreeMode]);
 
   const isSelfTalking =
     Boolean(snapshot.selfPeerId) &&
@@ -332,11 +452,6 @@ export function LiveRoomScreen({
     snapshot.videoStreams.length >= snapshot.maxVideoStreams &&
     !isSelfSharingVideo;
 
-  const handleJoin = (e: React.FormEvent) => {
-    e.preventDefault();
-    liveRoomClient.joinRoom(roomCodeInput, nameInput || 'Explorer');
-  };
-
   const handleSendChat = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = chatInput.trim();
@@ -345,11 +460,35 @@ export function LiveRoomScreen({
     setChatInput('');
   };
 
-  const handleCopyInvite = () => {
+  const handleCopyInvite = async () => {
     if (!inviteUrl) return;
-    void navigator.clipboard?.writeText(inviteUrl);
-    setCopiedInvite(true);
-    window.setTimeout(() => setCopiedInvite(false), 2000);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(inviteUrl);
+        setCopiedInvite(true);
+        window.setTimeout(() => setCopiedInvite(false), 2000);
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = inviteUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (ok) {
+        setCopiedInvite(true);
+        window.setTimeout(() => setCopiedInvite(false), 2000);
+      }
+    } catch {
+      setCopiedInvite(false);
+    }
   };
 
   if (!inRoom) {
@@ -364,7 +503,7 @@ export function LiveRoomScreen({
               Live Walkie-Talkie Room
             </h1>
             <p className="text-sm text-slate-500">
-              Join a shared room for one-at-a-time push-to-talk audio with a wait queue, group text chat, and up to 4 live camera angles at once.
+              Connect local or remote groups in any city or country for push-to-talk audio, synchronized starts, live tracking stats, chat, and up to 4 live camera angles.
             </p>
           </div>
 
@@ -381,19 +520,41 @@ export function LiveRoomScreen({
             </div>
           )}
 
-          <form onSubmit={handleJoin} className="space-y-3.5">
-            <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                Your Name
-              </label>
-              <input
-                type="text"
-                value={nameInput}
-                onChange={(e) => setNameInput(e.target.value)}
-                maxLength={32}
-                placeholder="e.g. Alex"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-semibold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
-              />
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              liveRoomClient.setGroupLabel(groupInput);
+              liveRoomClient.joinRoom(roomCodeInput, nameInput || 'Explorer');
+            }}
+            className="space-y-3.5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Your Name
+                </label>
+                <input
+                  type="text"
+                  value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  maxLength={32}
+                  placeholder="e.g. Alex"
+                  className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-semibold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Group / City (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={groupInput}
+                  onChange={(e) => setGroupInput(e.target.value)}
+                  maxLength={32}
+                  placeholder="e.g. San Francisco"
+                  className="w-full min-h-[46px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-semibold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
+                />
+              </div>
             </div>
 
             <div>
@@ -444,8 +605,49 @@ export function LiveRoomScreen({
             </button>
           </form>
 
+          {recentRooms.length > 0 && (
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Recent Rooms (one-tap switch)
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {recentRooms.map((r) => (
+                  <div
+                    key={r.roomId}
+                    className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRoomCodeInput(r.roomId);
+                        liveRoomClient.setGroupLabel(groupInput);
+                        liveRoomClient.joinRoom(r.roomId, nameInput || 'Explorer');
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-mono font-bold text-slate-800 hover:bg-slate-100 inline-flex items-center gap-1"
+                    >
+                      <span>{r.roomId}</span>
+                      {r.label && (
+                        <span className="font-sans font-medium text-slate-500">
+                          · {r.label}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRecentRooms(liveRoomClient.removeRecentRoom(r.roomId))}
+                      aria-label={`Remove recent room ${r.roomId}`}
+                      className="pr-2 pl-1 py-1 text-slate-400 hover:text-rose-600"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <p className="text-[11px] text-center text-slate-500">
-            Solo GPS tracking works offline as usual. Rooms only activate while you join one.
+            Solo GPS tracking works offline as usual. Rooms work globally across cities and time zones over HTTPS.
           </p>
         </section>
       </div>
@@ -487,6 +689,17 @@ export function LiveRoomScreen({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => {
+                setShowSwitchRoom((v) => !v);
+                setShowQr(false);
+              }}
+              className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-sky-600" />
+              Switch Room
+            </button>
+            <button
+              type="button"
               onClick={handleCopyInvite}
               className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
@@ -495,7 +708,10 @@ export function LiveRoomScreen({
             </button>
             <button
               type="button"
-              onClick={() => setShowQr((v) => !v)}
+              onClick={() => {
+                setShowQr((v) => !v);
+                setShowSwitchRoom(false);
+              }}
               className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
               <QrCode className="w-3.5 h-3.5 text-amber-600" />
@@ -511,6 +727,69 @@ export function LiveRoomScreen({
             </button>
           </div>
         </div>
+
+        {showSwitchRoom && (
+          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3 space-y-2.5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = switchCodeInput
+                  .trim()
+                  .toUpperCase()
+                  .replace(/[^A-Z0-9-]/g, '');
+                if (clean.length >= 3) {
+                  liveRoomClient.joinRoom(clean, nameInput || snapshot.displayName || 'Explorer');
+                  setSwitchCodeInput('');
+                  setShowSwitchRoom(false);
+                }
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={switchCodeInput}
+                onChange={(e) =>
+                  setSwitchCodeInput(
+                    e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24)
+                  )
+                }
+                placeholder="Enter another group's room code..."
+                className="flex-1 min-w-[180px] min-h-[36px] rounded-lg border border-sky-200 bg-white px-3 font-mono text-xs font-bold text-slate-900 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={switchCodeInput.trim().length < 3}
+                className="min-h-[36px] px-3 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-45 text-white text-xs font-semibold"
+              >
+                Join Room
+              </button>
+            </form>
+            {recentRooms.filter((r) => r.roomId !== snapshot.roomId).length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-sky-900 mr-1">Recent:</span>
+                {recentRooms
+                  .filter((r) => r.roomId !== snapshot.roomId)
+                  .map((r) => (
+                    <button
+                      key={r.roomId}
+                      type="button"
+                      onClick={() => {
+                        liveRoomClient.joinRoom(
+                          r.roomId,
+                          nameInput || snapshot.displayName || 'Explorer'
+                        );
+                        setShowSwitchRoom(false);
+                      }}
+                      className="px-2.5 py-1 rounded-full bg-white border border-sky-200 text-[11px] font-mono font-bold text-sky-900 hover:bg-sky-100"
+                    >
+                      {r.roomId}
+                      {r.label ? ` · ${r.label}` : ''}
+                    </button>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {showQr && qrUrl && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-3">
@@ -706,12 +985,20 @@ export function LiveRoomScreen({
                     }
                   }}
                   onPointerUp={() => {
-                    if (isSelfTalking) {
+                    const snap = liveRoomClient.getSnapshot();
+                    const queued = snap.selfPeerId
+                      ? snap.pttQueue.includes(snap.selfPeerId)
+                      : false;
+                    if (!queued) {
                       liveRoomClient.releaseTalk();
                     }
                   }}
                   onPointerCancel={() => {
-                    if (isSelfTalking) {
+                    const snap = liveRoomClient.getSnapshot();
+                    const queued = snap.selfPeerId
+                      ? snap.pttQueue.includes(snap.selfPeerId)
+                      : false;
+                    if (!queued) {
                       liveRoomClient.releaseTalk();
                     }
                   }}
@@ -791,6 +1078,296 @@ export function LiveRoomScreen({
               </div>
             )}
           </section>
+
+          {/* Remote Groups Live Tracking & Synchronized Event Start */}
+          {(() => {
+            const sharingPeers = snapshot.peers
+              .filter((p) => Boolean(p.stats))
+              .sort((a, b) => (b.stats?.distanceM ?? 0) - (a.stats?.distanceM ?? 0));
+            const maxDistanceM = Math.max(
+              100,
+              ...sharingPeers.map((p) => p.stats?.distanceM ?? 0)
+            );
+            const combinedDistanceM = sharingPeers.reduce(
+              (acc, p) => acc + (p.stats?.distanceM ?? 0),
+              0
+            );
+            const activeCount = sharingPeers.filter(
+              (p) => p.stats?.status === 'RECORDING'
+            ).length;
+            const ev = snapshot.eventStart;
+            const serverNowMs = nowMs + snapshot.serverClockOffsetMs;
+            const countdownMs = ev ? ev.startAtMs - serverNowMs : 0;
+            const countdownSec = Math.max(0, Math.ceil(countdownMs / 1000));
+            const isLocalTrackingActive =
+              trackingSnapshot?.status === 'RECORDING' ||
+              trackingSnapshot?.status === 'PAUSED';
+
+            return (
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Globe2 className="w-4 h-4 text-indigo-600" />
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Remote Groups Live Progress ({sharingPeers.length})
+                    </h2>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        liveRoomClient.setShareStatsEnabled(!snapshot.shareStatsEnabled)
+                      }
+                      className={`min-h-[34px] px-3 rounded-xl border text-xs font-semibold ${
+                        snapshot.shareStatsEnabled
+                          ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                          : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {snapshot.shareStatsEnabled ? 'Sharing Stats' : 'Share My Stats'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        liveRoomClient.triggerEventStart(
+                          5,
+                          snapshot.groupLabel
+                            ? `${snapshot.groupLabel} Start`
+                            : 'Simultaneous Event Start'
+                        )
+                      }
+                      className="min-h-[34px] px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Flag className="w-3.5 h-3.5" />
+                      Start Together (5s)
+                    </button>
+                  </div>
+                </div>
+
+                {ev && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold ${
+                      countdownMs > 0
+                        ? 'border-amber-300 bg-amber-50 text-amber-950'
+                        : 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Flag className="w-4 h-4" />
+                      {countdownMs > 0 ? (
+                        <span>
+                          {ev.triggeredByName}: starting in{' '}
+                          <strong className="font-mono text-sm">{countdownSec}…</strong>
+                        </span>
+                      ) : (
+                        <span>GO! Synchronized event start is live across all groups.</span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => liveRoomClient.clearEventStart()}
+                      className="text-[11px] underline opacity-80 hover:opacity-100"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="text"
+                    value={groupInput}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setGroupInput(next);
+                      if (groupDebounceRef.current) {
+                        window.clearTimeout(groupDebounceRef.current);
+                      }
+                      groupDebounceRef.current = window.setTimeout(() => {
+                        liveRoomClient.setGroupLabel(next);
+                        groupDebounceRef.current = null;
+                      }, 500);
+                    }}
+                    onBlur={() => {
+                      if (groupDebounceRef.current) {
+                        window.clearTimeout(groupDebounceRef.current);
+                        groupDebounceRef.current = null;
+                      }
+                      liveRoomClient.setGroupLabel(groupInput);
+                    }}
+                    maxLength={32}
+                    placeholder="Your city / group label (e.g. Tokyo, SF Bay)"
+                    className="flex-1 min-w-[200px] min-h-[36px] rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-900 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                  />
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoStartOnCountdown}
+                      onChange={(e) => setAutoStartOnCountdown(e.target.checked)}
+                    />
+                    Auto-start tracker
+                  </label>
+                  {trackingSnapshot && isLocalTrackingActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prefix = snapshot.groupLabel
+                          ? `${snapshot.groupLabel}`
+                          : nameInput || snapshot.displayName || 'Team';
+                        liveRoomClient.sendChatMessage(
+                          `🏁 ${prefix} — ${formatDistance(trackingSnapshot.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)} · ${formatSpeed(trackingSnapshot.currentSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)} · +${formatElevation(trackingSnapshot.elevationGainM, speedUnit)} · ${formatElapsedClock(trackingSnapshot.elapsedSec)}`
+                        );
+                      }}
+                      className="min-h-[36px] px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                    >
+                      <Share2 className="w-3 h-3" />
+                      Post to Chat
+                    </button>
+                  )}
+                  {trackingSnapshot && !isLocalTrackingActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const title = snapshot.groupLabel
+                          ? `${snapshot.groupLabel} — ${snapshot.roomId ?? 'Live Event'}`
+                          : `Live Event (${snapshot.roomId ?? 'Room'})`;
+                        void trackingSessionController.startNewSession(title);
+                      }}
+                      className="min-h-[36px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <Play className="w-3 h-3 text-amber-400" />
+                      Start My Tracker
+                    </button>
+                  )}
+                </div>
+
+                {sharingPeers.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Works across any city or country with zero GPS privacy exposure—share only live distance, speed, elevation gain, and elapsed time. Start tracking or tap <strong>Start Together (5s)</strong> to compare progress side by side.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 text-[11px] text-slate-600">
+                      <span>
+                        Combined distance:{' '}
+                        <strong className="font-mono text-slate-900">
+                          {formatDistance(combinedDistanceM, speedUnit)}{' '}
+                          {distanceUnitLabel(speedUnit)}
+                        </strong>
+                      </span>
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-mono">
+                          {activeCount} actively recording
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+                            const dUnit = distanceUnitLabel(speedUnit);
+                            const sUnit = speedUnitLabel(speedUnit);
+                            const header = `Rank,Name,Group/City,Status,Distance (${dUnit}),Speed (${sUnit}),Avg Speed (${sUnit}),Elevation Gain,Elapsed`;
+                            const rows = sharingPeers.map((p, idx) => {
+                              const s = p.stats!;
+                              return [
+                                idx + 1,
+                                esc(p.name),
+                                esc(s.groupLabel ?? ''),
+                                s.status,
+                                formatDistance(s.distanceM, speedUnit),
+                                formatSpeed(s.speedMps, speedUnit),
+                                formatSpeed(s.avgSpeedMps, speedUnit),
+                                esc(formatElevation(s.elevationGainM, speedUnit)),
+                                formatElapsedClock(s.elapsedSec),
+                              ].join(',');
+                            });
+                            const blob = new Blob([[header, ...rows].join('\n') + '\n'], {
+                              type: 'text/csv;charset=utf-8',
+                            });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `room-${snapshot.roomId ?? 'event'}-results.csv`;
+                            a.click();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }}
+                          className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                        >
+                          <Download className="w-3 h-3" />
+                          Export CSV
+                        </button>
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      {sharingPeers.map((p, idx) => {
+                        const s = p.stats!;
+                        const pct = Math.min(100, Math.round((s.distanceM / maxDistanceM) * 100));
+                        return (
+                          <div
+                            key={p.id}
+                            className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="font-mono text-[11px] font-bold text-slate-400">
+                                  #{idx + 1}
+                                </span>
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{backgroundColor: p.color}}
+                                />
+                                <span className="font-bold text-slate-900 truncate">
+                                  {p.name}
+                                  {p.id === snapshot.selfPeerId ? ' (You)' : ''}
+                                </span>
+                                {s.groupLabel && (
+                                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-semibold">
+                                    {s.groupLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                                  s.status === 'RECORDING'
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : s.status === 'PAUSED'
+                                      ? 'bg-amber-50 text-amber-800'
+                                      : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {s.status}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{
+                                  width: `${Math.max(s.distanceM > 0 ? 4 : 0, pct)}%`,
+                                  backgroundColor: p.color,
+                                }}
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] font-mono text-slate-600">
+                              <span>
+                                <strong className="text-slate-900">
+                                  {formatDistance(s.distanceM, speedUnit)}{' '}
+                                  {distanceUnitLabel(speedUnit)}
+                                </strong>
+                              </span>
+                              <span>
+                                {formatSpeed(s.speedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+                              </span>
+                              <span>+{formatElevation(s.elevationGainM, speedUnit)}</span>
+                              <span>{formatElapsedClock(s.elapsedSec)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
           {/* Multi-Angle Live Video Grid (Up to 4 Concurrent Cameras) */}
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
@@ -909,14 +1486,36 @@ export function LiveRoomScreen({
             const spanLat = Math.max(0.002, maxLat - minLat);
             const spanLng = Math.max(0.002, maxLng - minLng);
 
+            const maxSpreadM = (() => {
+              let best = 0;
+              for (let i = 0; i < locatedPeers.length; i++) {
+                for (let j = i + 1; j < locatedPeers.length; j++) {
+                  const d = haversineMeters(
+                    locatedPeers[i].location!.lat,
+                    locatedPeers[i].location!.lng,
+                    locatedPeers[j].location!.lat,
+                    locatedPeers[j].location!.lng
+                  );
+                  if (d > best) best = d;
+                }
+              }
+              return best;
+            })();
+            const isRemoteMultiCity = maxSpreadM > 50_000;
+
             return (
               <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <MapPin className="w-4 h-4 text-emerald-600" />
                     <h2 className="text-sm font-bold text-slate-900">
                       Live Group Locations ({locatedPeers.length})
                     </h2>
+                    {isRemoteMultiCity && (
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold uppercase tracking-wider">
+                        Multi-City / Remote
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -1018,7 +1617,7 @@ export function LiveRoomScreen({
                             <span className="font-sans font-semibold">{p.name}</span>
                             <span className="text-slate-400">
                               {distanceFromSelf !== null
-                                ? `${formatDistance(distanceFromSelf, speedUnit)} ${distanceUnitLabel(speedUnit)} away · `
+                                ? `${formatPeerDistance(distanceFromSelf, speedUnit)} away · `
                                 : `${loc.lat.toFixed(4)}, ${loc.lng.toFixed(4)} · `}
                               {ageLabel}
                             </span>
@@ -1057,7 +1656,7 @@ export function LiveRoomScreen({
                   a.href = url;
                   a.download = `room-${snapshot.roomId ?? 'chat'}-log.txt`;
                   a.click();
-                  URL.revokeObjectURL(url);
+                  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                 }}
                 className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
               >
@@ -1075,6 +1674,7 @@ export function LiveRoomScreen({
             ) : (
               snapshot.messages.map((m) => {
                 const mine = m.peerId === snapshot.selfPeerId;
+                const linkedRoomCodes = extractOtherRoomCodes(m.text, snapshot.roomId);
                 return (
                   <div
                     key={m.id}
@@ -1106,6 +1706,26 @@ export function LiveRoomScreen({
                     >
                       {m.text}
                     </div>
+                    {linkedRoomCodes.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mt-1 px-1">
+                        {linkedRoomCodes.map((code) => (
+                          <button
+                            key={code}
+                            type="button"
+                            onClick={() =>
+                              liveRoomClient.joinRoom(
+                                code,
+                                nameInput || snapshot.displayName || 'Explorer'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 hover:bg-sky-100 text-[11px] font-mono font-bold text-sky-900"
+                          >
+                            <ArrowLeftRight className="w-3 h-3" />
+                            Join {code}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })

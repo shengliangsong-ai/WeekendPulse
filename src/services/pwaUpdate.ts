@@ -64,8 +64,13 @@ export async function checkForAppUpdate(): Promise<{
   if (!navigator.onLine) return {status: 'offline'};
 
   // Direct server version/buildTime check works even on iOS Safari when SW checks lag
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 6_000);
   try {
-    const res = await fetch('/api/health', {cache: 'no-store'});
+    const res = await fetch('/api/health', {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
     if (res.ok) {
       const data = (await res.json().catch(() => null)) as {
         version?: string;
@@ -89,6 +94,8 @@ export async function checkForAppUpdate(): Promise<{
     }
   } catch {
     // Fall through to service worker check
+  } finally {
+    window.clearTimeout(timeoutId);
   }
 
   if (!('serviceWorker' in navigator)) return {status: 'unsupported'};

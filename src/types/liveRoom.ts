@@ -5,6 +5,26 @@ export interface PeerLocation {
   accuracyM?: number;
 }
 
+export type LiveTrackingState = 'IDLE' | 'RECORDING' | 'PAUSED';
+
+export interface PeerLiveStats {
+  distanceM: number;
+  speedMps: number;
+  avgSpeedMps: number;
+  elevationGainM: number;
+  elapsedSec: number;
+  status: LiveTrackingState;
+  groupLabel?: string;
+  updatedAt: number;
+}
+
+export interface LiveEventStartSignal {
+  startAtMs: number;
+  triggeredByPeerId: string;
+  triggeredByName: string;
+  label: string;
+}
+
 export interface LiveRoomPeer {
   id: string;
   name: string;
@@ -12,6 +32,7 @@ export interface LiveRoomPeer {
   joinedAt: number;
   isSharingVideo: boolean;
   location?: PeerLocation | null;
+  stats?: PeerLiveStats | null;
 }
 
 export interface LiveChatMessage {
@@ -30,11 +51,18 @@ export interface LiveVideoStreamInfo {
   startedAt: number;
 }
 
+export interface RecentRoomEntry {
+  roomId: string;
+  label?: string;
+  lastJoinedAt: number;
+}
+
 export interface LiveRoomStateSnapshot {
   connectionStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
   roomId: string | null;
   selfPeerId: string | null;
   displayName: string;
+  groupLabel: string;
   peers: LiveRoomPeer[];
   activeSpeakerId: string | null;
   speakerStartedAt: number | null;
@@ -52,6 +80,9 @@ export interface LiveRoomStateSnapshot {
   remoteAudioLevel: number; // 0..1 visual meter while listening
   unreadCount: number;
   shareLocationEnabled: boolean;
+  shareStatsEnabled: boolean;
+  serverClockOffsetMs: number;
+  eventStart: LiveEventStartSignal | null;
 }
 
 export type RtcSignalKind = 'offer' | 'answer' | 'ice';
@@ -73,6 +104,18 @@ export type ClientToServerMessage =
   | {type: 'location:update'; lat: number; lng: number; accuracyM?: number}
   | {type: 'location:clear'}
   | {
+      type: 'stats:update';
+      distanceM: number;
+      speedMps: number;
+      avgSpeedMps: number;
+      elevationGainM: number;
+      elapsedSec: number;
+      status: LiveTrackingState;
+      groupLabel?: string;
+    }
+  | {type: 'stats:clear'}
+  | {type: 'event:start'; countdownSec?: number; label?: string}
+  | {
       type: 'rtc:signal';
       targetPeerId: string;
       streamOwnerId: string;
@@ -93,6 +136,8 @@ export type ServerToClientMessage =
       videoStreams: LiveVideoStreamInfo[];
       maxVideoStreams: number;
       messages: LiveChatMessage[];
+      serverNowMs?: number;
+      eventStart?: LiveEventStartSignal | null;
     }
   | {type: 'room:presence'; peers: LiveRoomPeer[]}
   | {
@@ -106,6 +151,11 @@ export type ServerToClientMessage =
   | {type: 'chat:message'; message: LiveChatMessage}
   | {type: 'video:streams'; videoStreams: LiveVideoStreamInfo[]}
   | {type: 'video:error'; message: string}
+  | {
+      type: 'event:start';
+      eventStart: LiveEventStartSignal;
+      serverNowMs: number;
+    }
   | {
       type: 'rtc:signal';
       fromPeerId: string;

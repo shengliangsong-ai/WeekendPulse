@@ -211,7 +211,7 @@ export function TrackScreen({
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      if (!trackingSessionController.getSnapshot().session) {
+      if (!cameraController.isRecordingVideo()) {
         cameraController.closeCamera();
       }
     };

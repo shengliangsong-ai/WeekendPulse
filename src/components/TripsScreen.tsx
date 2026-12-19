@@ -186,7 +186,7 @@ export function TripsScreen({
       a.href = url;
       a.download = res.fileName;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setSyncNotice(
         `Exported ${targetIds.length} trip(s) into ${res.fileName} (${res.totalFiles} files, SHA-256 verified${
           includeVideosInTransfer ? '' : ', videos skipped'

@@ -144,11 +144,39 @@ async function startServer() {
     });
   });
 
-  // Cached Google Elevation API proxy & diagnostic endpoint
+  // Cached Google Elevation API proxy & diagnostic endpoint (bounded LRU-style cache)
+  const MAX_ELEVATION_CACHE_ENTRIES = 500;
   const elevationProxyCache = new Map<
     string,
     {elevationM: number; resolutionM?: number; expiresAt: number}
   >();
+
+  const readRelayMeta = (metaPath: string): RelayMeta | null => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<RelayMeta>;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.status !== 'string') {
+        return null;
+      }
+      return parsed as RelayMeta;
+    } catch {
+      return null;
+    }
+  };
+
+  const listReceivedChunkIndices = (partDir: string): number[] => {
+    try {
+      return fs
+        .readdirSync(partDir)
+        .map((name) => {
+          const match = /^chunk-(\d{4})\.part$/.exec(name);
+          return match ? Number(match[1]) : -1;
+        })
+        .filter((idx) => Number.isInteger(idx) && idx >= 0)
+        .sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  };
 
   app.get('/api/elevation', async (req, res) => {
     const isDiagnostic = req.query.diagnostic === '1';
@@ -225,6 +253,15 @@ async function startServer() {
           typeof data.results[0].resolution === 'number'
             ? Number(data.results[0].resolution.toFixed(1))
             : undefined;
+        if (elevationProxyCache.size >= MAX_ELEVATION_CACHE_ENTRIES) {
+          for (const [k, v] of elevationProxyCache.entries()) {
+            if (v.expiresAt <= now) elevationProxyCache.delete(k);
+          }
+          if (elevationProxyCache.size >= MAX_ELEVATION_CACHE_ENTRIES) {
+            const oldestKey = elevationProxyCache.keys().next().value;
+            if (oldestKey !== undefined) elevationProxyCache.delete(oldestKey);
+          }
+        }
         elevationProxyCache.set(cacheKey, {
           elevationM,
           resolutionM,
@@ -409,7 +446,11 @@ async function startServer() {
         return;
       }
 
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RelayMeta;
+      const meta = readRelayMeta(metaPath);
+      if (!meta) {
+        res.status(404).json({error: 'Upload session metadata is missing or corrupted.'});
+        return;
+      }
       if (meta.status !== 'uploading' || !meta.totalChunks) {
         res.status(409).json({error: 'Upload session is already finalized.'});
         return;
@@ -436,14 +477,13 @@ async function startServer() {
       }
 
       fs.writeFileSync(chunkPath, buf);
-      const set = new Set(meta.receivedChunks ?? []);
-      set.add(index);
-      meta.receivedChunks = Array.from(set).sort((a, b) => a - b);
+      const receivedChunks = listReceivedChunkIndices(partDir);
+      meta.receivedChunks = receivedChunks;
       fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
 
       res.json({
         ok: true,
-        receivedCount: meta.receivedChunks.length,
+        receivedCount: receivedChunks.length,
         totalChunks: meta.totalChunks,
       });
     }
@@ -464,9 +504,13 @@ async function startServer() {
       return;
     }
 
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RelayMeta;
+    const meta = readRelayMeta(metaPath);
+    if (!meta) {
+      res.status(404).json({error: 'Upload session metadata is missing or corrupted.'});
+      return;
+    }
     const totalChunks = meta.totalChunks ?? 0;
-    const received = new Set(meta.receivedChunks ?? []);
+    const received = new Set(listReceivedChunkIndices(partDir));
     if (meta.status !== 'uploading' || totalChunks < 1 || received.size !== totalChunks) {
       res.status(400).json({error: 'Upload is missing one or more chunks.'});
       return;
@@ -533,7 +577,13 @@ async function startServer() {
       return;
     }
 
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RelayMeta;
+    const meta = readRelayMeta(metaPath);
+    if (!meta) {
+      res.status(404).json({
+        error: 'Transfer code metadata is missing or corrupted. Generate a new code on your phone.',
+      });
+      return;
+    }
     if (meta.status === 'uploading') {
       res.status(409).json({
         error: 'Upload is still in progress on your phone. Try again in a moment.',
@@ -567,6 +617,9 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.all('/api/*', (_req, res) => {
+      res.status(404).json({ok: false, error: 'API endpoint not found.'});
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
@@ -601,6 +654,24 @@ const PEER_COLORS = [
   '#4F46E5',
 ];
 
+interface PeerLiveStatsData {
+  distanceM: number;
+  speedMps: number;
+  avgSpeedMps: number;
+  elevationGainM: number;
+  elapsedSec: number;
+  status: 'IDLE' | 'RECORDING' | 'PAUSED';
+  groupLabel?: string;
+  updatedAt: number;
+}
+
+interface LiveEventStartData {
+  startAtMs: number;
+  triggeredByPeerId: string;
+  triggeredByName: string;
+  label: string;
+}
+
 interface LivePeerConn {
   id: string;
   name: string;
@@ -613,6 +684,8 @@ interface LivePeerConn {
   audioTimestamps: number[];
   lastLocationAt: number;
   location: {lat: number; lng: number; updatedAt: number; accuracyM?: number} | null;
+  lastStatsAt: number;
+  stats: PeerLiveStatsData | null;
 }
 
 interface LiveRoomData {
@@ -632,6 +705,8 @@ interface LiveRoomData {
     timestamp: number;
   }>;
   messageIds: Set<string>;
+  eventStart: LiveEventStartData | null;
+  lastEventStartAt: number;
 }
 
 function normalizeRoomId(raw: unknown): string | null {
@@ -660,6 +735,7 @@ function serializePeers(room: LiveRoomData) {
     joinedAt: p.joinedAt,
     isSharingVideo: room.videoStreams.has(p.id),
     location: p.location,
+    stats: p.stats,
   }));
 }
 
@@ -892,6 +968,8 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
             videoStreams: new Map(),
             messages: [],
             messageIds: new Set(),
+            eventStart: null,
+            lastEventStartAt: 0,
           };
           rooms.set(roomId, room);
         }
@@ -921,9 +999,16 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
           audioTimestamps: [],
           lastLocationAt: previous?.lastLocationAt ?? 0,
           location: previous?.location ?? null,
+          lastStatsAt: previous?.lastStatsAt ?? 0,
+          stats: previous?.stats ?? null,
         };
         room.peers.set(peerId, peer);
         activePeer = peer;
+
+        const nowMs = Date.now();
+        if (room.eventStart && nowMs - room.eventStart.startAtMs > 30_000) {
+          room.eventStart = null;
+        }
 
         sendJson(ws, {
           type: 'room:state',
@@ -937,6 +1022,8 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
           videoStreams: serializeVideoStreams(room),
           maxVideoStreams: MAX_VIDEO_STREAMS_PER_ROOM,
           messages: room.messages,
+          serverNowMs: nowMs,
+          eventStart: room.eventStart,
         });
 
         broadcastJson(
@@ -1083,7 +1170,8 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
           lat < -90 ||
           lat > 90 ||
           lng < -180 ||
-          lng > 180
+          lng > 180 ||
+          (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)
         ) {
           return;
         }
@@ -1119,6 +1207,100 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         return;
       }
 
+      if (type === 'stats:update') {
+        const now = Date.now();
+        if (now - activePeer.lastStatsAt < 3000 && msg.status === activePeer.stats?.status) {
+          return;
+        }
+        const distanceM = Number(msg.distanceM);
+        const speedMps = Number(msg.speedMps);
+        const avgSpeedMps = Number(msg.avgSpeedMps);
+        const elevationGainM = Number(msg.elevationGainM);
+        const elapsedSec = Number(msg.elapsedSec);
+        const status =
+          msg.status === 'RECORDING' || msg.status === 'PAUSED' || msg.status === 'IDLE'
+            ? msg.status
+            : null;
+        if (
+          !status ||
+          !Number.isFinite(distanceM) ||
+          distanceM < 0 ||
+          distanceM > 2_000_000 ||
+          !Number.isFinite(speedMps) ||
+          speedMps < 0 ||
+          speedMps > 200 ||
+          !Number.isFinite(avgSpeedMps) ||
+          avgSpeedMps < 0 ||
+          avgSpeedMps > 200 ||
+          !Number.isFinite(elevationGainM) ||
+          elevationGainM < 0 ||
+          elevationGainM > 50_000 ||
+          !Number.isFinite(elapsedSec) ||
+          elapsedSec < 0 ||
+          elapsedSec > 604_800
+        ) {
+          return;
+        }
+        const groupLabel = sanitizeText(msg.groupLabel, 32) || undefined;
+        activePeer.lastStatsAt = now;
+        activePeer.stats = {
+          distanceM: Number(distanceM.toFixed(1)),
+          speedMps: Number(speedMps.toFixed(2)),
+          avgSpeedMps: Number(avgSpeedMps.toFixed(2)),
+          elevationGainM: Number(elevationGainM.toFixed(1)),
+          elapsedSec: Math.round(elapsedSec),
+          status,
+          ...(groupLabel ? {groupLabel} : {}),
+          updatedAt: now,
+        };
+        broadcastJson(room, {
+          type: 'room:presence',
+          peers: serializePeers(room),
+        });
+        return;
+      }
+
+      if (type === 'stats:clear') {
+        if (activePeer.stats) {
+          activePeer.stats = null;
+          broadcastJson(room, {
+            type: 'room:presence',
+            peers: serializePeers(room),
+          });
+        }
+        return;
+      }
+
+      if (type === 'event:start') {
+        const now = Date.now();
+        if (now - room.lastEventStartAt < 8_000) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Start countdown was just triggered. Wait a few seconds before restarting.',
+          });
+          return;
+        }
+        const rawSec = Number(msg.countdownSec);
+        const countdownSec = Number.isFinite(rawSec)
+          ? Math.max(3, Math.min(15, Math.round(rawSec)))
+          : 5;
+        const label = sanitizeText(msg.label, 48) || 'Group Event Start';
+        const eventStart: LiveEventStartData = {
+          startAtMs: now + countdownSec * 1000,
+          triggeredByPeerId: activePeer.id,
+          triggeredByName: activePeer.name,
+          label,
+        };
+        room.eventStart = eventStart;
+        room.lastEventStartAt = now;
+        broadcastJson(room, {
+          type: 'event:start',
+          eventStart,
+          serverNowMs: now,
+        });
+        return;
+      }
+
       if (type === 'rtc:signal') {
         const targetPeerId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
         const streamOwnerId = typeof msg.streamOwnerId === 'string' ? msg.streamOwnerId : '';
@@ -1127,6 +1309,8 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         const target = room.peers.get(targetPeerId);
         if (!target || target.id === activePeer.id) return;
         if (!room.videoStreams.has(streamOwnerId)) return;
+        // Only allow signaling between a stream publisher and its viewers
+        if (activePeer.id !== streamOwnerId && targetPeerId !== streamOwnerId) return;
         if (!msg.payload || typeof msg.payload !== 'object') return;
         sendJson(target.ws, {
           type: 'rtc:signal',

@@ -542,7 +542,7 @@ export function TripSummaryView({
     a.href = url;
     a.download = res.fileName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setStatusNotice(`Exported portable ZIP (${res.totalFiles} files with SHA-256 manifest).`);
     window.setTimeout(() => setStatusNotice(null), 3500);
   };
@@ -570,7 +570,7 @@ export function TripSummaryView({
     a.href = url;
     a.download = `${session.id}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleGenerateVideo = async () => {

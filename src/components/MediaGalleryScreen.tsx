@@ -36,6 +36,7 @@ export function MediaGalleryScreen() {
   const [editingCaption, setEditingCaption] = useState(false);
   const [draftCaption, setDraftCaption] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const urlCacheRef = useRef<Record<string, string>>({});
 
   const loadAll = useCallback(async () => {
     const [allMedia, allSessions] = await Promise.all([
@@ -75,21 +76,40 @@ export function MediaGalleryScreen() {
       });
   }, [media, tripFilter, typeFilter, searchQuery, sortBy, sessionMap]);
 
-  // Only allocate ObjectURLs for currently filtered media items (plus active preview)
+  // Incrementally manage ObjectURLs for filtered items (plus active preview) to avoid flicker while browsing
   useEffect(() => {
-    const items = [...filtered];
-    if (activePreview && !items.some((m) => m.id === activePreview.id)) {
-      items.push(activePreview);
+    const cache = urlCacheRef.current;
+    const activeItems = [...filtered];
+    if (activePreview && !activeItems.some((m) => m.id === activePreview.id)) {
+      activeItems.push(activePreview);
     }
-    const map: Record<string, string> = {};
-    for (const item of items) {
-      map[item.id] = URL.createObjectURL(item.blob);
+    const activeIds = new Set(activeItems.map((m) => m.id));
+    let changed = false;
+
+    for (const id of Object.keys(cache)) {
+      if (!activeIds.has(id)) {
+        URL.revokeObjectURL(cache[id]);
+        delete cache[id];
+        changed = true;
+      }
     }
-    setObjectUrls(map);
-    return () => {
-      Object.values(map).forEach((u) => URL.revokeObjectURL(u));
-    };
+    for (const item of activeItems) {
+      if (!cache[item.id]) {
+        cache[item.id] = URL.createObjectURL(item.blob);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setObjectUrls({...cache});
+    }
   }, [filtered, activePreview]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(urlCacheRef.current).forEach((u) => URL.revokeObjectURL(u));
+      urlCacheRef.current = {};
+    };
+  }, []);
 
   const activeIndex = activePreview
     ? filtered.findIndex((m) => m.id === activePreview.id)
@@ -226,8 +246,18 @@ export function MediaGalleryScreen() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search captions or trip names..."
-              className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 pl-8 pr-3 text-slate-900 focus:bg-white focus:border-amber-500 focus:outline-none"
+              className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-slate-50 pl-8 pr-8 text-slate-900 focus:bg-white focus:border-amber-500 focus:outline-none"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear media search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           <div className="inline-flex items-center gap-1.5 text-slate-500 mr-0.5">
@@ -285,8 +315,25 @@ export function MediaGalleryScreen() {
       </section>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-          No captured photos or video clips yet. Start a trip to capture media.
+        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 space-y-3">
+          <p>
+            {media.length === 0
+              ? 'No captured photos or video clips yet. Start a trip to capture media.'
+              : 'No media matches your current search or filters.'}
+          </p>
+          {media.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setTripFilter('all');
+                setTypeFilter('all');
+              }}
+              className="min-h-[36px] px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

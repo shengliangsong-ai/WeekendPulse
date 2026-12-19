@@ -88,6 +88,7 @@ export default function App() {
   );
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [stripNowMs, setStripNowMs] = useState(() => Date.now());
   const isOnline = useOnlineStatus();
 
   useEffect(() => {
@@ -114,6 +115,13 @@ export default function App() {
   }, [activeTab]);
 
   useEffect(() => {
+    if (!liveRoomSnap.eventStart) return;
+    setStripNowMs(Date.now());
+    const id = window.setInterval(() => setStripNowMs(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [liveRoomSnap.eventStart]);
+
+  useEffect(() => {
     if (
       liveRoomSnap.shareLocationEnabled &&
       liveRoomSnap.connectionStatus === 'connected' &&
@@ -130,6 +138,43 @@ export default function App() {
     liveRoomSnap.connectionStatus,
     snapshot.lastPoint,
     snapshot.gpsAccuracyM,
+  ]);
+
+  useEffect(() => {
+    if (
+      !liveRoomSnap.shareStatsEnabled ||
+      liveRoomSnap.connectionStatus !== 'connected'
+    ) {
+      return;
+    }
+    const mappedStatus =
+      snapshot.status === 'RECORDING'
+        ? 'RECORDING'
+        : snapshot.status === 'PAUSED'
+          ? 'PAUSED'
+          : 'IDLE';
+    // Only broadcast automatically when tracking is active/paused OR when the user explicitly labels their group
+    if (mappedStatus === 'IDLE' && snapshot.totalDistanceM === 0 && !liveRoomSnap.groupLabel) {
+      return;
+    }
+    liveRoomClient.syncLiveStats({
+      distanceM: snapshot.totalDistanceM,
+      speedMps: snapshot.currentSpeedMps,
+      avgSpeedMps: snapshot.averageSpeedMps,
+      elevationGainM: snapshot.elevationGainM,
+      elapsedSec: snapshot.elapsedSec,
+      status: mappedStatus,
+    });
+  }, [
+    liveRoomSnap.shareStatsEnabled,
+    liveRoomSnap.connectionStatus,
+    liveRoomSnap.groupLabel,
+    snapshot.status,
+    snapshot.totalDistanceM,
+    snapshot.currentSpeedMps,
+    snapshot.averageSpeedMps,
+    snapshot.elevationGainM,
+    snapshot.elapsedSec,
   ]);
 
   useEffect(() => {
@@ -335,6 +380,12 @@ export default function App() {
             const iAmTalking =
               Boolean(liveRoomSnap.selfPeerId) &&
               liveRoomSnap.activeSpeakerId === liveRoomSnap.selfPeerId;
+            const ev = liveRoomSnap.eventStart;
+            const countdownMs = ev
+              ? ev.startAtMs - (stripNowMs + liveRoomSnap.serverClockOffsetMs)
+              : -1;
+            const countdownActive = Boolean(ev && countdownMs > -3000);
+            const countdownSec = Math.max(0, Math.ceil(countdownMs / 1000));
             return (
               <div className="w-full border-t border-slate-200 bg-slate-900 text-white px-4 py-1.5 text-xs flex items-center justify-between gap-3">
                 <button
@@ -344,18 +395,26 @@ export default function App() {
                 >
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      speaker ? 'bg-rose-500 animate-pulse' : 'bg-emerald-400'
+                      countdownActive
+                        ? 'bg-amber-400 animate-ping'
+                        : speaker
+                          ? 'bg-rose-500 animate-pulse'
+                          : 'bg-emerald-400'
                     }`}
                   />
                   <span className="font-mono font-bold text-amber-300 shrink-0">
                     {liveRoomSnap.roomId}
                   </span>
                   <span className="truncate text-slate-200">
-                    {iAmTalking
-                      ? 'You are talking'
-                      : speaker
-                        ? `${speaker.name} is talking`
-                        : 'Channel open'}
+                    {countdownActive
+                      ? countdownMs > 0
+                        ? `Starting in ${countdownSec}…`
+                        : 'GO! Event started'
+                      : iAmTalking
+                        ? 'You are talking'
+                        : speaker
+                          ? `${speaker.name} is talking`
+                          : 'Channel open'}
                   </span>
                   {liveRoomSnap.unreadCount > 0 && (
                     <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono shrink-0">
@@ -416,6 +475,7 @@ export default function App() {
           {activeTab === 'live' && (
             <LiveRoomScreen
               snapshot={liveRoomSnap}
+              trackingSnapshot={snapshot}
               speedUnit={prefs.unit}
               initialRoomCode={initialRoomCode}
               onConsumeRoomCode={() => setInitialRoomCode(null)}

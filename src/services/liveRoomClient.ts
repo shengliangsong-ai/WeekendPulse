@@ -3,13 +3,18 @@ import type {
   LiveChatMessage,
   LiveRoomPeer,
   LiveRoomStateSnapshot,
+  LiveTrackingState,
   LiveVideoStreamInfo,
+  RecentRoomEntry,
   RtcSignalPayload,
   ServerToClientMessage,
 } from '../types/liveRoom';
 
 const CLIENT_ID_KEY = 'weekend_pulse_live_client_id';
 const DISPLAY_NAME_KEY = 'weekend_pulse_live_display_name';
+const GROUP_LABEL_KEY = 'weekend_pulse_live_group_label';
+const RECENT_ROOMS_KEY = 'weekend_pulse_recent_rooms';
+const MAX_RECENT_ROOMS = 6;
 const TARGET_SAMPLE_RATE = 16_000;
 const PCM_FRAME_SAMPLES = 2048; // ~128 ms per frame at 16 kHz (4096 bytes + 1 header byte)
 const ICE_SERVERS: RTCIceServer[] = [
@@ -43,6 +48,68 @@ function getSavedDisplayName(): string {
 function saveDisplayName(name: string): void {
   try {
     window.localStorage.setItem(DISPLAY_NAME_KEY, name.trim().slice(0, 32));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function getSavedGroupLabel(): string {
+  try {
+    return window.localStorage.getItem(GROUP_LABEL_KEY)?.trim().slice(0, 32) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveGroupLabel(label: string): void {
+  try {
+    const clean = label.trim().slice(0, 32);
+    if (clean) {
+      window.localStorage.setItem(GROUP_LABEL_KEY, clean);
+    } else {
+      window.localStorage.removeItem(GROUP_LABEL_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadRecentRooms(): RecentRoomEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_ROOMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is RecentRoomEntry =>
+          Boolean(x) &&
+          typeof x === 'object' &&
+          typeof (x as RecentRoomEntry).roomId === 'string' &&
+          (x as RecentRoomEntry).roomId.length >= 3
+      )
+      .slice(0, MAX_RECENT_ROOMS);
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentRoom(roomId: string, label?: string): void {
+  try {
+    const cleanId = roomId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    if (cleanId.length < 3) return;
+    const existing = loadRecentRooms();
+    const prev = existing.find((r) => r.roomId === cleanId);
+    const cleanLabel = label?.trim().slice(0, 32) || prev?.label;
+    const next: RecentRoomEntry[] = [
+      {
+        roomId: cleanId,
+        ...(cleanLabel ? {label: cleanLabel} : {}),
+        lastJoinedAt: Date.now(),
+      },
+      ...existing.filter((r) => r.roomId !== cleanId),
+    ].slice(0, MAX_RECENT_ROOMS);
+    window.localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(next));
   } catch {
     // Ignore storage quota errors
   }
@@ -125,12 +192,15 @@ class LiveRoomClient {
   private pendingLocalVideoStart = false;
   private isChatVisible = false;
   private lastLocationSentAt = 0;
+  private lastStatsSentAt = 0;
+  private lastStatsStatus: LiveTrackingState | null = null;
 
   private snapshot: LiveRoomStateSnapshot = {
     connectionStatus: 'disconnected',
     roomId: null,
     selfPeerId: null,
     displayName: typeof window !== 'undefined' ? getSavedDisplayName() : '',
+    groupLabel: typeof window !== 'undefined' ? getSavedGroupLabel() : '',
     peers: [],
     activeSpeakerId: null,
     speakerStartedAt: null,
@@ -148,6 +218,9 @@ class LiveRoomClient {
     remoteAudioLevel: 0,
     unreadCount: 0,
     shareLocationEnabled: false,
+    shareStatsEnabled: true,
+    serverClockOffsetMs: 0,
+    eventStart: null,
   };
 
   subscribe(listener: StateListener): () => void {
@@ -347,6 +420,16 @@ class LiveRoomClient {
     saveDisplayName(displayName);
     void this.unlockAudio();
 
+    if (this.snapshot.roomId && this.snapshot.roomId !== roomId) {
+      this.micWanted = false;
+      this.stopMicCapture();
+      this.stopLocalVideoInternal(false);
+      this.closeAllVideoConnections();
+      this.lastLocationSentAt = 0;
+      this.lastStatsSentAt = 0;
+      this.lastStatsStatus = null;
+    }
+
     this.manualDisconnect = false;
     this.desiredRoomId = roomId;
     this.snapshot = {
@@ -354,15 +437,33 @@ class LiveRoomClient {
       displayName,
       errorMessage: null,
       connectionStatus: 'connecting',
+      eventStart: null,
     };
     this.emit();
 
     this.openSocket();
   }
 
+  getRecentRooms(): RecentRoomEntry[] {
+    if (typeof window === 'undefined') return [];
+    return loadRecentRooms();
+  }
+
+  removeRecentRoom(roomId: string): RecentRoomEntry[] {
+    if (typeof window === 'undefined') return [];
+    const next = loadRecentRooms().filter((r) => r.roomId !== roomId);
+    try {
+      window.localStorage.setItem(RECENT_ROOMS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+    return next;
+  }
+
   leaveRoom(): void {
     this.manualDisconnect = true;
     this.desiredRoomId = null;
+    this.micWanted = false;
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -391,9 +492,12 @@ class LiveRoomClient {
       remoteAudioLevel: 0,
       unreadCount: 0,
       shareLocationEnabled: false,
+      eventStart: null,
       errorMessage: null,
     };
     this.lastLocationSentAt = 0;
+    this.lastStatsSentAt = 0;
+    this.lastStatsStatus = null;
     this.emit();
     this.emitVideo();
   }
@@ -446,6 +550,7 @@ class LiveRoomClient {
 
     ws.onclose = () => {
       if (this.ws === ws) this.ws = null;
+      this.micWanted = false;
       this.stopMicCapture();
       this.closeAllVideoConnections();
       if (this.manualDisconnect || !this.desiredRoomId) {
@@ -476,6 +581,13 @@ class LiveRoomClient {
   private handleServerMessage(msg: ServerToClientMessage) {
     if (msg.type === 'room:state') {
       const prevSelf = this.snapshot.selfPeerId;
+      const serverClockOffsetMs =
+        typeof msg.serverNowMs === 'number' && Number.isFinite(msg.serverNowMs)
+          ? msg.serverNowMs - Date.now()
+          : this.snapshot.serverClockOffsetMs;
+      recordRecentRoom(msg.roomId, this.snapshot.groupLabel || undefined);
+      this.lastStatsSentAt = 0;
+      this.lastStatsStatus = null;
       this.snapshot = {
         ...this.snapshot,
         connectionStatus: 'connected',
@@ -489,6 +601,8 @@ class LiveRoomClient {
         videoStreams: msg.videoStreams,
         maxVideoStreams: msg.maxVideoStreams,
         messages: msg.messages,
+        serverClockOffsetMs,
+        eventStart: msg.eventStart ?? null,
         errorMessage: null,
       };
       this.emit();
@@ -500,6 +614,21 @@ class LiveRoomClient {
         this.send({type: 'video:start'});
       }
       this.syncVideoPeerConnections();
+      return;
+    }
+
+    if (msg.type === 'event:start') {
+      const serverClockOffsetMs =
+        typeof msg.serverNowMs === 'number' && Number.isFinite(msg.serverNowMs)
+          ? msg.serverNowMs - Date.now()
+          : this.snapshot.serverClockOffsetMs;
+      this.snapshot = {
+        ...this.snapshot,
+        serverClockOffsetMs,
+        eventStart: msg.eventStart,
+      };
+      this.emit();
+      this.setNotice(`${msg.eventStart.triggeredByName} started a synchronized event countdown!`);
       return;
     }
 
@@ -532,12 +661,18 @@ class LiveRoomClient {
       this.emit();
 
       if (isNowSpeaker && !wasSpeaker) {
+        if (!this.micWanted) {
+          // User already released hold-to-talk before the server grant arrived
+          this.send({type: 'ptt:release'});
+          return;
+        }
         this.playChirp('grant');
         void this.startMicCapture();
         if (wasQueued) {
           this.setNotice("It's your turn to talk — mic is live!");
         }
       } else if (!isNowSpeaker && wasSpeaker) {
+        this.micWanted = false;
         this.playChirp('release');
         this.stopMicCapture();
       } else if (isNowQueued && !wasQueued) {
@@ -631,7 +766,11 @@ class LiveRoomClient {
   }
 
   private async startMicCapture(): Promise<void> {
-    if (this.micStream || this.snapshot.activeSpeakerId !== this.snapshot.selfPeerId) {
+    if (
+      !this.micWanted ||
+      this.micStream ||
+      this.snapshot.activeSpeakerId !== this.snapshot.selfPeerId
+    ) {
       return;
     }
     try {
@@ -701,12 +840,15 @@ class LiveRoomClient {
       this.snapshot = {...this.snapshot, isTransmitting: true};
       this.emit();
     } catch (err) {
+      const shouldRelease =
+        this.micWanted && this.snapshot.activeSpeakerId === this.snapshot.selfPeerId;
+      this.micWanted = false;
       this.setError(
         err instanceof Error
           ? `Microphone error: ${err.message}`
           : 'Microphone permission denied.'
       );
-      if (this.micWanted && this.snapshot.activeSpeakerId === this.snapshot.selfPeerId) {
+      if (shouldRelease) {
         this.send({type: 'ptt:release'});
       }
     }
@@ -818,6 +960,80 @@ class LiveRoomClient {
       lng,
       ...(accuracyM != null && Number.isFinite(accuracyM) ? {accuracyM} : {}),
     });
+  }
+
+  setGroupLabel(rawLabel: string): void {
+    const clean = rawLabel.trim().slice(0, 32);
+    saveGroupLabel(clean);
+    this.snapshot = {...this.snapshot, groupLabel: clean};
+    this.lastStatsSentAt = 0; // push updated group label immediately on next sync
+    if (this.snapshot.roomId) {
+      recordRecentRoom(this.snapshot.roomId, clean || undefined);
+    }
+    this.emit();
+  }
+
+  setShareStatsEnabled(enabled: boolean): void {
+    this.snapshot = {...this.snapshot, shareStatsEnabled: enabled};
+    this.lastStatsSentAt = 0;
+    this.lastStatsStatus = null;
+    this.emit();
+    if (!enabled && this.snapshot.connectionStatus === 'connected') {
+      this.send({type: 'stats:clear'});
+    }
+  }
+
+  syncLiveStats(params: {
+    distanceM: number;
+    speedMps: number;
+    avgSpeedMps: number;
+    elevationGainM: number;
+    elapsedSec: number;
+    status: LiveTrackingState;
+    force?: boolean;
+  }): void {
+    if (
+      !this.snapshot.shareStatsEnabled ||
+      this.snapshot.connectionStatus !== 'connected'
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const statusChanged = params.status !== this.lastStatsStatus;
+    if (!params.force && !statusChanged && now - this.lastStatsSentAt < 4_000) {
+      return;
+    }
+    this.lastStatsSentAt = now;
+    this.lastStatsStatus = params.status;
+    this.send({
+      type: 'stats:update',
+      distanceM: Math.max(0, params.distanceM),
+      speedMps: Math.max(0, params.speedMps),
+      avgSpeedMps: Math.max(0, params.avgSpeedMps),
+      elevationGainM: Math.max(0, params.elevationGainM),
+      elapsedSec: Math.max(0, params.elapsedSec),
+      status: params.status,
+      ...(this.snapshot.groupLabel ? {groupLabel: this.snapshot.groupLabel} : {}),
+    });
+  }
+
+  triggerEventStart(countdownSec = 5, label?: string): void {
+    if (this.snapshot.connectionStatus !== 'connected') {
+      this.setError('Join a room first to start a group countdown.');
+      return;
+    }
+    this.send({
+      type: 'event:start',
+      countdownSec,
+      label: label?.trim().slice(0, 48) || undefined,
+    });
+  }
+
+  clearEventStart(): void {
+    if (this.snapshot.eventStart) {
+      this.snapshot = {...this.snapshot, eventStart: null};
+      this.emit();
+    }
   }
 
   // === Multi-Angle Live Video (Up to 4 Concurrent Streams via WebRTC) ===
