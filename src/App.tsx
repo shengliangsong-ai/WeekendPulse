@@ -3,11 +3,13 @@ import {
   Compass,
   FolderOpen,
   Navigation,
+  Radio,
   RefreshCw,
   Settings,
   WifiOff,
 } from 'lucide-react';
 import {useEffect, useState} from 'react';
+import {LiveRoomScreen} from './components/LiveRoomScreen';
 import {MediaGalleryScreen} from './components/MediaGalleryScreen';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {SettingsScreen} from './components/SettingsScreen';
@@ -16,6 +18,7 @@ import {TripsScreen} from './components/TripsScreen';
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import {formatElapsedClock} from './services/gpsFilter';
 import {idbCache} from './services/indexedDb';
+import {liveRoomClient} from './services/liveRoomClient';
 import {
   APP_VERSION,
   reloadToLatestVersion,
@@ -23,12 +26,13 @@ import {
 } from './services/pwaUpdate';
 import {trackingSessionController} from './services/sessionManager';
 import {initYouTubeAuth} from './services/youtubeAuth';
+import type {LiveRoomStateSnapshot} from './types/liveRoom';
 import type {
   LiveTrackingSnapshot,
   UserPreferences,
 } from './types/tracking';
 
-type ActiveTab = 'track' | 'trips' | 'media' | 'settings';
+type ActiveTab = 'track' | 'trips' | 'live' | 'media' | 'settings';
 
 const DEFAULT_PREFS: UserPreferences = {
   unit: 'mph',
@@ -57,8 +61,14 @@ export default function App() {
       focus: view === 'showcase' ? 'showcase' : view === 'video' ? 'video' : null,
     };
   });
+  const [initialRoomCode, setInitialRoomCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('room') ?? '';
+    const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    return cleaned.length >= 3 ? cleaned : null;
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
-    initialSyncCode || initialTripParam ? 'trips' : 'track'
+    initialRoomCode ? 'live' : initialSyncCode || initialTripParam ? 'trips' : 'track'
   );
   const [selectedTripId, setSelectedTripId] = useState<string | null>(
     () => initialTripParam?.id ?? null
@@ -69,6 +79,9 @@ export default function App() {
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
   const [snapshot, setSnapshot] = useState<LiveTrackingSnapshot>(() =>
     trackingSessionController.getSnapshot()
+  );
+  const [liveRoomSnap, setLiveRoomSnap] = useState<LiveRoomStateSnapshot>(() =>
+    liveRoomClient.getSnapshot()
   );
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
@@ -94,6 +107,7 @@ export default function App() {
 
   useEffect(() => {
     const unsubTrack = trackingSessionController.subscribe(setSnapshot);
+    const unsubLive = liveRoomClient.subscribe(setLiveRoomSnap);
     const unsubYt = initYouTubeAuth();
 
     void (async () => {
@@ -110,6 +124,7 @@ export default function App() {
 
     return () => {
       unsubTrack();
+      unsubLive();
       unsubYt();
     };
   }, []);
@@ -123,6 +138,9 @@ export default function App() {
   const isLiveOrPaused =
     snapshot.status === 'RECORDING' || snapshot.status === 'PAUSED';
 
+  const isLiveRoomConnected =
+    liveRoomSnap.roomId !== null && liveRoomSnap.connectionStatus === 'connected';
+
   const navItems: Array<{
     id: ActiveTab;
     label: string;
@@ -130,6 +148,7 @@ export default function App() {
   }> = [
     {id: 'track', label: 'Track', icon: Navigation},
     {id: 'trips', label: 'Trips', icon: FolderOpen},
+    {id: 'live', label: 'Live', icon: Radio},
     {id: 'media', label: 'Media', icon: Camera},
     {id: 'settings', label: 'Settings', icon: Settings},
   ];
@@ -209,6 +228,9 @@ export default function App() {
                   >
                     <Icon className="w-4 h-4" />
                     <span>{item.label}</span>
+                    {item.id === 'live' && isLiveRoomConnected && (
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    )}
                   </button>
                 );
               })}
@@ -298,6 +320,14 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'live' && (
+            <LiveRoomScreen
+              snapshot={liveRoomSnap}
+              initialRoomCode={initialRoomCode}
+              onConsumeRoomCode={() => setInitialRoomCode(null)}
+            />
+          )}
+
           {activeTab === 'media' && <MediaGalleryScreen />}
 
           {activeTab === 'settings' && (
@@ -308,7 +338,7 @@ export default function App() {
         {/* Mobile Bottom Tab Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur grid grid-cols-4 pb-[env(safe-area-inset-bottom)]"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
         >
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -321,13 +351,16 @@ export default function App() {
                   if (item.id !== 'trips') setSelectedTripId(null);
                   setActiveTab(item.id);
                 }}
-                className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                className={`relative min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
                   active ? 'text-slate-950' : 'text-slate-500'
                 }`}
               >
                 <Icon
                   className={`w-5 h-5 ${active ? 'text-amber-600' : 'text-slate-400'}`}
                 />
+                {item.id === 'live' && isLiveRoomConnected && (
+                  <span className="absolute top-2 right-4 w-2 h-2 rounded-full bg-emerald-500" />
+                )}
                 <span>{item.label}</span>
               </button>
             );

@@ -6,6 +6,7 @@ import http from 'http';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {createServer as createViteServer} from 'vite';
+import {WebSocket, WebSocketServer} from 'ws';
 
 dotenv.config();
 
@@ -549,6 +550,7 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  attachLiveRoomWebSocketServer(httpServer);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -573,6 +575,511 @@ async function startServer() {
   const PORT = Number(process.env.PORT ?? 3000);
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Weekend Pulse server running on http://localhost:${PORT}`);
+  });
+}
+
+// === Real-Time Live Room Hub (Push-to-Talk + Queue + Chat + 4-Angle WebRTC Signaling) ===
+const LIVE_WS_PATH = '/ws/live-room';
+const MAX_LIVE_ROOMS = 40;
+const MAX_PEERS_PER_ROOM = 24;
+const MAX_VIDEO_STREAMS_PER_ROOM = 4;
+const MAX_CHAT_HISTORY = 100;
+const MAX_CHAT_TEXT_LEN = 500;
+const MAX_DISPLAY_NAME_LEN = 32;
+const MAX_PTT_LEASE_MS = 60_000;
+const MAX_AUDIO_FRAME_BYTES = 16_384;
+const MAX_WS_PAYLOAD_BYTES = 128 * 1024;
+const PEER_COLORS = [
+  '#D97706',
+  '#0284C7',
+  '#059669',
+  '#E11D48',
+  '#7C3AED',
+  '#0F766E',
+  '#EA580C',
+  '#4F46E5',
+];
+
+interface LivePeerConn {
+  id: string;
+  name: string;
+  color: string;
+  joinedAt: number;
+  ws: WebSocket;
+  roomId: string;
+  isAlive: boolean;
+  chatTimestamps: number[];
+}
+
+interface LiveRoomData {
+  id: string;
+  peers: Map<string, LivePeerConn>;
+  activeSpeakerId: string | null;
+  speakerStartedAt: number | null;
+  pttQueue: string[];
+  speakerTimer: NodeJS.Timeout | null;
+  videoStreams: Map<string, {ownerPeerId: string; ownerName: string; ownerColor: string; startedAt: number}>;
+  messages: Array<{
+    id: string;
+    peerId: string;
+    peerName: string;
+    peerColor: string;
+    text: string;
+    timestamp: number;
+  }>;
+  messageIds: Set<string>;
+}
+
+function normalizeRoomId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (cleaned.length < 3 || cleaned.length > 24) return null;
+  return cleaned;
+}
+
+function sanitizeText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+function sendJson(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function serializePeers(room: LiveRoomData) {
+  return Array.from(room.peers.values()).map((p) => ({
+    id: p.id,
+    name: p.name,
+    color: p.color,
+    joinedAt: p.joinedAt,
+    isSharingVideo: room.videoStreams.has(p.id),
+  }));
+}
+
+function serializeVideoStreams(room: LiveRoomData) {
+  return Array.from(room.videoStreams.values());
+}
+
+function broadcastJson(room: LiveRoomData, payload: unknown, excludePeerId?: string): void {
+  const serialized = JSON.stringify(payload);
+  for (const peer of room.peers.values()) {
+    if (peer.id !== excludePeerId && peer.ws.readyState === WebSocket.OPEN) {
+      peer.ws.send(serialized);
+    }
+  }
+}
+
+function broadcastPttState(room: LiveRoomData): void {
+  broadcastJson(room, {
+    type: 'ptt:state',
+    activeSpeakerId: room.activeSpeakerId,
+    speakerStartedAt: room.speakerStartedAt,
+    speakerLeaseMs: MAX_PTT_LEASE_MS,
+    pttQueue: room.pttQueue,
+  });
+}
+
+function clearSpeakerTimer(room: LiveRoomData): void {
+  if (room.speakerTimer) {
+    clearTimeout(room.speakerTimer);
+    room.speakerTimer = null;
+  }
+}
+
+function grantFloorToPeer(room: LiveRoomData, peerId: string): void {
+  clearSpeakerTimer(room);
+  room.activeSpeakerId = peerId;
+  room.speakerStartedAt = Date.now();
+  room.pttQueue = room.pttQueue.filter((id) => id !== peerId);
+  room.speakerTimer = setTimeout(() => {
+    if (room.activeSpeakerId === peerId) {
+      releaseFloor(room, peerId);
+    }
+  }, MAX_PTT_LEASE_MS);
+  broadcastPttState(room);
+}
+
+function releaseFloor(room: LiveRoomData, peerId: string): void {
+  if (room.activeSpeakerId !== peerId) return;
+  clearSpeakerTimer(room);
+  room.activeSpeakerId = null;
+  room.speakerStartedAt = null;
+
+  // Hand floor to the next still-connected peer waiting in queue
+  while (room.pttQueue.length > 0) {
+    const nextId = room.pttQueue.shift()!;
+    if (room.peers.has(nextId)) {
+      grantFloorToPeer(room, nextId);
+      return;
+    }
+  }
+  broadcastPttState(room);
+}
+
+function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
+  const rooms = new Map<string, LiveRoomData>();
+
+  const removePeerFromRoom = (peer: LivePeerConn) => {
+    const room = rooms.get(peer.roomId);
+    if (!room) return;
+    const current = room.peers.get(peer.id);
+    if (!current || current.ws !== peer.ws) return;
+
+    room.peers.delete(peer.id);
+    room.pttQueue = room.pttQueue.filter((id) => id !== peer.id);
+    if (room.activeSpeakerId === peer.id) {
+      releaseFloor(room, peer.id);
+    } else {
+      broadcastPttState(room);
+    }
+
+    const removedVideo = room.videoStreams.delete(peer.id);
+    if (removedVideo) {
+      broadcastJson(room, {
+        type: 'video:streams',
+        videoStreams: serializeVideoStreams(room),
+      });
+    }
+
+    if (room.peers.size === 0) {
+      clearSpeakerTimer(room);
+      rooms.delete(room.id);
+      return;
+    }
+
+    broadcastJson(room, {
+      type: 'room:presence',
+      peers: serializePeers(room),
+    });
+  };
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host || 'localhost'}`);
+      pathname = reqUrl.pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname !== LIVE_WS_PATH) {
+      // Leave other upgrade paths (e.g. Vite HMR) alone
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const room of rooms.values()) {
+      for (const peer of room.peers.values()) {
+        if (!peer.isAlive) {
+          peer.ws.terminate();
+          removePeerFromRoom(peer);
+          continue;
+        }
+        peer.isAlive = false;
+        if (peer.ws.readyState === WebSocket.OPEN) {
+          peer.ws.ping();
+        }
+      }
+    }
+  }, 25_000);
+  wss.on('close', () => clearInterval(heartbeat));
+
+  wss.on('connection', (ws: WebSocket) => {
+    let activePeer: LivePeerConn | null = null;
+
+    ws.on('pong', () => {
+      if (activePeer) activePeer.isAlive = true;
+    });
+
+    ws.on('close', () => {
+      if (activePeer) {
+        removePeerFromRoom(activePeer);
+        activePeer = null;
+      }
+    });
+
+    ws.on('error', () => {
+      if (activePeer) {
+        removePeerFromRoom(activePeer);
+        activePeer = null;
+      }
+    });
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        // Real-time binary Int16LE PCM walkie-talkie audio — strictly gated to activeSpeakerId
+        if (!activePeer) return;
+        const room = rooms.get(activePeer.roomId);
+        if (!room || room.activeSpeakerId !== activePeer.id) return;
+        const buf = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data);
+        if (buf.length < 3 || buf.length > MAX_AUDIO_FRAME_BYTES) return;
+        if (buf[0] !== 1) return; // version header byte
+        for (const other of room.peers.values()) {
+          if (other.id !== activePeer.id && other.ws.readyState === WebSocket.OPEN) {
+            other.ws.send(buf, {binary: true});
+          }
+        }
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        sendJson(ws, {type: 'room:error', message: 'Malformed message payload.'});
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+
+      if (type === 'room:join') {
+        const roomId = normalizeRoomId(msg.roomId);
+        if (!roomId) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Room code must be 3–24 letters, numbers, or dashes.',
+          });
+          return;
+        }
+        const displayName = sanitizeText(msg.displayName, MAX_DISPLAY_NAME_LEN) || 'Explorer';
+        const rawClientId = sanitizeText(msg.clientId, 48).replace(/[^A-Za-z0-9_-]/g, '');
+        const peerId = rawClientId.length >= 6 ? rawClientId : crypto.randomUUID();
+
+        if (activePeer) {
+          removePeerFromRoom(activePeer);
+          activePeer = null;
+        }
+
+        let room = rooms.get(roomId);
+        if (!room) {
+          if (rooms.size >= MAX_LIVE_ROOMS) {
+            sendJson(ws, {type: 'room:error', message: 'Maximum active rooms reached. Try again later.'});
+            return;
+          }
+          room = {
+            id: roomId,
+            peers: new Map(),
+            activeSpeakerId: null,
+            speakerStartedAt: null,
+            pttQueue: [],
+            speakerTimer: null,
+            videoStreams: new Map(),
+            messages: [],
+            messageIds: new Set(),
+          };
+          rooms.set(roomId, room);
+        }
+
+        if (!room.peers.has(peerId) && room.peers.size >= MAX_PEERS_PER_ROOM) {
+          sendJson(ws, {type: 'room:error', message: 'This room is full (24 participants max).'});
+          return;
+        }
+
+        // Cleanly replace stale socket if same clientId reconnects
+        const previous = room.peers.get(peerId);
+        if (previous && previous.ws !== ws) {
+          previous.ws.close(1000, 'Reconnected from same client');
+        }
+
+        const color =
+          previous?.color ?? PEER_COLORS[room.peers.size % PEER_COLORS.length];
+        const peer: LivePeerConn = {
+          id: peerId,
+          name: displayName,
+          color,
+          joinedAt: previous?.joinedAt ?? Date.now(),
+          ws,
+          roomId,
+          isAlive: true,
+          chatTimestamps: [],
+        };
+        room.peers.set(peerId, peer);
+        activePeer = peer;
+
+        sendJson(ws, {
+          type: 'room:state',
+          roomId: room.id,
+          selfPeerId: peerId,
+          peers: serializePeers(room),
+          activeSpeakerId: room.activeSpeakerId,
+          speakerStartedAt: room.speakerStartedAt,
+          speakerLeaseMs: MAX_PTT_LEASE_MS,
+          pttQueue: room.pttQueue,
+          videoStreams: serializeVideoStreams(room),
+          maxVideoStreams: MAX_VIDEO_STREAMS_PER_ROOM,
+          messages: room.messages,
+        });
+
+        broadcastJson(
+          room,
+          {
+            type: 'room:presence',
+            peers: serializePeers(room),
+          },
+          peerId
+        );
+        return;
+      }
+
+      if (!activePeer) {
+        sendJson(ws, {type: 'room:error', message: 'Join a room first.'});
+        return;
+      }
+      const room = rooms.get(activePeer.roomId);
+      if (!room) return;
+
+      if (type === 'room:leave') {
+        removePeerFromRoom(activePeer);
+        activePeer = null;
+        return;
+      }
+
+      if (type === 'ptt:request') {
+        if (!room.activeSpeakerId || !room.peers.has(room.activeSpeakerId)) {
+          grantFloorToPeer(room, activePeer.id);
+        } else if (room.activeSpeakerId === activePeer.id) {
+          // Idempotent
+          broadcastPttState(room);
+        } else if (!room.pttQueue.includes(activePeer.id)) {
+          room.pttQueue.push(activePeer.id);
+          broadcastPttState(room);
+        }
+        return;
+      }
+
+      if (type === 'ptt:release') {
+        if (room.activeSpeakerId === activePeer.id) {
+          releaseFloor(room, activePeer.id);
+        } else {
+          room.pttQueue = room.pttQueue.filter((id) => id !== activePeer!.id);
+          broadcastPttState(room);
+        }
+        return;
+      }
+
+      if (type === 'ptt:cancel-queue') {
+        const before = room.pttQueue.length;
+        room.pttQueue = room.pttQueue.filter((id) => id !== activePeer!.id);
+        if (room.pttQueue.length !== before) {
+          broadcastPttState(room);
+        }
+        return;
+      }
+
+      if (type === 'chat:send') {
+        const now = Date.now();
+        activePeer.chatTimestamps = activePeer.chatTimestamps.filter((t) => now - t < 4000);
+        if (activePeer.chatTimestamps.length >= 6) {
+          sendJson(ws, {type: 'room:error', message: 'Sending messages too fast. Please wait a second.'});
+          return;
+        }
+        const text = sanitizeText(msg.text, MAX_CHAT_TEXT_LEN);
+        if (!text) return;
+        const rawId = sanitizeText(msg.id, 64).replace(/[^A-Za-z0-9_-]/g, '');
+        const msgId = rawId.length >= 4 ? rawId : crypto.randomUUID();
+        if (room.messageIds.has(msgId)) return; // idempotent
+
+        activePeer.chatTimestamps.push(now);
+        const chatMsg = {
+          id: msgId,
+          peerId: activePeer.id,
+          peerName: activePeer.name,
+          peerColor: activePeer.color,
+          text,
+          timestamp: now,
+        };
+        room.messages.push(chatMsg);
+        room.messageIds.add(msgId);
+        if (room.messages.length > MAX_CHAT_HISTORY) {
+          const removed = room.messages.shift();
+          if (removed) room.messageIds.delete(removed.id);
+        }
+        broadcastJson(room, {type: 'chat:message', message: chatMsg});
+        return;
+      }
+
+      if (type === 'video:start') {
+        if (room.videoStreams.has(activePeer.id)) {
+          sendJson(ws, {
+            type: 'video:streams',
+            videoStreams: serializeVideoStreams(room),
+          });
+          return;
+        }
+        if (room.videoStreams.size >= MAX_VIDEO_STREAMS_PER_ROOM) {
+          sendJson(ws, {
+            type: 'video:error',
+            message: `All ${MAX_VIDEO_STREAMS_PER_ROOM} live camera slots are currently in use. Wait for someone to stop sharing.`,
+          });
+          return;
+        }
+        room.videoStreams.set(activePeer.id, {
+          ownerPeerId: activePeer.id,
+          ownerName: activePeer.name,
+          ownerColor: activePeer.color,
+          startedAt: Date.now(),
+        });
+        broadcastJson(room, {
+          type: 'video:streams',
+          videoStreams: serializeVideoStreams(room),
+        });
+        broadcastJson(room, {
+          type: 'room:presence',
+          peers: serializePeers(room),
+        });
+        return;
+      }
+
+      if (type === 'video:stop') {
+        const deleted = room.videoStreams.delete(activePeer.id);
+        if (deleted) {
+          broadcastJson(room, {
+            type: 'video:streams',
+            videoStreams: serializeVideoStreams(room),
+          });
+          broadcastJson(room, {
+            type: 'room:presence',
+            peers: serializePeers(room),
+          });
+        }
+        return;
+      }
+
+      if (type === 'rtc:signal') {
+        const targetPeerId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+        const streamOwnerId = typeof msg.streamOwnerId === 'string' ? msg.streamOwnerId : '';
+        const kind = msg.kind;
+        if (kind !== 'offer' && kind !== 'answer' && kind !== 'ice') return;
+        const target = room.peers.get(targetPeerId);
+        if (!target || target.id === activePeer.id) return;
+        if (!room.videoStreams.has(streamOwnerId)) return;
+        if (!msg.payload || typeof msg.payload !== 'object') return;
+        sendJson(target.ws, {
+          type: 'rtc:signal',
+          fromPeerId: activePeer.id,
+          streamOwnerId,
+          kind,
+          payload: msg.payload,
+        });
+      }
+    });
   });
 }
 
