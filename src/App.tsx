@@ -1,6 +1,7 @@
 import {
   Camera,
   Compass,
+  ExternalLink,
   FolderOpen,
   Navigation,
   Radio,
@@ -334,6 +335,20 @@ export default function App() {
             <SettingsScreen prefs={prefs} onUpdatePrefs={setPrefs} />
           )}
         </main>
+
+        <footer className="max-w-5xl mx-auto px-4 pt-2 pb-6 text-center text-xs text-slate-500 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+          <span className="font-mono">Weekend Pulse v{APP_VERSION}</span>
+          <span className="text-slate-300">·</span>
+          <a
+            href="https://github.com/Shengliang/BayPeloton"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-amber-700 hover:underline"
+          >
+            <span>Source &amp; Clone on GitHub</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </footer>
 
         {/* Mobile Bottom Tab Bar */}
         <nav

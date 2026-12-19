@@ -29,13 +29,68 @@ interface LiveRoomScreenProps {
   onConsumeRoomCode?: () => void;
 }
 
-function generateRoomCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = 'WP-';
-  for (let i = 0; i < 4; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)];
+const ROOM_PREFIX_KEY = 'weekend_pulse_room_prefix';
+const ROOM_SEQ_KEY = 'weekend_pulse_room_seq';
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars
+
+function createRandomPrefix(): string {
+  const year = String(new Date().getFullYear()).slice(-2);
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
   }
-  return out;
+  let suffix = '';
+  for (let i = 0; i < bytes.length; i++) {
+    suffix += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
+  }
+  return `${year}${suffix}`;
+}
+
+function getOrCreateRoomPrefix(): string {
+  try {
+    const existing = window.localStorage.getItem(ROOM_PREFIX_KEY)?.trim().toUpperCase();
+    if (existing && /^[A-Z0-9]{6,12}$/.test(existing)) {
+      return existing;
+    }
+    const created = createRandomPrefix();
+    window.localStorage.setItem(ROOM_PREFIX_KEY, created);
+    window.localStorage.setItem(ROOM_SEQ_KEY, '1');
+    return created;
+  } catch {
+    return createRandomPrefix();
+  }
+}
+
+function peekCurrentRoomCode(): string {
+  try {
+    const prefix = getOrCreateRoomPrefix();
+    const rawSeq = Number(window.localStorage.getItem(ROOM_SEQ_KEY) ?? '1');
+    const seq = Number.isFinite(rawSeq) && rawSeq >= 1 ? Math.floor(rawSeq) : 1;
+    return `${prefix}-${seq}`;
+  } catch {
+    return `${createRandomPrefix()}-1`;
+  }
+}
+
+function nextRoomCode(resetPrefix = false): string {
+  try {
+    let prefix = resetPrefix ? createRandomPrefix() : getOrCreateRoomPrefix();
+    let seq = 1;
+    if (resetPrefix) {
+      window.localStorage.setItem(ROOM_PREFIX_KEY, prefix);
+    } else {
+      const rawSeq = Number(window.localStorage.getItem(ROOM_SEQ_KEY) ?? '1');
+      seq = Number.isFinite(rawSeq) && rawSeq >= 1 ? Math.floor(rawSeq) + 1 : 2;
+    }
+    window.localStorage.setItem(ROOM_SEQ_KEY, String(seq));
+    return `${prefix}-${seq}`;
+  } catch {
+    return `${createRandomPrefix()}-1`;
+  }
 }
 
 function VideoTile({
@@ -136,7 +191,7 @@ export function LiveRoomScreen({
   onConsumeRoomCode,
 }: LiveRoomScreenProps) {
   const [roomCodeInput, setRoomCodeInput] = useState(
-    () => initialRoomCode || 'GROUP-1'
+    () => initialRoomCode || peekCurrentRoomCode()
   );
   const [nameInput, setNameInput] = useState(
     () => snapshot.displayName || ''
@@ -332,15 +387,25 @@ export function LiveRoomScreen({
                       e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24)
                     )
                   }
-                  placeholder="GROUP-1"
+                  placeholder="26K7M4P9-1"
                   className="flex-1 min-h-[46px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 font-mono text-base font-bold tracking-wider text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
                 />
                 <button
                   type="button"
-                  onClick={() => setRoomCodeInput(generateRoomCode())}
+                  onClick={() => setRoomCodeInput(nextRoomCode(false))}
                   className="min-h-[46px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
                 >
-                  New Code
+                  Next Room
+                </button>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+                <span>Unique random prefix numbered 1 to N</span>
+                <button
+                  type="button"
+                  onClick={() => setRoomCodeInput(nextRoomCode(true))}
+                  className="font-semibold text-amber-700 hover:underline"
+                >
+                  New prefix
                 </button>
               </div>
             </div>

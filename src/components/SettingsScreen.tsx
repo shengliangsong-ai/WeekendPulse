@@ -1,8 +1,10 @@
 import {
   Activity,
   CheckCircle2,
+  Copy,
   Database,
   Download,
+  ExternalLink,
   FileUp,
   HardDrive,
   Heart,
@@ -69,6 +71,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [hrBusy, setHrBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [copiedClone, setCopiedClone] = useState(false);
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
@@ -716,6 +719,45 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         <p className="text-xs text-slate-500">
           Reloading refreshes only the app shell and cached files — your saved trips, GPS tracks, photos, and videos in IndexedDB stay untouched.
         </p>
+
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="text-xs text-slate-600 min-w-0">
+            <span className="font-semibold text-slate-900">Source Code:</span>{' '}
+            <a
+              href="https://github.com/Shengliang/BayPeloton"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-amber-700 hover:underline font-mono break-all"
+            >
+              github.com/Shengliang/BayPeloton
+            </a>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(
+                  'git clone https://github.com/Shengliang/BayPeloton.git'
+                );
+                setCopiedClone(true);
+                window.setTimeout(() => setCopiedClone(false), 2000);
+              }}
+              className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              {copiedClone ? 'Copied clone cmd' : 'Copy git clone'}
+            </button>
+            <a
+              href="https://github.com/Shengliang/BayPeloton"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[36px] px-3 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+              Open GitHub
+            </a>
+          </div>
+        </div>
       </section>
     </div>
   );

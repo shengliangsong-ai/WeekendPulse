@@ -5,6 +5,9 @@
 1. **Offline Recording:** Collect structured GPS tracks, elevation, speed, optional Web Bluetooth heart rate, and geo-tagged photos and video clips directly in browser **IndexedDB**.
 2. **Phone-to-Computer Sync:** Move complete trips (with SHA-256 verification) from phone to computer using a temporary 6-digit **Transfer Relay** (QR code + chunked uploads up to **250 MB**) or portable **ZIP / GPX / JSON / PDF** exports.
 3. **Video Generation, Showcase & YouTube Publishing:** Render a customizable fast-forward trip recap video in the browser (default **100×** speed scale), present the trip in a dynamic **Showcase View**, and upload directly to your own **YouTube** channel with auto-generated chapters.
+4. **Live Walkie-Talkie & Multi-Cam Rooms *(Optional)*:** Coordinate group outings in real time with a push-to-talk audio channel (FIFO talk queue), room text chat, and up to **4 simultaneous live camera angles**.
+
+> **Source Code & Clone:** [`https://github.com/Shengliang/BayPeloton`](https://github.com/Shengliang/BayPeloton)
 
 ---
 
@@ -33,6 +36,32 @@
 - **Dynamic Trip Showcase (`Showcase View`):** Editorial presentation template for any trip (`?trip=<id>&view=showcase` on the same device), displaying the saved or YouTube video, key metrics, interactive map + elevation/speed chart, chronological photo/clip timeline with telemetry, **Export HTML** (self-contained offline HTML report with embedded SVG route/charts & compact photo thumbnails), and PDF/print export.
 - **YouTube Publishing:** Direct browser OAuth upload (in-memory token only) with **auto-generated chapter timestamps**, progress bar, **Cancel Upload**, expired-session recovery (**Reconnect Google**), automatic thumbnail resizing under YouTube's **2 MB limit**, and manual YouTube link saving when OAuth isn't configured.
 
+### 4. Live Walkie-Talkie & Multi-Cam Rooms (`Live` Tab)
+- **Unique Room Codes (`YYXXXXXX-N`):** Each device generates a persistent crypto-random prefix (2-digit year + 6 unambiguous base32 chars, >1 billion combinations/year) followed by sequential room numbers `-1`, `-2`, … (`Next Room` increments; `New prefix` rotates). Share rooms via one-tap **Invite Link** (`/?room=CODE`) or QR code.
+- **Push-to-Talk Walkie-Talkie with Queue:** Server-authoritative single-speaker floor control with a **60-second safety lease**, live audio level meters, **Hold to Talk**, desktop `Space` shortcut, hands-free **Tap-to-Talk** toggle, speaker mute, and iOS **Enable Sound** unlock. If someone else is talking, others automatically enter a **FIFO wait queue** and receive the mic in order when the speaker releases or disconnects.
+- **Room Text Chat:** Real-time WebSocket chat with idempotent message deduplication, rate limiting (6 messages per 4 seconds per user), and a 100-message in-memory history buffer sent on join/reconnect.
+- **Up to 4 Simultaneous Live Video Angles:** Any **4 participants** can broadcast camera-only WebRTC video at the same time (with **Flip Cam** support). Everyone else can view all 4 angles simultaneously in a responsive grid or tap any stream to spotlight it. Voice stays on the push-to-talk channel to prevent multi-camera audio echo.
+- **Background Listening:** Switching between **Live** and **Track** keeps the room connection and audio listener active so you can check your GPS route without leaving the channel.
+
+#### Live Room Limits & Scaling Notes
+
+| Metric / Scenario | Current Status | Details & Limitations |
+| :--- | :--- | :--- |
+| **Active rooms** | `40` max | Ephemeral in-memory state on the Node server (cleared on server restart). |
+| **Participants per room** | `24` max | Hard-capped in `server.ts` (`MAX_PEERS_PER_ROOM`). |
+| **Simultaneous video broadcasters** | `4` max | Strictly enforced server-side (`MAX_VIDEO_STREAMS_PER_ROOM`). |
+| **PTT speaker lease / audio** | `60s` max | 16 kHz mono Int16 PCM over WebSocket; audio from non-speakers is dropped server-side. |
+| **Chat history / length** | `100` msgs / `500` chars | Rate-limited to `6` messages per `4s` per participant. |
+| **Small group (~2–10 viewers)** | **Works well today** | Peer-to-peer WebRTC uses Google STUN servers with zero extra media server cost. |
+| **Medium event (~25–100 viewers)** | **Video does NOT scale P2P** | Chat and 1-speaker PTT audio can handle ~50–100 users if `MAX_PEERS_PER_ROOM` is raised (~26 Mbps outbound on the server for 100 PCM listeners), **but P2P WebRTC video fails**: uploading 100 separate ~1 Mbps copies from a single phone requires ~100 Mbps mobile upload. |
+| **TikTok-scale (100–10,000+ viewers)** | **Needs SFU / relay** | Requires a dedicated media server or streaming service such as **LiveKit**, **Cloudflare Stream / Calls**, **Mux**, or **YouTube Live (RTMP/HLS)** so broadcasters upload **once** and the server fans out video to all viewers with optional recording/replay. |
+
+Additional practical limitations:
+- **Strict NATs / Firewalls:** Direct peer-to-peer WebRTC video uses STUN only (no TURN relay). Restrictive corporate Wi-Fi or certain cellular carriers may block direct video connections; audio and text chat continue over WebSocket.
+- **Mobile Backgrounding & Battery:** Streaming live video and GPS simultaneously drains battery quickly and uses mobile data. On iOS Safari, locking the screen may suspend audio/camera capture.
+- **Cross-Device Persistence:** Room messages and state are live-only (not stored in IndexedDB or a database).
+- **Testing Status:** Multi-client WebSocket behavior (join/presence, PTT floor & FIFO queue, binary audio gating, duplicate chat rejection, 4-camera cap, and WebRTC signaling relay) has been verified with automated server tests. Real-world audio/video across multiple physical phones on cellular networks should still be field-tested before large events.
+
 ---
 
 ## Quick Start
@@ -42,8 +71,10 @@
 - *(Optional)* A **Google Maps Platform API key** with the **Elevation API** enabled (used by `/api/elevation` for optional elevation backfill).
 - *(Optional)* Firebase Web Auth credentials (`VITE_FIREBASE_*`) with Google Sign-In and **YouTube Data API v3** enabled for direct browser YouTube uploads.
 
-### 2. Install & Configure
+### 2. Clone, Install & Configure
 ```bash
+git clone https://github.com/Shengliang/BayPeloton.git
+cd BayPeloton
 npm install
 cp .env.example .env
 ```
@@ -74,6 +105,7 @@ npm start      # Runs production server
 | `/api/sync-relay/:code/chunk` | `POST` | Uploads an individual binary ZIP chunk (≤ 8 MB per chunk). |
 | `/api/sync-relay/:code/complete` | `POST` | Assembles uploaded chunks, verifies ZIP magic bytes, and marks ready. |
 | `/api/sync-relay/:code` | `GET` | Downloads the relayed ZIP archive to the receiving computer. |
+| `/ws/live-room` | `WS` | Real-time Live Room hub (presence, push-to-talk floor & queue, binary PCM audio, chat, and WebRTC video signaling). |
 
 All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path-confined, and automatically pruned after 30 minutes (max 15 active slots).
 
@@ -82,17 +114,19 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 ## Project Structure
 
 ```text
-├── server.ts                          # Express + Vite server (/api/health, /api/elevation, /api/sync-relay*)
+├── server.ts                          # Express + Vite server (/api/*, /ws/live-room WebSocket hub)
 ├── src/
-│   ├── App.tsx                        # App shell, tab navigation, ?sync= & ?trip=&view=showcase deep-links
+│   ├── App.tsx                        # App shell, 5-tab nav, ?sync=, ?room=, & ?trip=&view=showcase deep-links
 │   ├── types/
 │   │   ├── tracking.ts                # TrackingSession, GpsPointRecord, MediaRecord, VideoExportConfig
+│   │   ├── liveRoom.ts                # Shared Live Room WebSocket, PTT, chat & WebRTC signaling types
 │   │   └── cycling.ts                 # Shared ElevationSample / LatLngPoint & legacy compatibility types
 │   ├── components/
 │   │   ├── TrackScreen.tsx            # Live GPS recording, full-screen zoom camera, flip/torch, dim mode
-│   │   ├── TripsScreen.tsx            # Trip history, 6-digit relay send/receive, QR code, ZIP/GPX sync
+│   │   ├── TripsScreen.tsx            # Trip history, totals strip, 6-digit relay send/receive, QR code, ZIP/GPX sync
 │   │   ├── TripSummaryView.tsx        # Trip studio: map, charts, media filter, video studio & YouTube upload
 │   │   ├── TripShowcaseView.tsx       # Dynamic editorial trip template with video hero & moment timeline
+│   │   ├── LiveRoomScreen.tsx         # Push-to-talk walkie-talkie + queue, chat & 4-angle WebRTC live video grid
 │   │   ├── MediaGalleryScreen.tsx     # Saved photos/clips gallery with search, sort, captions & keyboard preview
 │   │   ├── SettingsScreen.tsx         # Units, sensors, offline packs, per-trip storage breakdown & version updates
 │   │   ├── OfflineTrailMap.tsx        # Offline vector & Google Map renderer with Route/Speed/Elev coloring
@@ -102,14 +136,15 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │   └── services/
 │       ├── sessionManager.ts          # GPS tracking state machine, auto-pause, Wake Lock & recovery
 │       ├── gpsFilter.ts               # Filtering, distance/gain math, unit formatting
-│       ├── indexedDb.ts               # Persistent IndexedDB storage for sessions, GPS points & media blobs
+│       ├── indexedDb.ts               # Persistent IndexedDB storage (incl. lightweight key/cursor stats)
+│       ├── liveRoomClient.ts          # WebSocket room client, PCM walkie-talkie audio & WebRTC video mesh
 │       ├── mediaCaptureService.ts     # Camera stream, digital/hardware zoom, canvas recorder, imports
 │       ├── offlineMapPackService.ts   # Cached offline vector trail/road/water features & DEM tiles
 │       ├── elevationService.ts        # Multi-source elevation lookup & backfill
 │       ├── geocodingService.ts        # Optional reverse geocoding for start/end addresses
 │       ├── exifGps.ts                 # EXIF GPS extraction for imported photos
 │       ├── syncArchiveService.ts      # SHA-256 ZIP export/import (incl. recap video), GPX & chunked relay client
-│       ├── pwaUpdate.ts               # Build version metadata, /api/health update check & safe cache reload
+│       ├── pwaUpdate.ts               # Build version/buildTime metadata, /api/health check & safe cache reload
 │       ├── tripHtmlExport.ts          # Standalone offline HTML showcase exporter
 │       ├── tripPdfService.ts          # Printable PDF summary generator (incl. Trip Notes)
 │       ├── videoGenerator.ts          # Canvas + MediaRecorder video renderer, size cap & YouTube chapters
@@ -126,3 +161,4 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 - **Local-First Storage:** Trips, GPS points, photos, and videos stay in your browser's IndexedDB unless you explicitly export them, send them through the temporary 30-minute transfer relay, or upload a rendered video to your own YouTube channel.
 - **Credentials & Tokens:** Server-side API keys stay in environment variables (`process.env`), and Google/YouTube OAuth access tokens are kept strictly in JavaScript memory (never written to `localStorage` or `sessionStorage`).
 - **Temporary Relay Safeguards:** Relay uploads check ZIP magic bytes (`PK\x03\x04`), enforce size and rate limits, prevent path traversal, and auto-expire after 30 minutes.
+- **Live Room Safeguards:** Room codes, names, and chat messages are sanitized and length-limited on the server; chat renders strictly as plain text; push-to-talk audio forwarding, the FIFO queue, and the 4-camera cap are all enforced server-side.
