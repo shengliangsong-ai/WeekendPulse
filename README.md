@@ -39,21 +39,22 @@
 ### 4. Live Walkie-Talkie & Multi-Cam Rooms (`Live` Tab)
 - **Unique Room Codes (`YYXXXXXX-N`):** Each device generates a persistent crypto-random prefix (2-digit year + 6 unambiguous base32 chars, >1 billion combinations/year) followed by sequential room numbers `-1`, `-2`, … (`Next Room` increments; `New prefix` rotates). Share rooms via one-tap **Invite Link** (`/?room=CODE`) or QR code.
 - **Push-to-Talk Walkie-Talkie with Queue:** Server-authoritative single-speaker floor control with a **60-second safety lease**, live audio level meters, **Hold to Talk**, desktop `Space` shortcut, hands-free **Tap-to-Talk** toggle, speaker mute, and iOS **Enable Sound** unlock. If someone else is talking, others automatically enter a **FIFO wait queue** and receive the mic in order when the speaker releases or disconnects.
-- **Room Text Chat:** Real-time WebSocket chat with idempotent message deduplication, rate limiting (6 messages per 4 seconds per user), and a 100-message in-memory history buffer sent on join/reconnect.
+- **Room Text Chat:** Real-time WebSocket chat with idempotent message deduplication, rate limiting (6 messages per 4 seconds per user), a 100-message in-memory history buffer sent on join/reconnect, quick trail check-in buttons (`👍 Ready`, `✋ Wait up`, `🚴 On my way`, `⚠️ Regroup`), and one-tap **Export .txt** chat log download.
 - **Up to 4 Simultaneous Live Video Angles:** Any **4 participants** can broadcast camera-only WebRTC video at the same time (with **Flip Cam** support). Everyone else can view all 4 angles simultaneously in a responsive grid or tap any stream to spotlight it. Voice stays on the push-to-talk channel to prevent multi-camera audio echo.
-- **Background Listening:** Switching between **Live** and **Track** keeps the room connection and audio listener active so you can check your GPS route without leaving the channel.
+- **Optional Live Group Location Map:** Off by default for privacy. Anyone actively tracking can toggle **Share My Location** to broadcast coordinates every ~10 seconds (throttled and validated on the server) onto a lightweight SVG room map with zero Google Maps API quota usage.
+- **Background Listening & Mini-Bar:** Switching between **Live** and **Track** keeps the room connection and audio listener active, displaying a persistent mini-bar (who is talking, unread message badge, quick mute, and one-tap return to **Live**).
 
 #### Live Room Limits & Scaling Notes
 
 | Metric / Scenario | Current Status | Details & Limitations |
 | :--- | :--- | :--- |
 | **Active rooms** | `40` max | Ephemeral in-memory state on the Node server (cleared on server restart). |
-| **Participants per room** | `24` max | Hard-capped in `server.ts` (`MAX_PEERS_PER_ROOM`). |
+| **Participants per room** | `100` max | Hard-capped in `server.ts` (`MAX_PEERS_PER_ROOM`). |
 | **Simultaneous video broadcasters** | `4` max | Strictly enforced server-side (`MAX_VIDEO_STREAMS_PER_ROOM`). |
-| **PTT speaker lease / audio** | `60s` max | 16 kHz mono Int16 PCM over WebSocket; audio from non-speakers is dropped server-side. |
+| **PTT speaker lease / audio** | `60s` max | 16 kHz mono Int16 PCM over WebSocket; audio from non-speakers is dropped and rate-limited (`20` packets/sec). |
 | **Chat history / length** | `100` msgs / `500` chars | Rate-limited to `6` messages per `4s` per participant. |
 | **Small group (~2–10 viewers)** | **Works well today** | Peer-to-peer WebRTC uses Google STUN servers with zero extra media server cost. |
-| **Medium event (~25–100 viewers)** | **Video does NOT scale P2P** | Chat and 1-speaker PTT audio can handle ~50–100 users if `MAX_PEERS_PER_ROOM` is raised (~26 Mbps outbound on the server for 100 PCM listeners), **but P2P WebRTC video fails**: uploading 100 separate ~1 Mbps copies from a single phone requires ~100 Mbps mobile upload. |
+| **Medium event (~25–100 viewers)** | **Video does NOT scale P2P** | Chat and 1-speaker PTT audio support up to `100` people (~26 Mbps outbound on the server for 100 PCM listeners), **but P2P WebRTC video fails**: uploading 100 separate ~1 Mbps copies from a single phone requires ~100 Mbps mobile upload. A heads-up banner appears automatically once >10 people join. |
 | **TikTok-scale (100–10,000+ viewers)** | **Needs SFU / relay** | Requires a dedicated media server or streaming service such as **LiveKit**, **Cloudflare Stream / Calls**, **Mux**, or **YouTube Live (RTMP/HLS)** so broadcasters upload **once** and the server fans out video to all viewers with optional recording/replay. |
 
 Additional practical limitations:

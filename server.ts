@@ -581,13 +581,14 @@ async function startServer() {
 // === Real-Time Live Room Hub (Push-to-Talk + Queue + Chat + 4-Angle WebRTC Signaling) ===
 const LIVE_WS_PATH = '/ws/live-room';
 const MAX_LIVE_ROOMS = 40;
-const MAX_PEERS_PER_ROOM = 24;
+const MAX_PEERS_PER_ROOM = 100;
 const MAX_VIDEO_STREAMS_PER_ROOM = 4;
 const MAX_CHAT_HISTORY = 100;
 const MAX_CHAT_TEXT_LEN = 500;
 const MAX_DISPLAY_NAME_LEN = 32;
 const MAX_PTT_LEASE_MS = 60_000;
 const MAX_AUDIO_FRAME_BYTES = 16_384;
+const MAX_AUDIO_PACKETS_PER_SEC = 20;
 const MAX_WS_PAYLOAD_BYTES = 128 * 1024;
 const PEER_COLORS = [
   '#D97706',
@@ -609,6 +610,9 @@ interface LivePeerConn {
   roomId: string;
   isAlive: boolean;
   chatTimestamps: number[];
+  audioTimestamps: number[];
+  lastLocationAt: number;
+  location: {lat: number; lng: number; updatedAt: number; accuracyM?: number} | null;
 }
 
 interface LiveRoomData {
@@ -655,6 +659,7 @@ function serializePeers(room: LiveRoomData) {
     color: p.color,
     joinedAt: p.joinedAt,
     isSharingVideo: room.videoStreams.has(p.id),
+    location: p.location,
   }));
 }
 
@@ -828,6 +833,10 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
             : Buffer.from(data);
         if (buf.length < 3 || buf.length > MAX_AUDIO_FRAME_BYTES) return;
         if (buf[0] !== 1) return; // version header byte
+        const now = Date.now();
+        activePeer.audioTimestamps = activePeer.audioTimestamps.filter((t) => now - t < 1000);
+        if (activePeer.audioTimestamps.length >= MAX_AUDIO_PACKETS_PER_SEC) return;
+        activePeer.audioTimestamps.push(now);
         for (const other of room.peers.values()) {
           if (other.id !== activePeer.id && other.ws.readyState === WebSocket.OPEN) {
             other.ws.send(buf, {binary: true});
@@ -888,7 +897,7 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         }
 
         if (!room.peers.has(peerId) && room.peers.size >= MAX_PEERS_PER_ROOM) {
-          sendJson(ws, {type: 'room:error', message: 'This room is full (24 participants max).'});
+          sendJson(ws, {type: 'room:error', message: `This room is full (${MAX_PEERS_PER_ROOM} participants max).`});
           return;
         }
 
@@ -909,6 +918,9 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
           roomId,
           isAlive: true,
           chatTimestamps: [],
+          audioTimestamps: [],
+          lastLocationAt: previous?.lastLocationAt ?? 0,
+          location: previous?.location ?? null,
         };
         room.peers.set(peerId, peer);
         activePeer = peer;
@@ -1054,6 +1066,51 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
             type: 'video:streams',
             videoStreams: serializeVideoStreams(room),
           });
+          broadcastJson(room, {
+            type: 'room:presence',
+            peers: serializePeers(room),
+          });
+        }
+        return;
+      }
+
+      if (type === 'location:update') {
+        const lat = Number(msg.lat);
+        const lng = Number(msg.lng);
+        if (
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lng) ||
+          lat < -90 ||
+          lat > 90 ||
+          lng < -180 ||
+          lng > 180
+        ) {
+          return;
+        }
+        const now = Date.now();
+        if (now - activePeer.lastLocationAt < 4000) return; // throttle
+        activePeer.lastLocationAt = now;
+        const rawAcc = msg.accuracyM;
+        const accuracyM =
+          typeof rawAcc === 'number' && Number.isFinite(rawAcc) && rawAcc >= 0
+            ? Math.round(rawAcc)
+            : undefined;
+        activePeer.location = {
+          lat: Number(lat.toFixed(5)),
+          lng: Number(lng.toFixed(5)),
+          updatedAt: now,
+          ...(accuracyM !== undefined ? {accuracyM} : {}),
+        };
+        broadcastJson(room, {
+          type: 'room:presence',
+          peers: serializePeers(room),
+        });
+        return;
+      }
+
+      if (type === 'location:clear') {
+        if (activePeer.location) {
+          activePeer.location = null;
           broadcastJson(room, {
             type: 'room:presence',
             peers: serializePeers(room),

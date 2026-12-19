@@ -123,6 +123,8 @@ class LiveRoomClient {
   private remoteStreams = new Map<string, MediaStream>(); // key = streamOwnerId
   private peerStatuses = new Map<string, string>(); // key = streamOwnerId
   private pendingLocalVideoStart = false;
+  private isChatVisible = false;
+  private lastLocationSentAt = 0;
 
   private snapshot: LiveRoomStateSnapshot = {
     connectionStatus: 'disconnected',
@@ -144,6 +146,8 @@ class LiveRoomClient {
     isTransmitting: false,
     micLevel: 0,
     remoteAudioLevel: 0,
+    unreadCount: 0,
+    shareLocationEnabled: false,
   };
 
   subscribe(listener: StateListener): () => void {
@@ -385,8 +389,11 @@ class LiveRoomClient {
       isTransmitting: false,
       micLevel: 0,
       remoteAudioLevel: 0,
+      unreadCount: 0,
+      shareLocationEnabled: false,
       errorMessage: null,
     };
+    this.lastLocationSentAt = 0;
     this.emit();
     this.emitVideo();
   }
@@ -548,7 +555,12 @@ class LiveRoomClient {
       // Idempotent dedupe by message id
       if (this.snapshot.messages.some((m) => m.id === msg.message.id)) return;
       const next = [...this.snapshot.messages, msg.message].slice(-100);
-      this.snapshot = {...this.snapshot, messages: next};
+      const isMine = msg.message.peerId === this.snapshot.selfPeerId;
+      const nextUnread =
+        this.isChatVisible || isMine
+          ? this.snapshot.unreadCount
+          : this.snapshot.unreadCount + 1;
+      this.snapshot = {...this.snapshot, messages: next, unreadCount: nextUnread};
       this.emit();
       return;
     }
@@ -738,6 +750,43 @@ class LiveRoomClient {
         ? crypto.randomUUID()
         : `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     this.send({type: 'chat:send', id, text});
+  }
+
+  setChatViewed(viewed: boolean): void {
+    this.isChatVisible = viewed;
+    if (viewed && this.snapshot.unreadCount > 0) {
+      this.snapshot = {...this.snapshot, unreadCount: 0};
+      this.emit();
+    }
+  }
+
+  setShareLocationEnabled(enabled: boolean): void {
+    this.snapshot = {...this.snapshot, shareLocationEnabled: enabled};
+    this.emit();
+    if (!enabled) {
+      this.lastLocationSentAt = 0;
+      if (this.snapshot.connectionStatus === 'connected') {
+        this.send({type: 'location:clear'});
+      }
+    }
+  }
+
+  syncLocation(lat: number, lng: number, accuracyM?: number | null): void {
+    if (
+      !this.snapshot.shareLocationEnabled ||
+      this.snapshot.connectionStatus !== 'connected'
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastLocationSentAt < 10_000) return;
+    this.lastLocationSentAt = now;
+    this.send({
+      type: 'location:update',
+      lat,
+      lng,
+      ...(accuracyM != null && Number.isFinite(accuracyM) ? {accuracyM} : {}),
+    });
   }
 
   // === Multi-Angle Live Video (Up to 4 Concurrent Streams via WebRTC) ===

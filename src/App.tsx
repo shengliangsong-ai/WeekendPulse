@@ -7,6 +7,8 @@ import {
   Radio,
   RefreshCw,
   Settings,
+  Volume2,
+  VolumeX,
   WifiOff,
 } from 'lucide-react';
 import {useEffect, useState} from 'react';
@@ -99,12 +101,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (initialSyncCode && typeof window !== 'undefined') {
+    if ((initialSyncCode || initialRoomCode) && typeof window !== 'undefined') {
       const url = new URL(window.location.href);
-      url.searchParams.delete('sync');
+      if (initialSyncCode) url.searchParams.delete('sync');
+      if (initialRoomCode) url.searchParams.delete('room');
       window.history.replaceState({}, '', url.pathname + url.search + url.hash);
     }
-  }, [initialSyncCode]);
+  }, [initialSyncCode, initialRoomCode]);
+
+  useEffect(() => {
+    liveRoomClient.setChatViewed(activeTab === 'live');
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (
+      liveRoomSnap.shareLocationEnabled &&
+      liveRoomSnap.connectionStatus === 'connected' &&
+      snapshot.lastPoint
+    ) {
+      liveRoomClient.syncLocation(
+        snapshot.lastPoint.latitude,
+        snapshot.lastPoint.longitude,
+        snapshot.gpsAccuracyM
+      );
+    }
+  }, [
+    liveRoomSnap.shareLocationEnabled,
+    liveRoomSnap.connectionStatus,
+    snapshot.lastPoint,
+    snapshot.gpsAccuracyM,
+  ]);
 
   useEffect(() => {
     const unsubTrack = trackingSessionController.subscribe(setSnapshot);
@@ -230,7 +256,13 @@ export default function App() {
                     <Icon className="w-4 h-4" />
                     <span>{item.label}</span>
                     {item.id === 'live' && isLiveRoomConnected && (
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      liveRoomSnap.unreadCount > 0 ? (
+                        <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono leading-none">
+                          {liveRoomSnap.unreadCount > 9 ? '9+' : liveRoomSnap.unreadCount}
+                        </span>
+                      ) : (
+                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                      )
                     )}
                   </button>
                 );
@@ -295,6 +327,66 @@ export default function App() {
               </span>
             </button>
           )}
+          {/* Persistent Live Walkie-Talkie Strip when away from Live tab */}
+          {isLiveRoomConnected && activeTab !== 'live' && (() => {
+            const speaker = liveRoomSnap.peers.find(
+              (p) => p.id === liveRoomSnap.activeSpeakerId
+            );
+            const iAmTalking =
+              Boolean(liveRoomSnap.selfPeerId) &&
+              liveRoomSnap.activeSpeakerId === liveRoomSnap.selfPeerId;
+            return (
+              <div className="w-full border-t border-slate-200 bg-slate-900 text-white px-4 py-1.5 text-xs flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('live')}
+                  className="flex items-center gap-2 min-w-0 hover:text-amber-300 transition-colors"
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      speaker ? 'bg-rose-500 animate-pulse' : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span className="font-mono font-bold text-amber-300 shrink-0">
+                    {liveRoomSnap.roomId}
+                  </span>
+                  <span className="truncate text-slate-200">
+                    {iAmTalking
+                      ? 'You are talking'
+                      : speaker
+                        ? `${speaker.name} is talking`
+                        : 'Channel open'}
+                  </span>
+                  {liveRoomSnap.unreadCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono shrink-0">
+                      {liveRoomSnap.unreadCount} new
+                    </span>
+                  )}
+                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => liveRoomClient.toggleSpeakerMuted()}
+                    className="p-1 rounded hover:bg-white/10 text-slate-200"
+                    aria-label={liveRoomSnap.speakerMuted ? 'Unmute room audio' : 'Mute room audio'}
+                  >
+                    {liveRoomSnap.speakerMuted ? (
+                      <VolumeX className="w-4 h-4 text-rose-400" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 text-emerald-400" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('live')}
+                    className="text-[11px] font-semibold text-amber-300 hover:underline"
+                  >
+                    Open
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </header>
 
         {/* Main Screen Container */}
@@ -374,7 +466,13 @@ export default function App() {
                   className={`w-5 h-5 ${active ? 'text-amber-600' : 'text-slate-400'}`}
                 />
                 {item.id === 'live' && isLiveRoomConnected && (
-                  <span className="absolute top-2 right-4 w-2 h-2 rounded-full bg-emerald-500" />
+                  liveRoomSnap.unreadCount > 0 ? (
+                    <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center">
+                      {liveRoomSnap.unreadCount > 9 ? '9+' : liveRoomSnap.unreadCount}
+                    </span>
+                  ) : (
+                    <span className="absolute top-2 right-4 w-2 h-2 rounded-full bg-emerald-500" />
+                  )
                 )}
                 <span>{item.label}</span>
               </button>

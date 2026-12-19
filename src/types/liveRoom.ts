@@ -1,9 +1,17 @@
+export interface PeerLocation {
+  lat: number;
+  lng: number;
+  updatedAt: number;
+  accuracyM?: number;
+}
+
 export interface LiveRoomPeer {
   id: string;
   name: string;
   color: string;
   joinedAt: number;
   isSharingVideo: boolean;
+  location?: PeerLocation | null;
 }
 
 export interface LiveChatMessage {
@@ -42,6 +50,8 @@ export interface LiveRoomStateSnapshot {
   isTransmitting: boolean;
   micLevel: number; // 0..1 visual meter while talking
   remoteAudioLevel: number; // 0..1 visual meter while listening
+  unreadCount: number;
+  shareLocationEnabled: boolean;
 }
 
 export type RtcSignalKind = 'offer' | 'answer' | 'ice';
@@ -60,6 +70,8 @@ export type ClientToServerMessage =
   | {type: 'chat:send'; id: string; text: string}
   | {type: 'video:start'}
   | {type: 'video:stop'}
+  | {type: 'location:update'; lat: number; lng: number; accuracyM?: number}
+  | {type: 'location:clear'}
   | {
       type: 'rtc:signal';
       targetPeerId: string;
