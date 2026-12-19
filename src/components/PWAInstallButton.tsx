@@ -1,6 +1,7 @@
 import {Check, Copy, Download, Share, Smartphone, X} from 'lucide-react';
 import {useState} from 'react';
 import {usePWAInstall} from '../hooks/usePWAInstall';
+import {copyTextToClipboard} from '../services/clipboard';
 
 export function PWAInstallButton({compact = false}: {compact?: boolean}) {
   const {isInstallable, isInstalled, isIOS, iosBrowser, install} = usePWAInstall();
@@ -13,12 +14,10 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
     typeof window !== 'undefined' ? window.location.origin : '';
 
   const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(currentUrl);
+    const ok = await copyTextToClipboard(currentUrl);
+    if (ok) {
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      // Ignore clipboard rejection
     }
   };
 

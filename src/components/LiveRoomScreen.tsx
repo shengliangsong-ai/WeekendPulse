@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {useEffect, useMemo, useRef, useState} from 'react';
+import {copyTextToClipboard} from '../services/clipboard';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -48,6 +49,8 @@ interface LiveRoomScreenProps {
   snapshot: LiveRoomStateSnapshot;
   trackingSnapshot?: LiveTrackingSnapshot;
   speedUnit?: SpeedUnit;
+  autoStartOnCountdown?: boolean;
+  onToggleAutoStart?: (enabled: boolean) => void;
   initialRoomCode?: string | null;
   onConsumeRoomCode?: () => void;
 }
@@ -235,6 +238,8 @@ export function LiveRoomScreen({
   snapshot,
   trackingSnapshot,
   speedUnit = 'mph',
+  autoStartOnCountdown = true,
+  onToggleAutoStart,
   initialRoomCode = null,
   onConsumeRoomCode,
 }: LiveRoomScreenProps) {
@@ -252,7 +257,6 @@ export function LiveRoomScreen({
   );
   const [showSwitchRoom, setShowSwitchRoom] = useState(false);
   const [switchCodeInput, setSwitchCodeInput] = useState('');
-  const [autoStartOnCountdown, setAutoStartOnCountdown] = useState(true);
   const [chatInput, setChatInput] = useState('');
   const [handsFreeMode, setHandsFreeMode] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -265,7 +269,6 @@ export function LiveRoomScreen({
   );
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
-  const triggeredStartAtRef = useRef<number | null>(null);
   const groupDebounceRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -314,40 +317,6 @@ export function LiveRoomScreen({
     const id = window.setInterval(() => setNowMs(Date.now()), 200);
     return () => window.clearInterval(id);
   }, [hasEventCountdown]);
-
-  // Synchronized global event start trigger across time zones using server UTC clock offset
-  useEffect(() => {
-    const ev = snapshot.eventStart;
-    if (!ev) return;
-    const serverNowMs = nowMs + snapshot.serverClockOffsetMs;
-    const remainingMs = ev.startAtMs - serverNowMs;
-    if (remainingMs <= 0 && triggeredStartAtRef.current !== ev.startAtMs) {
-      triggeredStartAtRef.current = ev.startAtMs;
-      if (
-        autoStartOnCountdown &&
-        trackingSnapshot &&
-        (trackingSnapshot.status === 'IDLE' ||
-          trackingSnapshot.status === 'COMPLETED' ||
-          trackingSnapshot.status === 'INTERRUPTED')
-      ) {
-        const title = snapshot.groupLabel
-          ? `${snapshot.groupLabel} — ${snapshot.roomId ?? 'Live Event'}`
-          : `${ev.label}${snapshot.roomId ? ` (${snapshot.roomId})` : ''}`;
-        void trackingSessionController.startNewSession(title);
-      }
-    }
-    if (remainingMs < -8_000) {
-      liveRoomClient.clearEventStart();
-    }
-  }, [
-    snapshot.eventStart,
-    snapshot.serverClockOffsetMs,
-    snapshot.groupLabel,
-    snapshot.roomId,
-    nowMs,
-    autoStartOnCountdown,
-    trackingSnapshot,
-  ]);
 
   useEffect(() => {
     if (!hasSharedLocations) return;
@@ -461,32 +430,11 @@ export function LiveRoomScreen({
   };
 
   const handleCopyInvite = async () => {
-    if (!inviteUrl) return;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(inviteUrl);
-        setCopiedInvite(true);
-        window.setTimeout(() => setCopiedInvite(false), 2000);
-        return;
-      }
-    } catch {
-      // Fallback below
-    }
-    try {
-      const textarea = document.createElement('textarea');
-      textarea.value = inviteUrl;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(textarea);
-      if (ok) {
-        setCopiedInvite(true);
-        window.setTimeout(() => setCopiedInvite(false), 2000);
-      }
-    } catch {
+    const ok = await copyTextToClipboard(inviteUrl);
+    if (ok) {
+      setCopiedInvite(true);
+      window.setTimeout(() => setCopiedInvite(false), 2000);
+    } else {
       setCopiedInvite(false);
     }
   };
@@ -1203,7 +1151,7 @@ export function LiveRoomScreen({
                     <input
                       type="checkbox"
                       checked={autoStartOnCountdown}
-                      onChange={(e) => setAutoStartOnCountdown(e.target.checked)}
+                      onChange={(e) => onToggleAutoStart?.(e.target.checked)}
                     />
                     Auto-start tracker
                   </label>

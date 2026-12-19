@@ -10,6 +10,7 @@ import {
   Video,
 } from 'lucide-react';
 import {useMemo, useState} from 'react';
+import {copyTextToClipboard} from '../services/clipboard';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -191,15 +192,13 @@ export function TripShowcaseView({
   const clipCount = mediaList.filter((m) => m.mediaType === 'video').length;
 
   const handleCopyShareLink = async () => {
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set('trip', session.id);
-      url.searchParams.set('view', 'showcase');
-      await navigator.clipboard.writeText(url.toString());
-      setCopiedLink(true);
+    const url = new URL(window.location.href);
+    url.searchParams.set('trip', session.id);
+    url.searchParams.set('view', 'showcase');
+    const ok = await copyTextToClipboard(url.toString());
+    setCopiedLink(ok);
+    if (ok) {
       window.setTimeout(() => setCopiedLink(false), 2500);
-    } catch {
-      setCopiedLink(false);
     }
   };
 

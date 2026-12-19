@@ -840,6 +840,428 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
     });
   };
 
+  const SAFETY_WS_PATH = '/ws/safety';
+  const MAX_SAFETY_ROOMS = 60;
+  const MAX_SAFETY_BREADCRUMBS = 200;
+  const MAX_SAFETY_AUDIO_CLIPS = 12;
+  const MAX_SAFETY_AUDIO_BASE64_LEN = 520_000; // ~380 KB binary (~15s opus/aac)
+  const SAFETY_ROOM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+  const ALLOWED_SAFETY_AUDIO_MIMES = new Set([
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg',
+    'audio/aac',
+    'audio/mpeg',
+    'audio/wav',
+  ]);
+
+  interface SafetyMember {
+    ws: WebSocket;
+    role: 'child' | 'parent';
+    name: string;
+    code: string;
+    isAlive: boolean;
+    lastLocationAt: number;
+    audioTimestamps: number[];
+  }
+
+  interface SafetyRoomRecord {
+    code: string;
+    members: Set<SafetyMember>;
+    lastActivityAt: number;
+    state: {
+      code: string;
+      active: boolean;
+      triggeredAt: number | null;
+      acknowledgedAt: number | null;
+      acknowledgedBy: string | null;
+      childName: string;
+      batteryPct: number | null;
+      audioRecordingActive: boolean;
+      latestLocation: {lat: number; lng: number; accuracyM?: number; timestamp: number} | null;
+      breadcrumbs: Array<{lat: number; lng: number; accuracyM?: number; timestamp: number}>;
+      audioClips: Array<{
+        id: string;
+        mimeType: string;
+        dataBase64: string;
+        durationSec: number;
+        sizeBytes: number;
+        createdAt: number;
+      }>;
+      note: string | null;
+    };
+  }
+
+  const safetyWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 768 * 1024,
+  });
+  const safetyRooms = new Map<string, SafetyRoomRecord>();
+
+  const normalizeSafetyCode = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (cleaned.length < 4 || cleaned.length > 24) return null;
+    return cleaned;
+  };
+
+  const countSafetyParents = (room: SafetyRoomRecord): number => {
+    let n = 0;
+    for (const m of room.members) {
+      if (m.role === 'parent') n += 1;
+    }
+    return n;
+  };
+
+  const broadcastSafetyState = (room: SafetyRoomRecord): void => {
+    const parentCount = countSafetyParents(room);
+    const payload = JSON.stringify({
+      type: 'safety:state',
+      state: room.state,
+      parentCount,
+    });
+    for (const m of room.members) {
+      if (m.ws.readyState === WebSocket.OPEN) {
+        m.ws.send(payload);
+      }
+    }
+  };
+
+  const pruneSafetyRooms = (): void => {
+    const now = Date.now();
+    for (const [code, room] of safetyRooms.entries()) {
+      if (room.members.size === 0 && now - room.lastActivityAt > SAFETY_ROOM_TTL_MS) {
+        safetyRooms.delete(code);
+      }
+    }
+  };
+
+  const removeSafetyMember = (member: SafetyMember): void => {
+    const room = safetyRooms.get(member.code);
+    if (!room) return;
+    if (!room.members.delete(member)) return;
+    room.lastActivityAt = Date.now();
+    if (member.role === 'child' && room.state.audioRecordingActive) {
+      room.state.audioRecordingActive = false;
+    }
+    if (room.members.size > 0) {
+      broadcastSafetyState(room);
+    }
+  };
+
+  const safetyHeartbeat = setInterval(() => {
+    pruneSafetyRooms();
+    for (const room of safetyRooms.values()) {
+      for (const m of room.members) {
+        if (!m.isAlive) {
+          m.ws.terminate();
+          removeSafetyMember(m);
+          continue;
+        }
+        m.isAlive = false;
+        if (m.ws.readyState === WebSocket.OPEN) {
+          m.ws.ping();
+        }
+      }
+    }
+  }, 25_000);
+  safetyWss.on('close', () => clearInterval(safetyHeartbeat));
+
+  safetyWss.on('connection', (ws: WebSocket) => {
+    let activeMember: SafetyMember | null = null;
+
+    ws.on('pong', () => {
+      if (activeMember) activeMember.isAlive = true;
+    });
+
+    ws.on('close', () => {
+      if (activeMember) {
+        removeSafetyMember(activeMember);
+        activeMember = null;
+      }
+    });
+
+    ws.on('error', () => {
+      if (activeMember) {
+        removeSafetyMember(activeMember);
+        activeMember = null;
+      }
+    });
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      let msg: Record<string, unknown>;
+      try {
+        const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        sendJson(ws, {type: 'safety:error', message: 'Malformed safety message.'});
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+
+      if (type === 'safety:join') {
+        const code = normalizeSafetyCode(msg.code);
+        if (!code) {
+          sendJson(ws, {
+            type: 'safety:error',
+            message: 'Safety code must be 4–24 letters, numbers, or dashes.',
+          });
+          return;
+        }
+        const role = msg.role === 'child' ? 'child' : msg.role === 'parent' ? 'parent' : null;
+        if (!role) {
+          sendJson(ws, {type: 'safety:error', message: 'Invalid safety role.'});
+          return;
+        }
+        const name = sanitizeText(msg.name, 32) || (role === 'child' ? 'Child' : 'Parent');
+        if (activeMember) {
+          removeSafetyMember(activeMember);
+          activeMember = null;
+        }
+        pruneSafetyRooms();
+        let room = safetyRooms.get(code);
+        if (!room) {
+          if (safetyRooms.size >= MAX_SAFETY_ROOMS) {
+            sendJson(ws, {
+              type: 'safety:error',
+              message: 'Safety relay is at capacity. Please retry shortly.',
+            });
+            return;
+          }
+          room = {
+            code,
+            members: new Set(),
+            lastActivityAt: Date.now(),
+            state: {
+              code,
+              active: false,
+              triggeredAt: null,
+              acknowledgedAt: null,
+              acknowledgedBy: null,
+              childName: role === 'child' ? name : 'Child',
+              batteryPct: null,
+              audioRecordingActive: false,
+              latestLocation: null,
+              breadcrumbs: [],
+              audioClips: [],
+              note: null,
+            },
+          };
+          safetyRooms.set(code, room);
+        }
+
+        if (role === 'child') {
+          room.state.childName = name;
+        }
+        const member: SafetyMember = {
+          ws,
+          role,
+          name,
+          code,
+          isAlive: true,
+          lastLocationAt: 0,
+          audioTimestamps: [],
+        };
+        room.members.add(member);
+        room.lastActivityAt = Date.now();
+        activeMember = member;
+        broadcastSafetyState(room);
+        return;
+      }
+
+      if (!activeMember) {
+        sendJson(ws, {type: 'safety:error', message: 'Join a safety session first.'});
+        return;
+      }
+      const room = safetyRooms.get(activeMember.code);
+      if (!room) return;
+      room.lastActivityAt = Date.now();
+
+      if (type === 'safety:trigger' && activeMember.role === 'child') {
+        const now = Date.now();
+        const note = sanitizeText(msg.note, 200) || 'Safety check-in triggered';
+        const rawBat = Number(msg.batteryPct);
+        const batteryPct =
+          msg.batteryPct !== undefined &&
+          msg.batteryPct !== null &&
+          Number.isFinite(rawBat) &&
+          rawBat >= 0 &&
+          rawBat <= 100
+            ? Math.round(rawBat)
+            : room.state.batteryPct;
+
+        room.state.active = true;
+        room.state.triggeredAt = now;
+        room.state.acknowledgedAt = null;
+        room.state.acknowledgedBy = null;
+        room.state.childName = activeMember.name;
+        room.state.batteryPct = batteryPct;
+        room.state.note = note;
+        if (typeof msg.audioRecordingActive === 'boolean') {
+          room.state.audioRecordingActive = msg.audioRecordingActive;
+        }
+
+        const lat = Number(msg.lat);
+        const lng = Number(msg.lng);
+        if (
+          Number.isFinite(lat) &&
+          Number.isFinite(lng) &&
+          lat >= -90 &&
+          lat <= 90 &&
+          lng >= -180 &&
+          lng <= 180 &&
+          !(Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)
+        ) {
+          const rawAcc = Number(msg.accuracyM);
+          const crumb = {
+            lat: Number(lat.toFixed(5)),
+            lng: Number(lng.toFixed(5)),
+            ...(Number.isFinite(rawAcc) && rawAcc >= 0 ? {accuracyM: Math.round(rawAcc)} : {}),
+            timestamp: now,
+          };
+          room.state.latestLocation = crumb;
+          room.state.breadcrumbs.push(crumb);
+          if (room.state.breadcrumbs.length > MAX_SAFETY_BREADCRUMBS) {
+            room.state.breadcrumbs.splice(0, room.state.breadcrumbs.length - MAX_SAFETY_BREADCRUMBS);
+          }
+        }
+
+        broadcastSafetyState(room);
+        const alertPayload = JSON.stringify({
+          type: 'safety:alert',
+          triggeredAt: now,
+          childName: room.state.childName,
+          note: room.state.note,
+          latestLocation: room.state.latestLocation,
+          batteryPct: room.state.batteryPct,
+        });
+        for (const m of room.members) {
+          if (m.role === 'parent' && m.ws.readyState === WebSocket.OPEN) {
+            m.ws.send(alertPayload);
+          }
+        }
+        return;
+      }
+
+      if (type === 'safety:location' && activeMember.role === 'child') {
+        const lat = Number(msg.lat);
+        const lng = Number(msg.lng);
+        if (
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lng) ||
+          lat < -90 ||
+          lat > 90 ||
+          lng < -180 ||
+          lng > 180 ||
+          (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)
+        ) {
+          return;
+        }
+        const now = Date.now();
+        if (now - activeMember.lastLocationAt < 3000) return;
+        activeMember.lastLocationAt = now;
+        const rawAcc = Number(msg.accuracyM);
+        const rawBat = Number(msg.batteryPct);
+        if (
+          msg.batteryPct !== undefined &&
+          msg.batteryPct !== null &&
+          Number.isFinite(rawBat) &&
+          rawBat >= 0 &&
+          rawBat <= 100
+        ) {
+          room.state.batteryPct = Math.round(rawBat);
+        }
+        if (typeof msg.audioRecordingActive === 'boolean') {
+          room.state.audioRecordingActive = msg.audioRecordingActive;
+        }
+        const crumb = {
+          lat: Number(lat.toFixed(5)),
+          lng: Number(lng.toFixed(5)),
+          ...(Number.isFinite(rawAcc) && rawAcc >= 0 ? {accuracyM: Math.round(rawAcc)} : {}),
+          timestamp: now,
+        };
+        room.state.latestLocation = crumb;
+        room.state.breadcrumbs.push(crumb);
+        if (room.state.breadcrumbs.length > MAX_SAFETY_BREADCRUMBS) {
+          room.state.breadcrumbs.splice(0, room.state.breadcrumbs.length - MAX_SAFETY_BREADCRUMBS);
+        }
+        broadcastSafetyState(room);
+        return;
+      }
+
+      if (type === 'safety:audio-status' && activeMember.role === 'child') {
+        room.state.audioRecordingActive = Boolean(msg.audioRecordingActive);
+        broadcastSafetyState(room);
+        return;
+      }
+
+      if (type === 'safety:audio-chunk' && activeMember.role === 'child') {
+        const now = Date.now();
+        activeMember.audioTimestamps = activeMember.audioTimestamps.filter((t) => now - t < 60_000);
+        if (activeMember.audioTimestamps.length >= 12) return;
+        const rawMime = typeof msg.mimeType === 'string' ? msg.mimeType.split(';')[0].trim().toLowerCase() : '';
+        if (!ALLOWED_SAFETY_AUDIO_MIMES.has(rawMime)) return;
+        const dataBase64 = typeof msg.dataBase64 === 'string' ? msg.dataBase64 : '';
+        if (!dataBase64 || dataBase64.length > MAX_SAFETY_AUDIO_BASE64_LEN) return;
+        if (!/^[A-Za-z0-9+/=]+$/.test(dataBase64)) return;
+        const rawDur = Number(msg.durationSec);
+        const durationSec = Number.isFinite(rawDur) ? Math.max(1, Math.min(60, Math.round(rawDur))) : 15;
+        const clipId = sanitizeText(msg.id, 64).replace(/[^A-Za-z0-9_-]/g, '') || crypto.randomUUID();
+        if (room.state.audioClips.some((c) => c.id === clipId)) return;
+
+        activeMember.audioTimestamps.push(now);
+        const clip = {
+          id: clipId,
+          mimeType: rawMime,
+          dataBase64,
+          durationSec,
+          sizeBytes: Math.floor((dataBase64.length * 3) / 4),
+          createdAt: now,
+        };
+        room.state.audioClips.push(clip);
+        if (room.state.audioClips.length > MAX_SAFETY_AUDIO_CLIPS) {
+          room.state.audioClips.splice(0, room.state.audioClips.length - MAX_SAFETY_AUDIO_CLIPS);
+        }
+        const clipPayload = JSON.stringify({type: 'safety:audio-clip', clip});
+        for (const m of room.members) {
+          if (m.ws.readyState === WebSocket.OPEN) {
+            m.ws.send(clipPayload);
+          }
+        }
+        return;
+      }
+
+      if (type === 'safety:ack' && activeMember.role === 'parent') {
+        const now = Date.now();
+        const by = sanitizeText(msg.parentName, 32) || activeMember.name || 'Parent';
+        room.state.acknowledgedAt = now;
+        room.state.acknowledgedBy = by;
+        broadcastSafetyState(room);
+        const ackPayload = JSON.stringify({
+          type: 'safety:ack',
+          acknowledgedAt: now,
+          acknowledgedBy: by,
+        });
+        for (const m of room.members) {
+          if (m.role === 'child' && m.ws.readyState === WebSocket.OPEN) {
+            m.ws.send(ackPayload);
+          }
+        }
+        return;
+      }
+
+      if (type === 'safety:clear') {
+        room.state.active = false;
+        room.state.audioRecordingActive = false;
+        broadcastSafetyState(room);
+      }
+    });
+  });
+
   httpServer.on('upgrade', (req, socket, head) => {
     let pathname = '';
     try {
@@ -849,13 +1271,19 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
       socket.destroy();
       return;
     }
-    if (pathname !== LIVE_WS_PATH) {
-      // Leave other upgrade paths (e.g. Vite HMR) alone
+    if (pathname === LIVE_WS_PATH) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
-    });
+    if (pathname === SAFETY_WS_PATH) {
+      safetyWss.handleUpgrade(req, socket, head, (ws) => {
+        safetyWss.emit('connection', ws, req);
+      });
+      return;
+    }
+    // Leave other upgrade paths (e.g. Vite HMR) alone
   });
 
   const heartbeat = setInterval(() => {

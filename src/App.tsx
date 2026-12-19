@@ -7,14 +7,17 @@ import {
   Radio,
   RefreshCw,
   Settings,
+  Shield,
+  ShieldAlert,
   Volume2,
   VolumeX,
   WifiOff,
 } from 'lucide-react';
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {LiveRoomScreen} from './components/LiveRoomScreen';
 import {MediaGalleryScreen} from './components/MediaGalleryScreen';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {SafetyModeScreen} from './components/SafetyModeScreen';
 import {SettingsScreen} from './components/SettingsScreen';
 import {TrackScreen} from './components/TrackScreen';
 import {TripsScreen} from './components/TripsScreen';
@@ -27,15 +30,17 @@ import {
   reloadToLatestVersion,
   subscribePwaUpdate,
 } from './services/pwaUpdate';
+import {safetyClient} from './services/safetyClient';
 import {trackingSessionController} from './services/sessionManager';
 import {initYouTubeAuth} from './services/youtubeAuth';
 import type {LiveRoomStateSnapshot} from './types/liveRoom';
+import type {SafetyClientSnapshot, SafetyRole} from './types/safety';
 import type {
   LiveTrackingSnapshot,
   UserPreferences,
 } from './types/tracking';
 
-type ActiveTab = 'track' | 'trips' | 'live' | 'media' | 'settings';
+type ActiveTab = 'track' | 'trips' | 'live' | 'media' | 'settings' | 'safety';
 
 const DEFAULT_PREFS: UserPreferences = {
   unit: 'mph',
@@ -70,8 +75,31 @@ export default function App() {
     const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
     return cleaned.length >= 3 ? cleaned : null;
   });
+  const [initialSafetyParams, setInitialSafetyParams] = useState<{
+    code: string | null;
+    role: SafetyRole | null;
+    sos: boolean;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const rawCode = params.get('safety') ?? '';
+    const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    const hasSos = params.get('sos') === '1' || params.get('sos') === 'true';
+    if (cleanCode.length < 4 && !hasSos) return null;
+    return {
+      code: cleanCode.length >= 4 ? cleanCode : null,
+      role: hasSos ? 'child' : 'parent',
+      sos: hasSos,
+    };
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
-    initialRoomCode ? 'live' : initialSyncCode || initialTripParam ? 'trips' : 'track'
+    initialSafetyParams
+      ? 'safety'
+      : initialRoomCode
+        ? 'live'
+        : initialSyncCode || initialTripParam
+          ? 'trips'
+          : 'track'
   );
   const [selectedTripId, setSelectedTripId] = useState<string | null>(
     () => initialTripParam?.id ?? null
@@ -86,9 +114,21 @@ export default function App() {
   const [liveRoomSnap, setLiveRoomSnap] = useState<LiveRoomStateSnapshot>(() =>
     liveRoomClient.getSnapshot()
   );
+  const [safetySnap, setSafetySnap] = useState<SafetyClientSnapshot>(() =>
+    safetyClient.getSnapshot()
+  );
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [stripNowMs, setStripNowMs] = useState(() => Date.now());
+  const [autoStartOnCountdown, setAutoStartOnCountdown] = useState<boolean>(() => {
+    try {
+      const raw = window.localStorage.getItem('weekend_pulse_auto_start_countdown');
+      return raw === null ? true : raw === '1';
+    } catch {
+      return true;
+    }
+  });
+  const triggeredStartAtRef = useRef<number | null>(null);
   const isOnline = useOnlineStatus();
 
   useEffect(() => {
@@ -102,13 +142,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if ((initialSyncCode || initialRoomCode) && typeof window !== 'undefined') {
+    if ((initialSyncCode || initialRoomCode || initialSafetyParams) && typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       if (initialSyncCode) url.searchParams.delete('sync');
       if (initialRoomCode) url.searchParams.delete('room');
+      if (initialSafetyParams) {
+        url.searchParams.delete('safety');
+        url.searchParams.delete('sos');
+      }
       window.history.replaceState({}, '', url.pathname + url.search + url.hash);
     }
-  }, [initialSyncCode, initialRoomCode]);
+  }, [initialSyncCode, initialRoomCode, initialSafetyParams]);
 
   useEffect(() => {
     liveRoomClient.setChatViewed(activeTab === 'live');
@@ -117,9 +161,51 @@ export default function App() {
   useEffect(() => {
     if (!liveRoomSnap.eventStart) return;
     setStripNowMs(Date.now());
-    const id = window.setInterval(() => setStripNowMs(Date.now()), 250);
+    const id = window.setInterval(() => setStripNowMs(Date.now()), 200);
     return () => window.clearInterval(id);
   }, [liveRoomSnap.eventStart]);
+
+  // Global synchronized event auto-start across tabs & time zones using server UTC offset
+  useEffect(() => {
+    const ev = liveRoomSnap.eventStart;
+    if (!ev) return;
+    const serverNowMs = stripNowMs + liveRoomSnap.serverClockOffsetMs;
+    const remainingMs = ev.startAtMs - serverNowMs;
+    if (remainingMs <= 0 && triggeredStartAtRef.current !== ev.startAtMs) {
+      triggeredStartAtRef.current = ev.startAtMs;
+      if (
+        autoStartOnCountdown &&
+        (snapshot.status === 'IDLE' ||
+          snapshot.status === 'COMPLETED' ||
+          snapshot.status === 'INTERRUPTED')
+      ) {
+        const title = liveRoomSnap.groupLabel
+          ? `${liveRoomSnap.groupLabel} — ${liveRoomSnap.roomId ?? 'Live Event'}`
+          : `${ev.label}${liveRoomSnap.roomId ? ` (${liveRoomSnap.roomId})` : ''}`;
+        void trackingSessionController.startNewSession(title);
+      }
+    }
+    if (remainingMs < -8_000) {
+      liveRoomClient.clearEventStart();
+    }
+  }, [
+    liveRoomSnap.eventStart,
+    liveRoomSnap.serverClockOffsetMs,
+    liveRoomSnap.groupLabel,
+    liveRoomSnap.roomId,
+    stripNowMs,
+    autoStartOnCountdown,
+    snapshot.status,
+  ]);
+
+  const handleToggleAutoStart = (next: boolean) => {
+    setAutoStartOnCountdown(next);
+    try {
+      window.localStorage.setItem('weekend_pulse_auto_start_countdown', next ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   useEffect(() => {
     if (
@@ -178,8 +264,30 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    if (
+      safetySnap.role === 'child' &&
+      safetySnap.roomState?.active &&
+      safetySnap.connectionStatus === 'connected' &&
+      snapshot.lastPoint
+    ) {
+      void safetyClient.syncChildLocation(
+        snapshot.lastPoint.latitude,
+        snapshot.lastPoint.longitude,
+        snapshot.gpsAccuracyM
+      );
+    }
+  }, [
+    safetySnap.role,
+    safetySnap.roomState?.active,
+    safetySnap.connectionStatus,
+    snapshot.lastPoint,
+    snapshot.gpsAccuracyM,
+  ]);
+
+  useEffect(() => {
     const unsubTrack = trackingSessionController.subscribe(setSnapshot);
     const unsubLive = liveRoomClient.subscribe(setLiveRoomSnap);
+    const unsubSafety = safetyClient.subscribe(setSafetySnap);
     const unsubYt = initYouTubeAuth();
 
     void (async () => {
@@ -197,6 +305,7 @@ export default function App() {
     return () => {
       unsubTrack();
       unsubLive();
+      unsubSafety();
       unsubYt();
     };
   }, []);
@@ -314,16 +423,57 @@ export default function App() {
               })}
             </nav>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               {!isOnline && (
                 <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 whitespace-nowrap">
                   <WifiOff className="w-3.5 h-3.5" />
-                  <span>Offline</span>
+                  <span className="hidden sm:inline">Offline</span>
                 </div>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedTripId(null);
+                  setActiveTab('safety');
+                }}
+                className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+                  safetySnap.roomState?.active
+                    ? 'bg-rose-600 border-rose-700 text-white animate-pulse'
+                    : activeTab === 'safety'
+                      ? 'bg-slate-900 border-slate-900 text-amber-400'
+                      : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                }`}
+                aria-label="Open Child Safety Mode"
+              >
+                {safetySnap.roomState?.active ? (
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                ) : (
+                  <Shield className="w-3.5 h-3.5" />
+                )}
+                <span>Safety</span>
+              </button>
               <PWAInstallButton compact />
             </div>
           </div>
+
+          {/* Persistent Child Safety Alert Strip when away from Safety tab */}
+          {safetySnap.roomState?.active && activeTab !== 'safety' && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('safety')}
+              className="w-full border-t border-rose-700 bg-rose-600 hover:bg-rose-700 text-white px-4 py-1.5 text-xs font-bold flex items-center justify-between gap-3 transition-colors"
+            >
+              <span className="inline-flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 animate-pulse shrink-0" />
+                <span>
+                  {safetySnap.role === 'parent'
+                    ? `SAFETY ALERT: ${safetySnap.roomState.childName || 'Child'} needs attention`
+                    : 'SAFETY ALERT ACTIVE — Tracking & sharing location'}
+                </span>
+              </span>
+              <span className="underline shrink-0">Open Safety</span>
+            </button>
+          )}
 
           {/* Persistent Recording Status Strip across all tabs */}
           {isLiveOrPaused && (
@@ -477,6 +627,8 @@ export default function App() {
               snapshot={liveRoomSnap}
               trackingSnapshot={snapshot}
               speedUnit={prefs.unit}
+              autoStartOnCountdown={autoStartOnCountdown}
+              onToggleAutoStart={handleToggleAutoStart}
               initialRoomCode={initialRoomCode}
               onConsumeRoomCode={() => setInitialRoomCode(null)}
             />
@@ -486,6 +638,19 @@ export default function App() {
 
           {activeTab === 'settings' && (
             <SettingsScreen prefs={prefs} onUpdatePrefs={setPrefs} />
+          )}
+
+          {activeTab === 'safety' && (
+            <SafetyModeScreen
+              snapshot={safetySnap}
+              trackingSnapshot={snapshot}
+              speedUnit={prefs.unit}
+              initialCode={initialSafetyParams?.code ?? null}
+              initialRole={initialSafetyParams?.role ?? null}
+              autoTriggerSos={Boolean(initialSafetyParams?.sos)}
+              onConsumeParams={() => setInitialSafetyParams(null)}
+              onOpenLiveRoom={() => setActiveTab('live')}
+            />
           )}
         </main>
 

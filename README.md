@@ -65,6 +65,17 @@ Additional practical limitations:
 - **Cross-Device Persistence:** Room messages and state are live-only (not stored in IndexedDB or a database).
 - **Testing Status:** Multi-client WebSocket behavior (join/presence, PTT floor & FIFO queue, binary audio gating, duplicate chat rejection, 4-camera cap, and WebRTC signaling relay) has been verified with automated server tests. Real-world audio/video across multiple physical phones on cellular networks should still be field-tested before large events.
 
+### 5. Child Safety Mode (`Safety` Header Button)
+- **Eyes-Free Child Trigger:** Full-width high-contrast safety pad activated by **press-and-hold (1.5 seconds)** *or* **3 quick taps within 1.8 seconds** (plus `Enter`/`Space` hold), with distinct haptic vibration and an optional **Silent Mode** toggle. Pin the **1-Tap SOS Shortcut URL** (`/?safety=CODE&sos=1`) to an iPhone Action Button / Siri Shortcut or Android Home Screen for one-step launching.
+- **Automatic GPS Tracking & Parent Alerts:** Triggering starts GPS tracking automatically and notifies connected parents over a dedicated `/ws/safety` channel using a private code (`SAFE-YYXXXXXX`). Built-in **Call Parent** (`tel:`) and **Text Parent Location** (`sms:` with Google Maps coordinate link) buttons provide carrier backup.
+- **Parent Monitor (`/?safety=CODE`):** Shows a high-contrast active alert banner, audible chime, optional browser `Notification` API alert, live battery %, GPS accuracy, last-fix age, SVG breadcrumb trail map with on-demand Google Maps link, **Acknowledge Alert** (sends reassuring confirmation & vibration back to the child), and **Clear Alert**.
+- **Best-Effort Rolling Audio Clips:** When microphone permission is granted, records rolling **15-second** clips (`audio/webm;codecs=opus` with `audio/mp4` fallback for iOS) and streams them to the Parent Monitor (latest 12 clips retained in server memory for 2 hours) with inline playback and download. Degrades gracefully to GPS-only tracking if microphone access is denied or unsupported.
+
+#### Honest Browser / PWA Safety Limitations
+- A web/PWA app **cannot silently wake a locked phone**, intercept hardware side buttons, or guarantee background GPS/microphone capture when iOS Safari locks the screen.
+- Browser alerts and chimes require the **Parent Monitor tab to stay open** (or allowed browser notifications). Automatic SMS/push delivery to a completely closed parent phone requires external services (e.g., Twilio or Web Push VAPID). Always configure the **Call** and **Text Location** backup phone number.
+- Safety room state, breadcrumbs, and rolling audio clips live in ephemeral server memory for up to **2 hours** (cleared on server restart).
+
 ---
 
 ## Quick Start
@@ -109,6 +120,7 @@ npm start      # Runs production server
 | `/api/sync-relay/:code/complete` | `POST` | Assembles uploaded chunks, verifies ZIP magic bytes, and marks ready. |
 | `/api/sync-relay/:code` | `GET` | Downloads the relayed ZIP archive to the receiving computer. |
 | `/ws/live-room` | `WS` | Real-time Live Room hub (presence, push-to-talk floor & queue, binary PCM audio, chat, and WebRTC video signaling). |
+| `/ws/safety` | `WS` | Real-time Child Safety hub (eyes-free alert trigger, live GPS breadcrumbs, parent acknowledge/clear, and rolling 15s audio clips; 2h TTL). |
 
 All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path-confined, and automatically pruned after 30 minutes (max 15 active slots).
 
@@ -119,10 +131,11 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 ```text
 ├── server.ts                          # Express + Vite server (/api/*, /ws/live-room WebSocket hub)
 ├── src/
-│   ├── App.tsx                        # App shell, 5-tab nav, ?sync=, ?room=, & ?trip=&view=showcase deep-links
+│   ├── App.tsx                        # App shell, 5-tab nav + Safety Mode, ?sync=, ?room=, ?safety=, ?sos= deep-links
 │   ├── types/
 │   │   ├── tracking.ts                # TrackingSession, GpsPointRecord, MediaRecord, VideoExportConfig
 │   │   ├── liveRoom.ts                # Shared Live Room WebSocket, PTT, chat & WebRTC signaling types
+│   │   ├── safety.ts                  # Child Safety Mode alert, breadcrumb, audio clip & room state types
 │   │   └── cycling.ts                 # Shared ElevationSample / LatLngPoint & legacy compatibility types
 │   ├── components/
 │   │   ├── TrackScreen.tsx            # Live GPS recording, full-screen zoom camera, flip/torch, dim mode
@@ -130,6 +143,7 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │   │   ├── TripSummaryView.tsx        # Trip studio: map, charts, media filter, video studio & YouTube upload
 │   │   ├── TripShowcaseView.tsx       # Dynamic editorial trip template with video hero & moment timeline
 │   │   ├── LiveRoomScreen.tsx         # Push-to-talk walkie-talkie + queue, chat & 4-angle WebRTC live video grid
+│   │   ├── SafetyModeScreen.tsx       # Eyes-free child trigger pad, parent monitor, SVG trail & audio clips
 │   │   ├── MediaGalleryScreen.tsx     # Saved photos/clips gallery with search, sort, captions & keyboard preview
 │   │   ├── SettingsScreen.tsx         # Units, sensors, offline packs, per-trip storage breakdown & version updates
 │   │   ├── OfflineTrailMap.tsx        # Offline vector & Google Map renderer with Route/Speed/Elev coloring
@@ -141,6 +155,7 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │       ├── gpsFilter.ts               # Filtering, distance/gain math, unit formatting
 │       ├── indexedDb.ts               # Persistent IndexedDB storage (incl. lightweight key/cursor stats)
 │       ├── liveRoomClient.ts          # WebSocket room client, PCM walkie-talkie audio & WebRTC video mesh
+│       ├── safetyClient.ts            # /ws/safety client, haptic/alert chime, notifications & rolling audio capture
 │       ├── mediaCaptureService.ts     # Camera stream, digital/hardware zoom, canvas recorder, imports
 │       ├── offlineMapPackService.ts   # Cached offline vector trail/road/water features & DEM tiles
 │       ├── elevationService.ts        # Multi-source elevation lookup & backfill
