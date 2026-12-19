@@ -150,6 +150,24 @@ function formatDistance(meters: number, unit: SpeedUnit): string {
   return meters < 1000 ? `${Math.round(meters)} m` : `${(meters / 1000).toFixed(2)} km`;
 }
 
+function estimateRecentSpeed(
+  points: SafetyBreadcrumb[],
+  unit: SpeedUnit
+): {label: string; sub: string} {
+  if (points.length < 2) return {label: '—', sub: 'Waiting for move'};
+  const prev = points[points.length - 2];
+  const last = points[points.length - 1];
+  const dtSec = (last.timestamp - prev.timestamp) / 1000;
+  if (dtSec < 1) return {label: '—', sub: 'Calculating'};
+  const distM = haversineMeters(prev.lat, prev.lng, last.lat, last.lng);
+  const mps = distM / dtSec;
+  if (mps < 0.4) return {label: 'Stationary', sub: 'Barely moving'};
+  const val = unit === 'mph' ? mps * 2.23694 : mps * 3.6;
+  const unitLabel = unit === 'mph' ? 'mph' : 'km/h';
+  const kind = mps >= 4.5 ? 'Vehicle?' : mps >= 2.0 ? 'Fast / bike?' : 'Walking';
+  return {label: `~${val.toFixed(1)} ${unitLabel}`, sub: kind};
+}
+
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -463,6 +481,16 @@ export function SafetyModeScreen({
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [customNote, setCustomNote] = useState('');
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState(false);
+  const [permCheck, setPermCheck] = useState<{
+    running: boolean;
+    gpsOk?: boolean;
+    gpsMessage?: string;
+    micOk?: boolean;
+    micMessage?: string;
+  }>({running: false});
 
   const holdTimerRef = useRef<number | null>(null);
   const holdTriggeredRef = useRef(false);
@@ -898,7 +926,16 @@ export function SafetyModeScreen({
               </button>
               <button
                 type="button"
-                onClick={() => setShowSetup(true)}
+                onClick={() => {
+                  const pin = (config.optionsPin ?? '').replace(/\D/g, '');
+                  if (pin.length === 4) {
+                    setPinInput('');
+                    setPinError(false);
+                    setPinModalOpen(true);
+                  } else {
+                    setShowSetup(true);
+                  }
+                }}
                 className="min-h-[38px] px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1"
               >
                 Options
@@ -1203,6 +1240,18 @@ export function SafetyModeScreen({
                     </button>
                     <button
                       type="button"
+                      disabled={permCheck.running}
+                      onClick={async () => {
+                        setPermCheck({running: true});
+                        const res = await safetyClient.testPermissions();
+                        setPermCheck({running: false, ...res});
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-800 disabled:opacity-60"
+                    >
+                      {permCheck.running ? 'Testing…' : 'Test GPS & Mic'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setShowSetup(false);
                         setCoverOpen(true);
@@ -1214,6 +1263,31 @@ export function SafetyModeScreen({
                     </button>
                   </div>
                 </div>
+
+                {(permCheck.gpsMessage || permCheck.micMessage) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1">
+                    <div
+                      className={`rounded-lg px-3 py-2 border ${
+                        permCheck.gpsOk
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {permCheck.gpsOk ? '✓ ' : '✕ '}
+                      {permCheck.gpsMessage}
+                    </div>
+                    <div
+                      className={`rounded-lg px-3 py-2 border ${
+                        permCheck.micOk
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {permCheck.micOk ? '✓ ' : '✕ '}
+                      {permCheck.micMessage}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Direct Backup Call / SMS Buttons */}
@@ -1272,6 +1346,36 @@ export function SafetyModeScreen({
                       value={config.parentPhone}
                       onChange={(e) => updateConfig({parentPhone: e.target.value})}
                       placeholder="+1 555 0100"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Optional 4-Digit Options PIN (locks Setup)</span>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={config.optionsPin ?? ''}
+                      onChange={(e) =>
+                        updateConfig({
+                          optionsPin: e.target.value.replace(/\D/g, '').slice(0, 4),
+                        })
+                      }
+                      placeholder="Leave blank for none"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-slate-600 space-y-1">
+                    <span>Child Phone (for Parent Call button)</span>
+                    <input
+                      type="tel"
+                      maxLength={24}
+                      value={config.childPhone ?? ''}
+                      onChange={(e) => updateConfig({childPhone: e.target.value})}
+                      placeholder="Optional"
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 font-normal focus:outline-none focus:ring-2 focus:ring-amber-400"
                     />
                   </label>
@@ -1522,6 +1626,15 @@ export function SafetyModeScreen({
                 >
                   {confirmClearParent ? 'Confirm Clear Alert' : 'Clear Alert'}
                 </button>
+                {sanitizePhone(config.childPhone ?? '') && (
+                  <a
+                    href={`tel:${sanitizePhone(config.childPhone ?? '')}`}
+                    className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Phone className="w-4 h-4" />
+                    Call {snapshot.roomState.childName || 'Child'}
+                  </a>
+                )}
                 {onOpenLiveRoom && (
                   <button
                     type="button"
@@ -1538,7 +1651,7 @@ export function SafetyModeScreen({
           {/* Status Metrics */}
           {snapshot.role === 'parent' && snapshot.roomState && (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
                 <div className="rounded-xl border border-slate-200 bg-white p-3">
                   <div className="text-slate-500">State</div>
                   <div
@@ -1556,6 +1669,23 @@ export function SafetyModeScreen({
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-3">
+                  <div className="text-slate-500">Movement</div>
+                  {(() => {
+                    const est = estimateRecentSpeed(
+                      snapshot.roomState.breadcrumbs,
+                      speedUnit
+                    );
+                    return (
+                      <div className="font-bold text-slate-900 mt-0.5 leading-tight">
+                        <span>{est.label}</span>
+                        <span className="block text-[10px] font-normal text-slate-500">
+                          {est.sub}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
                   <div className="text-slate-500">Accuracy</div>
                   <div className="font-bold text-slate-900 mt-0.5">
                     {formatAccuracy(snapshot.roomState.latestLocation?.accuracyM, speedUnit)}
@@ -1571,7 +1701,7 @@ export function SafetyModeScreen({
                       : '—'}
                   </div>
                 </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-3 col-span-2 sm:col-span-1">
+                <div className="rounded-xl border border-slate-200 bg-white p-3">
                   <div className="text-slate-500">Audio</div>
                   <div className="font-bold mt-0.5">
                     {snapshot.roomState.audioRecordingActive ? (
@@ -1788,6 +1918,68 @@ export function SafetyModeScreen({
               </li>
             </ul>
           </div>
+        </div>
+      )}
+
+      {/* Benign Album Code Modal (when optional 4-digit PIN is configured) */}
+      {pinModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-6">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const expected = (config.optionsPin ?? '').replace(/\D/g, '');
+              if (pinInput === expected) {
+                setPinModalOpen(false);
+                setPinInput('');
+                setPinError(false);
+                setShowSetup(true);
+              } else {
+                setPinError(true);
+                setPinInput('');
+              }
+            }}
+            className="w-full max-w-xs rounded-2xl bg-white p-5 shadow-xl space-y-4"
+          >
+            <div className="text-center space-y-1">
+              <p className="text-base font-semibold text-slate-900">Album Code</p>
+              <p className="text-xs text-slate-500">Enter 4-digit code to view options</p>
+            </div>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoFocus
+              maxLength={4}
+              value={pinInput}
+              onChange={(e) => {
+                setPinError(false);
+                setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+              }}
+              placeholder="••••"
+              className="w-full text-center tracking-[0.6em] text-xl font-mono px-4 py-3 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-400"
+            />
+            {pinError && (
+              <p className="text-xs text-center text-rose-600 font-medium">Try again</p>
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPinModalOpen(false);
+                  setPinInput('');
+                  setPinError(false);
+                }}
+                className="flex-1 min-h-[42px] rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 min-h-[42px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold"
+              >
+                Open
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

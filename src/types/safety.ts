@@ -36,6 +36,8 @@ export interface SafetyContactConfig {
   childName: string;
   parentName: string;
   parentPhone: string;
+  childPhone?: string;
+  optionsPin?: string;
   safetyCode: string;
   silentMode: boolean;
   recordAudio: boolean;

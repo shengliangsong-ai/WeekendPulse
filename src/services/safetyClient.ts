@@ -33,6 +33,8 @@ export function loadSafetyConfig(): SafetyContactConfig {
     childName: '',
     parentName: '',
     parentPhone: '',
+    childPhone: '',
+    optionsPin: '',
     safetyCode: generateSafetyCode(),
     silentMode: true,
     recordAudio: true,
@@ -49,10 +51,16 @@ export function loadSafetyConfig(): SafetyContactConfig {
       typeof parsed.safetyCode === 'string' && parsed.safetyCode.trim().length >= 4
         ? parsed.safetyCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24)
         : generateSafetyCode();
+    const cleanPin =
+      typeof parsed.optionsPin === 'string'
+        ? parsed.optionsPin.replace(/\D/g, '').slice(0, 4)
+        : '';
     return {
       childName: typeof parsed.childName === 'string' ? parsed.childName.slice(0, 32) : '',
       parentName: typeof parsed.parentName === 'string' ? parsed.parentName.slice(0, 32) : '',
       parentPhone: typeof parsed.parentPhone === 'string' ? parsed.parentPhone.slice(0, 24) : '',
+      childPhone: typeof parsed.childPhone === 'string' ? parsed.childPhone.slice(0, 24) : '',
+      optionsPin: cleanPin,
       safetyCode: cleanCode,
       silentMode: typeof parsed.silentMode === 'boolean' ? parsed.silentMode : true,
       recordAudio: typeof parsed.recordAudio === 'boolean' ? parsed.recordAudio : true,
@@ -135,6 +143,7 @@ class SafetyClient {
   private pendingTriggerPayload: Record<string, unknown> | null = null;
   private childSilentMode = true;
   private lastNotifiedTriggeredAt: number | null = null;
+  private activeChildAlert: {note: string} | null = null;
 
   private audioStream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
@@ -338,6 +347,7 @@ class SafetyClient {
     this.desiredCode = null;
     this.desiredRole = null;
     this.pendingTriggerPayload = null;
+    this.activeChildAlert = null;
     this.stopAudioRecording();
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
@@ -390,6 +400,14 @@ class SafetyClient {
       if (this.pendingTriggerPayload) {
         this.send(this.pendingTriggerPayload);
         this.pendingTriggerPayload = null;
+      } else if (this.desiredRole === 'child' && this.activeChildAlert) {
+        // Reassert active alert seamlessly after a dead zone or server restart
+        this.send({
+          type: 'safety:trigger',
+          reassert: true,
+          note: this.activeChildAlert.note,
+          audioRecordingActive: this.snapshot.audioRecording,
+        });
       }
     };
 
@@ -433,13 +451,11 @@ class SafetyClient {
         this.emit();
 
         // If parent cleared the alert remotely, immediately stop the child's microphone
-        if (
-          this.snapshot.role === 'child' &&
-          prevActive &&
-          !nextState.active &&
-          this.snapshot.audioRecording
-        ) {
-          this.stopAudioRecording();
+        if (this.snapshot.role === 'child' && prevActive && !nextState.active) {
+          this.activeChildAlert = null;
+          if (this.snapshot.audioRecording) {
+            this.stopAudioRecording();
+          }
         }
 
         // Notify late-joining parents once per active alert trigger timestamp
@@ -547,9 +563,12 @@ class SafetyClient {
       audioActive = await this.startAudioRecording();
     }
 
+    const note = params.note?.trim().slice(0, 200) || 'Safety check-in triggered';
+    this.activeChildAlert = {note};
+
     const payload: Record<string, unknown> = {
       type: 'safety:trigger',
-      note: params.note?.trim().slice(0, 200) || 'Safety check-in triggered',
+      note,
       batteryPct,
       audioRecordingActive: audioActive,
       ...(params.lat != null && params.lng != null
@@ -621,8 +640,70 @@ class SafetyClient {
   }
 
   clearAlert(): void {
+    this.activeChildAlert = null;
     this.stopAudioRecording();
     this.send({type: 'safety:clear'});
+  }
+
+  async testPermissions(): Promise<{
+    gpsOk: boolean;
+    gpsMessage: string;
+    micOk: boolean;
+    micMessage: string;
+  }> {
+    const gpsPromise = new Promise<{ok: boolean; msg: string}>((resolve) => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.geolocation ||
+        typeof navigator.geolocation.getCurrentPosition !== 'function'
+      ) {
+        resolve({ok: false, msg: 'GPS not supported in this browser.'});
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          resolve({
+            ok: true,
+            msg: `GPS ready (±${Math.round(pos.coords.accuracy)} m)`,
+          });
+        },
+        (err) => {
+          resolve({
+            ok: false,
+            msg: err.message || 'Location permission denied.',
+          });
+        },
+        {enableHighAccuracy: true, timeout: 10_000, maximumAge: 15_000}
+      );
+    });
+
+    const micPromise = (async () => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder === 'undefined'
+      ) {
+        return {ok: false, msg: 'Microphone recording not supported.'};
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
+        stream.getTracks().forEach((t) => t.stop());
+        return {ok: true, msg: 'Microphone ready'};
+      } catch (err) {
+        return {
+          ok: false,
+          msg: err instanceof Error ? err.message : 'Microphone permission denied.',
+        };
+      }
+    })();
+
+    const [gps, mic] = await Promise.all([gpsPromise, micPromise]);
+    return {
+      gpsOk: gps.ok,
+      gpsMessage: gps.msg,
+      micOk: mic.ok,
+      micMessage: mic.msg,
+    };
   }
 
   // === Best-Effort Rolling 15-Second Audio Capture ===
@@ -646,6 +727,18 @@ class SafetyClient {
           autoGainControl: true,
         },
         video: false,
+      });
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (this.audioStream === stream && this.audioWanted) {
+            this.stopAudioRecording();
+            this.snapshot = {
+              ...this.snapshot,
+              audioError: 'Microphone was interrupted (e.g. phone call or lock). GPS continues.',
+            };
+            this.emit();
+          }
+        };
       });
       this.audioStream = stream;
       this.audioMimeType = mime;

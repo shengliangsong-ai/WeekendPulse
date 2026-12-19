@@ -1156,7 +1156,8 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
 
       if (type === 'safety:trigger' && activeMember.role === 'child') {
         const now = Date.now();
-        const note = sanitizeText(msg.note, 200) || 'Safety check-in triggered';
+        const isReassert = msg.reassert === true && room.state.active;
+        const note = sanitizeText(msg.note, 200) || room.state.note || 'Safety check-in triggered';
         const rawBat = Number(msg.batteryPct);
         const batteryPct =
           msg.batteryPct !== undefined &&
@@ -1167,10 +1168,12 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
             ? Math.round(rawBat)
             : room.state.batteryPct;
 
-        room.state.active = true;
-        room.state.triggeredAt = now;
-        room.state.acknowledgedAt = null;
-        room.state.acknowledgedBy = null;
+        if (!isReassert) {
+          room.state.active = true;
+          room.state.triggeredAt = now;
+          room.state.acknowledgedAt = null;
+          room.state.acknowledgedBy = null;
+        }
         room.state.childName = activeMember.name;
         room.state.batteryPct = batteryPct;
         room.state.note = note;
@@ -1200,17 +1203,19 @@ function attachLiveRoomWebSocketServer(httpServer: http.Server): void {
         }
 
         broadcastSafetyState(room);
-        const alertPayload = JSON.stringify({
-          type: 'safety:alert',
-          triggeredAt: now,
-          childName: room.state.childName,
-          note: room.state.note,
-          latestLocation: room.state.latestLocation,
-          batteryPct: room.state.batteryPct,
-        });
-        for (const m of room.members) {
-          if (m.role === 'parent' && m.ws.readyState === WebSocket.OPEN) {
-            m.ws.send(alertPayload);
+        if (!isReassert) {
+          const alertPayload = JSON.stringify({
+            type: 'safety:alert',
+            triggeredAt: room.state.triggeredAt ?? now,
+            childName: room.state.childName,
+            note: room.state.note,
+            latestLocation: room.state.latestLocation,
+            batteryPct: room.state.batteryPct,
+          });
+          for (const m of room.members) {
+            if (m.role === 'parent' && m.ws.readyState === WebSocket.OPEN) {
+              m.ws.send(alertPayload);
+            }
           }
         }
         return;
