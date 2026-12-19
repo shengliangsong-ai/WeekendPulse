@@ -661,7 +661,7 @@ export default function App() {
           <span className="font-mono">Weekend Pulse v{APP_VERSION}</span>
           <span className="text-slate-300">·</span>
           <a
-            href="https://github.com/Shengliang/BayPeloton"
+            href="https://github.com/shengliangsong-ai/WeekendPulse"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-amber-700 hover:underline"
