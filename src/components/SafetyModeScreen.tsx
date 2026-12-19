@@ -204,6 +204,53 @@ function buildSafetyGpx(
   ].join('\n');
 }
 
+function buildSafetySummaryText(
+  state: NonNullable<SafetyClientSnapshot['roomState']>,
+  unit: SpeedUnit
+): string {
+  const pts =
+    state.breadcrumbs.length > 0
+      ? state.breadcrumbs
+      : state.latestLocation
+        ? [state.latestLocation]
+        : [];
+  const distM = pts.length > 1 ? computeTrailDistanceMeters(pts) : 0;
+  const speed = estimateRecentSpeed(pts, unit);
+  const lines = [
+    'WEEKEND PULSE — LOCATION & ALERT SUMMARY',
+    `Code: ${state.code}`,
+    `Child: ${state.childName || 'Child'}`,
+    `Status: ${state.active ? 'ACTIVE ALERT' : 'Standby / Cleared'}`,
+    `Note: ${state.note || '—'}`,
+    `Triggered: ${state.triggeredAt ? new Date(state.triggeredAt).toLocaleString() : '—'}`,
+    `Acknowledged: ${
+      state.acknowledgedAt
+        ? `${new Date(state.acknowledgedAt).toLocaleString()} by ${state.acknowledgedBy || 'Parent'}`
+        : 'Not yet'
+    }`,
+    `Battery: ${state.batteryPct != null ? `${state.batteryPct}%` : '—'}`,
+    `Tracked Distance: ${pts.length > 1 ? formatDistance(distM, unit) : '—'}`,
+    `Estimated Movement: ${speed.label} (${speed.sub})`,
+    `Audio Clips Received: ${state.audioClips.length}`,
+  ];
+  if (state.latestLocation) {
+    lines.push(
+      `Latest Coordinates: ${state.latestLocation.lat.toFixed(6)}, ${state.latestLocation.lng.toFixed(6)} (${formatAccuracy(state.latestLocation.accuracyM, unit)})`,
+      `Latest Fix Time: ${new Date(state.latestLocation.timestamp).toLocaleString()}`,
+      `Google Maps: https://www.google.com/maps?q=${state.latestLocation.lat.toFixed(6)},${state.latestLocation.lng.toFixed(6)}`
+    );
+  }
+  if (pts.length > 0) {
+    lines.push('', 'TIMESTAMPED BREADCRUMB LOG:');
+    pts.forEach((p, idx) => {
+      lines.push(
+        `  ${idx + 1}. ${new Date(p.timestamp).toISOString()} — ${p.lat.toFixed(6)}, ${p.lng.toFixed(6)} (${formatAccuracy(p.accuracyM, unit)})`
+      );
+    });
+  }
+  return lines.join('\n');
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   return `${(bytes / 1024).toFixed(1)} KB`;
@@ -247,10 +294,12 @@ function SafetyAudioClipRow({
   clip,
   index,
   total,
+  isLatest,
 }: {
   clip: SafetyAudioClip;
   index: number;
   total: number;
+  isLatest?: boolean;
 }) {
   const [url, setUrl] = useState<string | null>(null);
 
@@ -289,10 +338,19 @@ function SafetyAudioClipRow({
   });
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-col gap-2">
+    <div
+      className={`rounded-xl border p-3 flex flex-col gap-2 ${
+        isLatest ? 'border-amber-400 bg-amber-50/70' : 'border-slate-200 bg-slate-50'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs">
           <span className="font-mono font-bold text-slate-900">Clip #{labelNum}</span>
+          {isLatest && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-bold uppercase tracking-wide">
+              Latest
+            </span>
+          )}
           <span className="text-slate-500">{timeStr}</span>
           <span className="text-slate-400">·</span>
           <span className="text-slate-600">{clip.durationSec}s</span>
@@ -433,9 +491,21 @@ function SafetyBreadcrumbMap({
           strokeWidth="2.5"
         />
       </svg>
-      <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between text-[11px] font-mono text-slate-200 pointer-events-none">
+      <div className="absolute bottom-2 left-2.5 right-2.5 flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono text-slate-200 pointer-events-none">
         <span className="bg-slate-950/80 px-2 py-0.5 rounded">
           {points.length} {points.length === 1 ? 'fix' : 'fixes'}
+          {points.length > 1
+            ? ` · ${new Date(first.timestamp).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })} → ${new Date(last.timestamp).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}`
+            : ` · ${new Date(last.timestamp).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}`}
         </span>
         <span className="bg-slate-950/80 px-2 py-0.5 rounded">
           {formatCoord(last.lat)}, {formatCoord(last.lng)}
@@ -526,6 +596,22 @@ export function SafetyModeScreen({
     const id = window.setInterval(() => setNowMs(Date.now()), 5000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Automatically re-lock Options back to the benign Photo Album when backgrounded if a 4-digit PIN is set
+  useEffect(() => {
+    const hasPin = (config.optionsPin ?? '').replace(/\D/g, '').length === 4;
+    if (!hasPin || mode !== 'child') return;
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        setShowSetup(false);
+        setPinModalOpen(false);
+        setPinInput('');
+        setPinError(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [config.optionsPin, mode]);
 
   // Keep screen awake & disguise browser tab title while full-screen peaceful photo cover is open
   useEffect(() => {
@@ -1691,13 +1777,35 @@ export function SafetyModeScreen({
                     {formatAccuracy(snapshot.roomState.latestLocation?.accuracyM, speedUnit)}
                   </div>
                 </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div
+                  className={`rounded-xl border p-3 ${
+                    snapshot.roomState.batteryPct != null &&
+                    snapshot.roomState.batteryPct <= 10
+                      ? 'border-rose-500 bg-rose-50'
+                      : snapshot.roomState.batteryPct != null &&
+                          snapshot.roomState.batteryPct <= 20
+                        ? 'border-amber-400 bg-amber-50'
+                        : 'border-slate-200 bg-white'
+                  }`}
+                >
                   <div className="text-slate-500 inline-flex items-center gap-1">
                     <Battery className="w-3.5 h-3.5" /> Battery
                   </div>
-                  <div className="font-bold text-slate-900 mt-0.5">
+                  <div
+                    className={`font-bold mt-0.5 ${
+                      snapshot.roomState.batteryPct != null &&
+                      snapshot.roomState.batteryPct <= 10
+                        ? 'text-rose-700 animate-pulse'
+                        : snapshot.roomState.batteryPct != null &&
+                            snapshot.roomState.batteryPct <= 20
+                          ? 'text-amber-800'
+                          : 'text-slate-900'
+                    }`}
+                  >
                     {snapshot.roomState.batteryPct != null
-                      ? `${snapshot.roomState.batteryPct}%`
+                      ? `${snapshot.roomState.batteryPct}%${
+                          snapshot.roomState.batteryPct <= 20 ? ' LOW' : ''
+                        }`
                       : '—'}
                   </div>
                 </div>
@@ -1807,6 +1915,26 @@ export function SafetyModeScreen({
                           <Download className="w-3.5 h-3.5" />
                           Export GPX
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const txt = buildSafetySummaryText(snapshot.roomState!, speedUnit);
+                            const blob = new Blob([txt], {type: 'text/plain;charset=utf-8'});
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+                            a.download = `safety-summary-${snapshot.roomState!.code}-${stamp}.txt`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }}
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Export TXT
+                        </button>
                         <a
                           href={`https://www.google.com/maps?q=${snapshot.roomState.latestLocation.lat},${snapshot.roomState.latestLocation.lng}`}
                           target="_blank"
@@ -1886,6 +2014,7 @@ export function SafetyModeScreen({
                         clip={clip}
                         index={idx}
                         total={reversedClips.length}
+                        isLatest={idx === 0 && nowMs - clip.createdAt <= 25_000}
                       />
                     ))}
                   </div>
@@ -1923,7 +2052,16 @@ export function SafetyModeScreen({
 
       {/* Benign Album Code Modal (when optional 4-digit PIN is configured) */}
       {pinModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-6">
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-6"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setPinModalOpen(false);
+              setPinInput('');
+              setPinError(false);
+            }
+          }}
+        >
           <form
             onSubmit={(e) => {
               e.preventDefault();

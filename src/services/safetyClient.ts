@@ -144,6 +144,12 @@ class SafetyClient {
   private childSilentMode = true;
   private lastNotifiedTriggeredAt: number | null = null;
   private activeChildAlert: {note: string} | null = null;
+  private lastKnownLoc: {
+    lat: number;
+    lng: number;
+    accuracyM?: number;
+  } | null = null;
+  private onlineBound = false;
 
   private audioStream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
@@ -348,6 +354,7 @@ class SafetyClient {
     this.desiredRole = null;
     this.pendingTriggerPayload = null;
     this.activeChildAlert = null;
+    this.lastKnownLoc = null;
     this.stopAudioRecording();
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
@@ -382,6 +389,15 @@ class SafetyClient {
       this.ws = null;
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (!this.onlineBound) {
+      this.onlineBound = true;
+      window.addEventListener('online', () => {
+        if (!this.manualClose && this.desiredCode && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+          this.reconnectAttempt = 0;
+          this.openSocket();
+        }
+      });
+    }
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/safety`);
     this.ws = ws;
 
@@ -401,12 +417,20 @@ class SafetyClient {
         this.send(this.pendingTriggerPayload);
         this.pendingTriggerPayload = null;
       } else if (this.desiredRole === 'child' && this.activeChildAlert) {
-        // Reassert active alert seamlessly after a dead zone or server restart
+        // Reassert active alert seamlessly after a dead zone or server restart,
+        // including the freshest GPS fix captured while offline.
         this.send({
           type: 'safety:trigger',
           reassert: true,
           note: this.activeChildAlert.note,
           audioRecordingActive: this.snapshot.audioRecording,
+          ...(this.lastKnownLoc
+            ? {
+                lat: this.lastKnownLoc.lat,
+                lng: this.lastKnownLoc.lng,
+                accuracyM: this.lastKnownLoc.accuracyM,
+              }
+            : {}),
         });
       }
     };
@@ -613,6 +637,18 @@ class SafetyClient {
     accuracyM?: number | null
   ): Promise<void> {
     if (
+      this.snapshot.role === 'child' &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      !(Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)
+    ) {
+      this.lastKnownLoc = {
+        lat,
+        lng,
+        accuracyM: accuracyM ?? undefined,
+      };
+    }
+    if (
       this.snapshot.role !== 'child' ||
       this.snapshot.connectionStatus !== 'connected'
     ) {
@@ -641,6 +677,7 @@ class SafetyClient {
 
   clearAlert(): void {
     this.activeChildAlert = null;
+    this.lastKnownLoc = null;
     this.stopAudioRecording();
     this.send({type: 'safety:clear'});
   }

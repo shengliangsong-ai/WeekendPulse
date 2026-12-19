@@ -473,7 +473,7 @@ export default function App() {
                     {`SAFETY ALERT: ${safetySnap.roomState.childName || 'Child'} needs attention`}
                   </span>
                 </span>
-                <span className="underline shrink-0">Open Safety</span>
+                <span className="underline shrink-0">Open Monitor</span>
               </button>
             )}
 
