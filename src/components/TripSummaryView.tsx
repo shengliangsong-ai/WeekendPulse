@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {backfillPointsElevation} from '../services/elevationService';
+import {downloadFitForSession} from '../services/fitEncoder';
 import {resolveOptionalAddress} from '../services/geocodingService';
 import {
   computeGainLossMeters,
@@ -55,6 +56,8 @@ import {
   buildCourseGpxXml,
   buildSplitsCsv,
   buildTcxXml,
+  buildTurnCueCourseGpxXml,
+  computeAutoLaps,
   computeBestEfforts,
   computeGradeAdjustedSpeedMps,
   computeHeartRateZones,
@@ -65,6 +68,7 @@ import {
   computeRealPowerCurve,
   computeRealPowerMetrics,
   computeRelativeEffort,
+  computeSessionMilestones,
   computeSpeedZones,
   computeSplits,
   createLocalSegmentFromPoints,
@@ -86,6 +90,7 @@ import {
   saveActiveCourse,
   saveLocalSegments,
 } from '../services/stravaAnalytics';
+import {downloadTripStoryCardPng} from '../services/storyCardExport';
 import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
@@ -121,6 +126,11 @@ import type {
 import {ElevationProfileChart} from './ElevationProfileChart';
 import {OfflineTrailMap} from './OfflineTrailMap';
 import {SpeedProfileChart, type SpeedSample} from './SpeedProfileChart';
+import {
+  TelemetryProfileChart,
+  type TelemetryMetric,
+  type TelemetrySample,
+} from './TelemetryProfileChart';
 import {extractYouTubeEmbedId, TripShowcaseView} from './TripShowcaseView';
 
 interface TripSummaryViewProps {
@@ -159,10 +169,11 @@ export function TripSummaryView({
     lng: number;
   } | null>(null);
   const [showGpsTable, setShowGpsTable] = useState(false);
-  const [chartTab, setChartTab] = useState<'elevation' | 'speed'>('elevation');
+  const [chartTab, setChartTab] = useState<'elevation' | 'speed' | 'hr' | 'power' | 'cadence'>('elevation');
   const [analyticsTab, setAnalyticsTab] = useState<
     'splits' | 'laps' | 'efforts' | 'zones' | 'climbs' | 'power' | 'segments'
   >('splits');
+  const [lapSourceMode, setLapSourceMode] = useState<'manual' | '1k' | '1mi' | '5k' | '5mi'>('manual');
   const [zoneViewMode, setZoneViewMode] = useState<'auto' | 'hr' | 'power' | 'speed'>('auto');
   const [compareTripId, setCompareTripId] = useState<string | null>(null);
   const [showCrop, setShowCrop] = useState(false);
@@ -181,6 +192,7 @@ export function TripSummaryView({
   const [addressBusy, setAddressBusy] = useState(false);
   const [elevBusy, setElevBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [storyCardBusy, setStoryCardBusy] = useState(false);
 
   // Media object URLs keyed by media ID
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
@@ -407,6 +419,53 @@ export function TripSummaryView({
     return out;
   }, [points]);
 
+  const telemetrySeries = useMemo(() => {
+    const hr: TelemetrySample[] = [];
+    const power: TelemetrySample[] = [];
+    const cadence: TelemetrySample[] = [];
+    let accDistM = 0;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (i > 0) {
+        const prev = points[i - 1];
+        accDistM += haversineMeters(
+          prev.latitude,
+          prev.longitude,
+          pt.latitude,
+          pt.longitude
+        );
+      }
+      if (pt.heartRateBpm != null && pt.heartRateBpm > 0) {
+        hr.push({
+          distanceM: accDistM,
+          value: pt.heartRateBpm,
+          timestamp: pt.timestamp,
+          lat: pt.latitude,
+          lng: pt.longitude,
+        });
+      }
+      if (pt.powerWatts != null && pt.powerWatts >= 0) {
+        power.push({
+          distanceM: accDistM,
+          value: pt.powerWatts,
+          timestamp: pt.timestamp,
+          lat: pt.latitude,
+          lng: pt.longitude,
+        });
+      }
+      if (pt.cadenceRpm != null && pt.cadenceRpm >= 0) {
+        cadence.push({
+          distanceM: accDistM,
+          value: pt.cadenceRpm,
+          timestamp: pt.timestamp,
+          lat: pt.latitude,
+          lng: pt.longitude,
+        });
+      }
+    }
+    return {hr, power, cadence};
+  }, [points]);
+
   const videoMediaList = useMemo(() => {
     if (videoMediaMode === 'none') return [];
     if (videoMediaMode === 'photos') return mediaList.filter((m) => m.mediaType === 'photo');
@@ -508,9 +567,29 @@ export function TripSummaryView({
     () => computeManualLaps(points, session?.lapMarkers, speedUnit),
     [points, session?.lapMarkers, speedUnit]
   );
+  const autoLapIntervalM =
+    lapSourceMode === '1k'
+      ? 1000
+      : lapSourceMode === '1mi'
+        ? 1609.344
+        : lapSourceMode === '5k'
+          ? 5000
+          : lapSourceMode === '5mi'
+            ? 8046.72
+            : 0;
+  const activeLapRows = useMemo(() => {
+    if (lapSourceMode === 'manual') {
+      return manualLaps.length > 0 ? manualLaps : computeAutoLaps(points, speedUnit === 'mph' ? 1609.344 : 1000, speedUnit);
+    }
+    return computeAutoLaps(points, autoLapIntervalM, speedUnit);
+  }, [lapSourceMode, manualLaps, points, autoLapIntervalM, speedUnit]);
   const matchedTrips = useMemo(
     () => (session && allSessions.length > 1 ? findMatchedTrips(session, allSessions) : []),
     [session, allSessions]
+  );
+  const milestones = useMemo(
+    () => (session && allSessions.length > 1 ? computeSessionMilestones(session, allSessions, speedUnit) : []),
+    [session, allSessions, speedUnit]
   );
   const detectedClimbs = useMemo(() => detectClimbs(points), [points]);
 
@@ -593,6 +672,15 @@ export function TripSummaryView({
     const xml = buildCourseGpxXml(session, points, true);
     const safeName = (session.title || 'course').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
     downloadTextFile(`${safeName}_reverse.gpx`, xml, 'application/gpx+xml');
+  };
+
+  const handleDownloadTurnCueGpx = () => {
+    if (!session || points.length < 2) return;
+    const {xml, cueCount} = buildTurnCueCourseGpxXml(session, points, false);
+    const safeName = (session.title || 'course').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+    downloadTextFile(`${safeName}_course_turns.gpx`, xml, 'application/gpx+xml');
+    setStatusNotice(`Exported course GPX with ${cueCount} auto-detected turn cue${cueCount === 1 ? '' : 's'} (Garmin/Wahoo compatible).`);
+    window.setTimeout(() => setStatusNotice(null), 4000);
   };
 
   const handleSaveSegment = (overrideName?: string, startIdxOverride?: number, endIdxOverride?: number) => {
@@ -893,6 +981,47 @@ export function TripSummaryView({
         : 'Exported Strava-ready TCX file.'
     );
     window.setTimeout(() => setStatusNotice(null), 4000);
+  };
+
+  const handleExportFit = () => {
+    if (!session) return;
+    const zones = loadPrivacyZones();
+    const {points: filteredPts, trimmedCount} = filterPointsByPrivacyZones(points, zones);
+    if (points.length > 0 && filteredPts.length === 0) {
+      setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
+      window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    downloadFitForSession(session, filteredPts);
+    setStatusNotice(
+      trimmedCount > 0
+        ? `Exported binary .FIT file (${trimmedCount} start/end point(s) trimmed by Privacy Zones).`
+        : 'Exported Garmin/Wahoo/Strava-ready binary .FIT file.'
+    );
+    window.setTimeout(() => setStatusNotice(null), 4000);
+  };
+
+  const handleExportStoryCard = async () => {
+    if (!session || storyCardBusy) return;
+    setStoryCardBusy(true);
+    try {
+      const outcome = await downloadTripStoryCardPng(session, points, speedUnit, {
+        avgPowerWatts: realPowerMetrics?.avgWatts ?? session.avgPowerWatts ?? null,
+        avgCadenceRpm: realPowerMetrics?.avgCadenceRpm ?? session.avgCadenceRpm ?? null,
+      });
+      setStatusNotice(
+        outcome === 'shared'
+          ? 'Trip Story Card shared!'
+          : 'Saved 1080×1350 Trip Story Card PNG to your device.'
+      );
+      window.setTimeout(() => setStatusNotice(null), 4000);
+    } catch (err) {
+      setStatusNotice(
+        err instanceof Error ? err.message : 'Unable to generate Trip Story Card PNG.'
+      );
+    } finally {
+      setStoryCardBusy(false);
+    }
   };
 
   const handleExportSplitsCsv = () => {
@@ -1260,6 +1389,25 @@ export function TripSummaryView({
           </button>
           <button
             type="button"
+            onClick={handleExportFit}
+            title="Garmin / Wahoo / Zwift / Strava binary .FIT export (respects Privacy Zones)"
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-900 text-xs font-semibold hover:bg-indigo-100 inline-flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-indigo-600" />
+            FIT
+          </button>
+          <button
+            type="button"
+            disabled={storyCardBusy}
+            onClick={() => void handleExportStoryCard()}
+            title="Download or share a 1080×1350 PNG route summary poster"
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-60"
+          >
+            <LayoutTemplate className="w-3.5 h-3.5 text-amber-400" />
+            {storyCardBusy ? 'Rendering...' : 'Story Card'}
+          </button>
+          <button
+            type="button"
             onClick={handleExportJson}
             className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
@@ -1291,6 +1439,30 @@ export function TripSummaryView({
         </div>
       )}
 
+      {milestones.length > 0 && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 flex flex-wrap items-center gap-2.5 text-xs">
+          <span className="font-bold text-amber-950 inline-flex items-center gap-1.5 shrink-0">
+            <Trophy className="w-4 h-4 text-amber-600" />
+            New Personal Milestones:
+          </span>
+          {milestones.map((m) => (
+            <span
+              key={m.id}
+              className={`px-2.5 py-1 rounded-lg border font-semibold inline-flex items-center gap-1.5 ${
+                m.tone === 'emerald'
+                  ? 'bg-emerald-100/80 border-emerald-300 text-emerald-950'
+                  : m.tone === 'sky'
+                    ? 'bg-sky-100/80 border-sky-300 text-sky-950'
+                    : 'bg-white border-amber-300 text-amber-950'
+              }`}
+            >
+              <span>{m.label}</span>
+              <span className="font-mono text-[11px] opacity-80">{m.detail}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
       {showCrop && points.length >= 4 && cropPreview && (
         <section className="rounded-2xl border border-rose-200 bg-rose-50/60 p-4 shadow-sm space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1318,6 +1490,14 @@ export function TripSummaryView({
               >
                 <Download className="w-3.5 h-3.5" />
                 Reverse GPX
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadTurnCueGpx}
+                className="min-h-[34px] px-3 rounded-lg border border-emerald-300 bg-white text-emerald-900 font-semibold hover:bg-emerald-50 inline-flex items-center gap-1"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                Course w/ Turns GPX
               </button>
               <button
                 type="button"
@@ -1725,34 +1905,48 @@ export function TripSummaryView({
           />
         </div>
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                {chartTab === 'elevation' ? 'Elevation Profile' : 'Speed Profile'}
+                {chartTab === 'elevation'
+                  ? 'Elevation Profile'
+                  : chartTab === 'speed'
+                    ? 'Speed Profile'
+                    : chartTab === 'hr'
+                      ? 'Heart Rate Profile'
+                      : chartTab === 'power'
+                        ? 'Power Profile'
+                        : 'Cadence Profile'}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 {chartTab === 'elevation'
                   ? `Source: ${session.elevationSource}`
-                  : `Avg ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                  : chartTab === 'speed'
+                    ? `Avg ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`
+                    : chartTab === 'hr'
+                      ? `${telemetrySeries.hr.length} samples · bpm`
+                      : chartTab === 'power'
+                        ? `${telemetrySeries.power.length} samples · Watts`
+                        : `${telemetrySeries.cadence.length} samples · rpm`}
               </p>
             </div>
 
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
               <button
                 type="button"
                 onClick={() => setChartTab('elevation')}
-                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                className={`px-2 py-1 rounded-md font-semibold transition-colors ${
                   chartTab === 'elevation'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Elevation
+                Elev
               </button>
               <button
                 type="button"
                 onClick={() => setChartTab('speed')}
-                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                className={`px-2 py-1 rounded-md font-semibold transition-colors ${
                   chartTab === 'speed'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1760,6 +1954,45 @@ export function TripSummaryView({
               >
                 Speed
               </button>
+              {telemetrySeries.hr.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setChartTab('hr')}
+                  className={`px-2 py-1 rounded-md font-semibold transition-colors ${
+                    chartTab === 'hr'
+                      ? 'bg-white text-rose-700 shadow-sm'
+                      : 'text-slate-600 hover:text-rose-700'
+                  }`}
+                >
+                  HR
+                </button>
+              )}
+              {telemetrySeries.power.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setChartTab('power')}
+                  className={`px-2 py-1 rounded-md font-semibold transition-colors ${
+                    chartTab === 'power'
+                      ? 'bg-white text-amber-700 shadow-sm'
+                      : 'text-slate-600 hover:text-amber-700'
+                  }`}
+                >
+                  Power
+                </button>
+              )}
+              {telemetrySeries.cadence.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setChartTab('cadence')}
+                  className={`px-2 py-1 rounded-md font-semibold transition-colors ${
+                    chartTab === 'cadence'
+                      ? 'bg-white text-teal-700 shadow-sm'
+                      : 'text-slate-600 hover:text-teal-700'
+                  }`}
+                >
+                  Cad
+                </button>
+              )}
             </div>
           </div>
 
@@ -1797,10 +2030,24 @@ export function TripSummaryView({
                 )}
               </div>
             )
-          ) : (
+          ) : chartTab === 'speed' ? (
             <div className="mt-3">
               <SpeedProfileChart
                 samples={speedSamples}
+                speedUnit={speedUnit}
+                height={220}
+                onHoverSample={(sample) =>
+                  setHighlightCoord(
+                    sample ? {lat: sample.lat, lng: sample.lng} : null
+                  )
+                }
+              />
+            </div>
+          ) : (
+            <div className="mt-3">
+              <TelemetryProfileChart
+                samples={telemetrySeries[chartTab as TelemetryMetric]}
+                metric={chartTab as TelemetryMetric}
                 speedUnit={speedUnit}
                 height={220}
                 onHoverSample={(sample) =>
@@ -1850,7 +2097,7 @@ export function TripSummaryView({
                 >
                   Splits ({splits.length})
                 </button>
-                {manualLaps.length > 0 && (
+                {activeLapRows.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setAnalyticsTab('laps')}
@@ -1860,7 +2107,7 @@ export function TripSummaryView({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Laps ({manualLaps.length})
+                    Laps ({activeLapRows.length})
                   </button>
                 )}
                 <button
@@ -2010,47 +2257,78 @@ export function TripSummaryView({
             )
           )}
 
-          {analyticsTab === 'laps' && manualLaps.length > 0 && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 text-slate-500">
-                    <th className="py-2 pr-3">Lap</th>
-                    <th className="py-2 pr-3">Dist</th>
-                    <th className="py-2 pr-3">{activityMeta.isPaceSport ? 'Pace' : 'Speed'}</th>
-                    <th className="py-2 pr-3">Elev</th>
-                    {manualLaps.some((l) => l.avgHrBpm != null) && <th className="py-2 pr-3">HR</th>}
-                    {manualLaps.some((l) => l.avgPowerWatts != null) && <th className="py-2 pr-3">Power</th>}
-                    <th className="py-2 text-right">Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono tabular-nums text-slate-800">
-                  {manualLaps.map((lap) => (
-                    <tr key={lap.index}>
-                      <td className="py-2 pr-3 font-semibold text-slate-900">{lap.label}</td>
-                      <td className="py-2 pr-3">
-                        {formatDistance(lap.distanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
-                      </td>
-                      <td className="py-2 pr-3">
-                        {activityMeta.isPaceSport
-                          ? formatPace(lap.secPerUnit, speedUnit)
-                          : `${formatSpeed(lap.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
-                      </td>
-                      <td className="py-2 pr-3 text-slate-600">
-                        {lap.elevDeltaM >= 0 ? '+' : '-'}
-                        {formatElevation(Math.abs(lap.elevDeltaM), speedUnit)}
-                      </td>
-                      {manualLaps.some((l) => l.avgHrBpm != null) && (
-                        <td className="py-2 pr-3 text-rose-700">{lap.avgHrBpm ?? '—'}</td>
-                      )}
-                      {manualLaps.some((l) => l.avgPowerWatts != null) && (
-                        <td className="py-2 pr-3 text-amber-800">{lap.avgPowerWatts ? `${lap.avgPowerWatts} W` : '—'}</td>
-                      )}
-                      <td className="py-2 text-right text-slate-600">{formatCompactDuration(lap.durationSec)}</td>
-                    </tr>
+          {analyticsTab === 'laps' && activeLapRows.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-500">
+                  {lapSourceMode === 'manual' && manualLaps.length > 0
+                    ? 'Manual lap markers tapped during recording.'
+                    : 'Auto-calculated equal distance laps (works on any saved or imported trip).'}
+                </span>
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  {([
+                    {id: 'manual', label: manualLaps.length > 0 ? 'Manual' : 'Default'},
+                    {id: '1k', label: '1 km'},
+                    {id: '1mi', label: '1 mi'},
+                    {id: '5k', label: '5 km'},
+                    {id: '5mi', label: '5 mi'},
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLapSourceMode(opt.id)}
+                      className={`px-2 py-0.5 rounded-md font-semibold ${
+                        lapSourceMode === opt.id
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-500 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">Lap</th>
+                      <th className="py-2 pr-3">Dist</th>
+                      <th className="py-2 pr-3">{activityMeta.isPaceSport ? 'Pace' : 'Speed'}</th>
+                      <th className="py-2 pr-3">Elev</th>
+                      {activeLapRows.some((l) => l.avgHrBpm != null) && <th className="py-2 pr-3">HR</th>}
+                      {activeLapRows.some((l) => l.avgPowerWatts != null) && <th className="py-2 pr-3">Power</th>}
+                      <th className="py-2 text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums text-slate-800">
+                    {activeLapRows.map((lap) => (
+                      <tr key={`${lapSourceMode}-${lap.index}`}>
+                        <td className="py-2 pr-3 font-semibold text-slate-900">{lap.label}</td>
+                        <td className="py-2 pr-3">
+                          {formatDistance(lap.distanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
+                        </td>
+                        <td className="py-2 pr-3">
+                          {activityMeta.isPaceSport
+                            ? formatPace(lap.secPerUnit, speedUnit)
+                            : `${formatSpeed(lap.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                        </td>
+                        <td className="py-2 pr-3 text-slate-600">
+                          {lap.elevDeltaM >= 0 ? '+' : '-'}
+                          {formatElevation(Math.abs(lap.elevDeltaM), speedUnit)}
+                        </td>
+                        {activeLapRows.some((l) => l.avgHrBpm != null) && (
+                          <td className="py-2 pr-3 text-rose-700">{lap.avgHrBpm ?? '—'}</td>
+                        )}
+                        {activeLapRows.some((l) => l.avgPowerWatts != null) && (
+                          <td className="py-2 pr-3 text-amber-800">{lap.avgPowerWatts ? `${lap.avgPowerWatts} W` : '—'}</td>
+                        )}
+                        <td className="py-2 text-right text-slate-600">{formatCompactDuration(lap.durationSec)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 

@@ -94,7 +94,7 @@ Additional practical limitations:
 | **Gear / Wear Tracking** | Local bikes/shoes mileage, pre-ride gear picker & threshold alerts | Full component-level tracking & reminders |
 | **Personal Route Heatmap** | Local SVG multi-trip overlay (zero API quota) | High-res global + personal mapbox/vector heatmaps |
 | **Privacy Zones (Start/End Trim)** | Applied to GPX & TCX exports (raw DB preserved) | Applied server-side to public maps & shared activities |
-| **Import / Export (FIT / GPX / TCX)** | **GPX, TCX & binary `.FIT` import**, GPX/Reverse GPX/TCX export, Splits/Trips CSV, ZIP, JSON, PDF | GPX, TCX, FIT, bulk archive export |
+| **Import / Export (FIT / GPX / TCX)** | **GPX, TCX & binary `.FIT` import + export**, Turn-Cue & Reverse GPX, **PNG Story Card**, Splits/Trips CSV, ZIP, JSON, PDF | GPX, TCX, FIT, bulk archive export |
 | **Built-in Video Recap & YouTube** | **100× map+photo+audio video studio + direct YouTube upload** | Limited Flyby/photo feed; no map video renderer |
 | **Group Comms & Discreet Safety** | **Walkie-talkie PTT, 4-cam WebRTC, discreet Photo Album safety mode** | Beacon live tracking link (no walkie-talkie/video/discreet cover) |
 | **Social Graph & Wearables** | Live BLE HR + Power + manual `.FIT`/TCX/GPX import; no social feed, clubs, or cloud watch sync | **Massive community, clubs, segments, Garmin/Apple Watch auto-sync** |

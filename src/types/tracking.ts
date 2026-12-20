@@ -241,6 +241,9 @@ export interface LiveTrackingSnapshot {
   hrDeviceName: string | null;
   powerWatts?: number | null;
   powerDeviceName?: string | null;
+  cadenceRpm?: number | null;
+  cadenceDeviceName?: string | null;
+  gpsProvider?: 'native-background' | 'web-geolocation';
   wakeLockActive: boolean;
   visibilityState: 'visible' | 'hidden';
   recoverableSession: TrackingSession | null;

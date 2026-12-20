@@ -9,9 +9,12 @@ import {
   formatElapsedClock,
 } from './gpsFilter';
 import {idbCache} from './indexedDb';
+import {startNativeBackgroundGeolocation} from './nativeBridge';
 import {
+  connectBleCadenceSensor,
   connectBleHeartRateMonitor,
   connectBlePowerMeter,
+  type BleCadenceSession,
   type BleHeartRateSession,
   type BlePowerSession,
 } from './wearableBluetooth';
@@ -145,6 +148,11 @@ class TrackingSessionController {
   private blePowerSession: BlePowerSession | null = null;
   private powerWatts: number | null = null;
   private powerDeviceName: string | null = null;
+  private bleCadenceSession: BleCadenceSession | null = null;
+  private cadenceRpm: number | null = null;
+  private cadenceDeviceName: string | null = null;
+  private nativeGeoStop: (() => Promise<void>) | null = null;
+  private gpsProvider: 'native-background' | 'web-geolocation' = 'web-geolocation';
 
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -196,6 +204,9 @@ class TrackingSessionController {
       hrDeviceName: this.hrDeviceName,
       powerWatts: this.powerWatts,
       powerDeviceName: this.powerDeviceName,
+      cadenceRpm: this.cadenceRpm,
+      cadenceDeviceName: this.cadenceDeviceName,
+      gpsProvider: this.gpsProvider,
       wakeLockActive: this.wakeLockActive,
       visibilityState:
         typeof document !== 'undefined' && document.visibilityState === 'hidden'
@@ -657,6 +668,42 @@ class TrackingSessionController {
 
   private startGpsWatcher() {
     this.stopGpsWatcher();
+    // Prefer native Capacitor BackgroundGeolocation plugin when installed (e.g. compiled iOS app)
+    void startNativeBackgroundGeolocation(
+      (pos) => {
+        void this.handlePositionFix(pos);
+      },
+      (code, message) => {
+        if (code === 'denied') {
+          this.gpsStatus = 'denied';
+          this.errorMessage =
+            message || 'Location permission denied. Enable Always Location access in iOS Settings.';
+        } else {
+          this.gpsStatus = 'weak';
+        }
+        this.emit();
+      }
+    )
+      .then((stopFn) => {
+        if (stopFn) {
+          if (this.status !== 'RECORDING') {
+            void stopFn();
+            return;
+          }
+          this.nativeGeoStop = stopFn;
+          this.gpsProvider = 'native-background';
+          this.emit();
+          return;
+        }
+        this.startWebGpsWatcher();
+      })
+      .catch(() => {
+        this.startWebGpsWatcher();
+      });
+  }
+
+  private startWebGpsWatcher() {
+    this.gpsProvider = 'web-geolocation';
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
       this.gpsStatus = 'unsupported';
       return;
@@ -680,6 +727,11 @@ class TrackingSessionController {
   }
 
   private stopGpsWatcher() {
+    if (this.nativeGeoStop) {
+      const stopFn = this.nativeGeoStop;
+      this.nativeGeoStop = null;
+      void stopFn();
+    }
     if (this.watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
       navigator.geolocation.clearWatch(this.watchId);
       this.watchId = null;
@@ -787,6 +839,7 @@ class TrackingSessionController {
       elevationSource: resolvedElev.source,
       ...(this.heartRateBpm !== null ? {heartRateBpm: this.heartRateBpm} : {}),
       ...(this.powerWatts !== null ? {powerWatts: this.powerWatts} : {}),
+      ...(this.cadenceRpm !== null ? {cadenceRpm: this.cadenceRpm} : {}),
     };
 
     this.points.push(nextPoint);
@@ -981,6 +1034,36 @@ class TrackingSessionController {
     }
     this.powerWatts = null;
     this.powerDeviceName = null;
+    this.emit();
+  }
+
+  async connectCadenceSensor(): Promise<string> {
+    this.disconnectCadenceSensor();
+    const cSession = await connectBleCadenceSensor(
+      (rpm) => {
+        this.cadenceRpm = rpm;
+        this.emit();
+      },
+      () => {
+        this.bleCadenceSession = null;
+        this.cadenceRpm = null;
+        this.cadenceDeviceName = null;
+        this.emit();
+      }
+    );
+    this.bleCadenceSession = cSession;
+    this.cadenceDeviceName = cSession.deviceName;
+    this.emit();
+    return cSession.deviceName;
+  }
+
+  disconnectCadenceSensor(): void {
+    if (this.bleCadenceSession) {
+      this.bleCadenceSession.disconnect();
+      this.bleCadenceSession = null;
+    }
+    this.cadenceRpm = null;
+    this.cadenceDeviceName = null;
     this.emit();
   }
 

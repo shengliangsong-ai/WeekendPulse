@@ -11,20 +11,21 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 │                        Browser / Home Screen PWA                           │
 │                                                                            │
 │  UI Screens (React 19 + Tailwind v4)                                       │
-│   ├─ TrackScreen         (Live GPS, BLE HR/PWR, Course Overlay, Laps, Dim) │
+│   ├─ TrackScreen         (Live GPS, BLE HR/PWR/CAD, Course, Laps, Dim)     │
 │   ├─ TripsScreen         (History, Log Activity, GPX/TCX/FIT, Insights)    │
-│   ├─ TripSummaryView     (Map, Crop, Rev GPX, Z1-Z7, VAM, Compare, Video)  │
+│   ├─ TripSummaryView     (Map, Charts, Auto-Laps, Turn GPX, Z1-Z7, Video)  │
 │   ├─ TripShowcaseView    (Editorial Template, PDF & Standalone HTML)       │
 │   ├─ MediaGalleryScreen  (Photos/Clips Search, Captions, Lightbox)         │
 │   ├─ LiveRoomScreen      (PTT Walkie-Talkie + Queue, Chat, 4-Cam WebRTC)   │
 │   ├─ SafetyModeScreen    (Discreet Photo Album Pad / Parent Monitor)       │
-│   └─ SettingsScreen      (Units, BLE HR/Power, Packs, Privacy, Storage)    │
+│   └─ SettingsScreen      (Units, BLE HR/PWR/CAD, Runtime Diag, Privacy)    │
 │                                                                            │
 │  Client Services (Pure TypeScript, Zero Mandatory Cloud)                   │
+│   ├─ nativeBridge.ts                       (Capacitor API/WS/BG-GPS/BLE)   │
 │   ├─ sessionManager.ts + gpsFilter.ts      (Tracking, Laps & smoothing)    │
-│   ├─ wearableBluetooth.ts                  (BLE HR 0x180D + Power 0x1818)  │
+│   ├─ wearableBluetooth.ts                  (BLE HR, Power & Cadence)       │
 │   ├─ fitParser.ts                          (Zero-dep binary .FIT decoder)  │
-│   ├─ stravaAnalytics.ts                    (Splits, Laps, Climbs+VAM, GAP, Z1-Z7 Power/HR/Speed Zones, Real/Est Power NP/IF/TSS, CTL/ATL/TSB, Course/Ghost/Rev GPX, 12-wk Sport Breakdown, PR Matrix) │
+│   ├─ stravaAnalytics.ts                    (Splits, Auto/Manual Laps, Climbs+VAM, GAP, Z1-Z7 Zones, Real/Est Power NP/IF/TSS, CTL/ATL/TSB, Turn-Cue Course GPX, Sport Breakdown, PR Matrix) │
 │   ├─ videoGenerator.ts + youtubeAuth.ts    (Canvas/MediaRecorder + OAuth)  │
 │   ├─ syncArchiveService.ts                 (SHA-256 ZIP, GPX/TCX/FIT)      │
 │   ├─ offlineMapPackService.ts              (Local GeoJSON vector + DEM)    │
@@ -76,11 +77,11 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 | **Device Sync / Transfer** | 6-digit **Transfer Relay** (QR + chunked ZIP, SHA-256 verified, 30m TTL) | Always-on cloud API sync (Garmin, Wahoo, Coros, Apple Watch) | Manual phone→computer handoff vs. automatic wearable ingestion |
 | **Auth & Security** | No mandatory login; optional YouTube OAuth kept **in memory only** | Mandatory user account, OAuth/session tokens, cloud RBAC | Minimal attack surface; no cross-device password/account recovery |
 | **Background GPS & OS Access** | `watchPosition` + Wake Lock + checkpoint recovery | Native CoreLocation / Android Foreground Service | iOS Safari pauses web GPS when screen locks; native apps record continuously |
-| **Sensors & Telemetry** | GPS, Barometer, **Web Bluetooth HR (`0x180D`) & Cycling Power Meter (`0x1818`/`0x2A63`)**, **Voice Split Cues**, **Manual Laps**, **`.FIT` Power/Cadence (NP/IF/TSS)** + Physics Power Curve | GPS, HR, power meters, cadence, footpods, ANT+/BLE | Live BLE HR + Power recording and `.FIT` import; Strava also supports ANT+ & footpods |
-| **Analytics Compute** | **100% client-side** (`stravaAnalytics.ts`: Splits, **Manual Laps**, **Crop Activity**, **Course Overlay, Reverse GPX & Ghost Pacer**, **All-Time PR Matrix**, **12-wk Sport Volume**, **Streaks**, **GAP**, **Relative Effort**, **CTL/ATL/TSB**, **Coggan Power Zones Z1–Z7 + Zone Switcher**, **Real/Est Power Curve + FTP**, **Matched Activity Side-by-Side Compare**, **Climbs + VAM**, **Local Segments**) | Cloud batch + stream processing (Global Segments, GAP, Relative Effort, Fitness/Freshness, Matched Runs/Rides) | Near-full solo parity with zero paywall; no global stranger leaderboards |
+| **Sensors & Telemetry** | GPS (web + **native `BackgroundGeolocation` hook**), Barometer, **BLE / CoreBLE HR (`0x180D`), Power (`0x1818`), & Cadence (`0x1816`)**, **Voice Split Cues**, **Auto/Manual Laps**, **`.FIT` Power/Cadence (NP/IF/TSS)** | GPS, HR, power meters, cadence, footpods, ANT+/BLE | Web + Capacitor native plugin adapters ready for iOS CoreBluetooth & background GPS |
+| **Analytics Compute** | **100% client-side** (`stravaAnalytics.ts`: Splits, **Auto & Manual Laps**, **Interactive HR/Power/Cadence Charts**, **Turn-Cue Course GPX & Ghost Pacer**, **All-Time PR Matrix**, **12-wk Sport Volume**, **Streaks**, **GAP**, **Relative Effort**, **CTL/ATL/TSB**, **Coggan Power Zones Z1–Z7**, **Real/Est Power Curve + FTP**, **Matched Compare**, **Climbs + VAM**, **Local Segments**) | Cloud batch + stream processing (Global Segments, GAP, Relative Effort, Fitness/Freshness, Matched Runs/Rides) | Near-full solo parity with zero paywall; no global stranger leaderboards |
 | **Maps & Heatmaps** | Cached local GeoJSON vector packs + **local SVG Personal Heatmap** (zero API quota) | Global vector tiles (Mapbox) + aggregated billions-of-tracks heatmaps | Works offline for $0; no global community route discovery |
 | **Privacy Zones** | **Client-side start/end circle trim** applied at GPX/TCX export (raw DB intact) | Server-side privacy zones masking public maps & shared feeds | User retains un-trimmed archive locally; no public map leaks |
-| **Data Formats & Portability** | **GPX, TCX & binary `.FIT` import**, GPX/TCX export, Splits CSV, Trips CSV, ZIP+SHA-256, JSON, PDF, standalone HTML | GPX, TCX, FIT, bulk account export archive | Imports Garmin/Wahoo/Coros `.FIT` directly in browser without lock-in |
+| **Data Formats & Portability** | **GPX, TCX & binary `.FIT` import & export** (CRC-16), Turn-Cue Course GPX, Splits/Trips CSV, ZIP+SHA-256, JSON, PDF, **PNG Story Card**, standalone HTML | GPX, TCX, FIT, bulk account export archive | Full round-trip Garmin/Wahoo/Zwift/Strava `.FIT` compatibility with zero lock-in |
 | **Video & Media Pipeline** | **On-device Canvas + MediaRecorder** (100× fast-forward map + photos + audio) + direct YouTube upload | Cloud photo/video attachments on activity feed (no route video renderer) | Built-in recap video creation with zero server encoding bill |
 | **Real-Time Group Comms** | `/ws/live-room`: server-gated 16 kHz PCM **walkie-talkie PTT + FIFO queue**, chat, **4-cam P2P WebRTC** | None (async comments & kudos only) | Built for live coordinated rides/events |
 | **Safety Architecture** | `/ws/safety`: **discreet Photo Album cover**, eyes-free trigger, live trail, **rolling 15s audio clips** (2h TTL) | **Beacon**: cloud SMS link showing live GPS dot | Discreet cover + rolling audio vs. native closed-phone SMS delivery |

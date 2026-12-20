@@ -2149,4 +2149,309 @@ ${trkpts}
 </gpx>`;
 }
 
+// === Wave 6 Analytics: Auto-Laps & Course Turn-Cue GPX Export ===
+
+/**
+ * Computes automatic distance laps (e.g., every 1 km, 1 mi, 5 km, or 5 mi)
+ * using the same ManualLapRow shape so Laps UI renders both seamlessly.
+ */
+export function computeAutoLaps(
+  points: GpsPointRecord[],
+  intervalMeters: number,
+  unit: SpeedUnit
+): ManualLapRow[] {
+  if (points.length < 2 || intervalMeters < 100) return [];
+  const unitMeters = unit === 'mph' ? 1609.344 : 1000;
+  const rows: ManualLapRow[] = [];
+
+  let lapStartIdx = 0;
+  let cumDistM = 0;
+  let lapStartDistM = 0;
+  let nextBoundaryM = intervalMeters;
+
+  const pushLap = (endIdx: number, lapIndex: number) => {
+    const segPts = points.slice(lapStartIdx, endIdx + 1);
+    if (segPts.length < 2) return;
+    let distM = 0;
+    for (let i = 1; i < segPts.length; i++) {
+      distM += haversineMeters(
+        segPts[i - 1].latitude,
+        segPts[i - 1].longitude,
+        segPts[i].latitude,
+        segPts[i].longitude
+      );
+    }
+    if (distM < 15) return;
+    const durationSec = Math.max(
+      1,
+      Math.round((segPts[segPts.length - 1].timestamp - segPts[0].timestamp) / 1000)
+    );
+    const speedMps = distM / durationSec;
+    const secPerUnit = speedMps > 0.1 ? unitMeters / speedMps : 0;
+    const startAlt = segPts[0].altitude;
+    const endAlt = segPts[segPts.length - 1].altitude;
+    const elevDeltaM =
+      startAlt != null && endAlt != null ? Math.round(endAlt - startAlt) : 0;
+    const hrPts = segPts.filter((p) => p.heartRateBpm != null && (p.heartRateBpm ?? 0) > 0);
+    const avgHrBpm =
+      hrPts.length > 0
+        ? Math.round(hrPts.reduce((acc, p) => acc + (p.heartRateBpm ?? 0), 0) / hrPts.length)
+        : null;
+    const pwPts = segPts.filter((p) => p.powerWatts != null && (p.powerWatts ?? 0) >= 0);
+    const avgPowerWatts =
+      pwPts.length > 0
+        ? Math.round(pwPts.reduce((acc, p) => acc + (p.powerWatts ?? 0), 0) / pwPts.length)
+        : null;
+
+    rows.push({
+      index: lapIndex,
+      label: `Auto Lap ${lapIndex}`,
+      distanceM: distM,
+      durationSec,
+      speedMps,
+      secPerUnit,
+      elevDeltaM,
+      avgHrBpm,
+      avgPowerWatts,
+    });
+  };
+
+  for (let i = 1; i < points.length; i++) {
+    cumDistM += haversineMeters(
+      points[i - 1].latitude,
+      points[i - 1].longitude,
+      points[i].latitude,
+      points[i].longitude
+    );
+    if (cumDistM >= nextBoundaryM) {
+      pushLap(i, rows.length + 1);
+      lapStartIdx = i;
+      lapStartDistM = cumDistM;
+      while (nextBoundaryM <= cumDistM) {
+        nextBoundaryM += intervalMeters;
+      }
+    }
+  }
+
+  if (lapStartIdx < points.length - 1 && cumDistM - lapStartDistM >= 50) {
+    pushLap(points.length - 1, rows.length + 1);
+  }
+  return rows;
+}
+
+function bearingDeg(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = Math.PI / 180;
+  const dLng = (lng2 - lng1) * toRad;
+  const y = Math.sin(dLng) * Math.cos(lat2 * toRad);
+  const x =
+    Math.cos(lat1 * toRad) * Math.sin(lat2 * toRad) -
+    Math.sin(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.cos(dLng);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+/**
+ * Generates a Garmin/Wahoo-compatible Course GPX file with auto-detected
+ * turn-cue waypoints (<wpt>) for significant heading changes (>= 50 deg).
+ */
+export function buildTurnCueCourseGpxXml(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  reversed = false
+): {xml: string; cueCount: number} {
+  const ordered = reversed ? [...points].reverse() : points;
+  const title = `${session.title}${reversed ? ' (Reverse Course)' : ' (Course w/ Turn Cues)'}`;
+  const cues: Array<{lat: number; lng: number; name: string; type: string; desc: string}> = [];
+
+  if (ordered.length >= 2) {
+    cues.push({
+      lat: ordered[0].latitude,
+      lng: ordered[0].longitude,
+      name: 'Start',
+      type: 'Generic',
+      desc: `Start of ${title}`,
+    });
+
+    // Subsample roughly every ~80 m for stable bearing comparison
+    const anchors: Array<{pt: GpsPointRecord; distM: number}> = [{pt: ordered[0], distM: 0}];
+    let cum = 0;
+    for (let i = 1; i < ordered.length; i++) {
+      cum += haversineMeters(
+        ordered[i - 1].latitude,
+        ordered[i - 1].longitude,
+        ordered[i].latitude,
+        ordered[i].longitude
+      );
+      const prevAnchor = anchors[anchors.length - 1];
+      if (cum - prevAnchor.distM >= 80) {
+        anchors.push({pt: ordered[i], distM: cum});
+      }
+    }
+
+    let lastCueDist = -200;
+    for (let i = 1; i < anchors.length - 1; i++) {
+      const a = anchors[i - 1];
+      const b = anchors[i];
+      const c = anchors[i + 1];
+      if (b.distM - lastCueDist < 160) continue;
+
+      const b1 = bearingDeg(a.pt.latitude, a.pt.longitude, b.pt.latitude, b.pt.longitude);
+      const b2 = bearingDeg(b.pt.latitude, b.pt.longitude, c.pt.latitude, c.pt.longitude);
+      let delta = b2 - b1;
+      while (delta > 180) delta -= 360;
+      while (delta < -180) delta += 360;
+
+      const absDelta = Math.abs(delta);
+      if (absDelta >= 50) {
+        const isRight = delta > 0;
+        const label =
+          absDelta >= 135
+            ? 'U-Turn'
+            : absDelta >= 100
+              ? isRight
+                ? 'Sharp Right'
+                : 'Sharp Left'
+              : isRight
+                ? 'Turn Right'
+                : 'Turn Left';
+        cues.push({
+          lat: b.pt.latitude,
+          lng: b.pt.longitude,
+          name: label,
+          type: absDelta >= 135 ? 'Danger' : isRight ? 'Right' : 'Left',
+          desc: `${label} at ${(b.distM / 1000).toFixed(2)} km`,
+        });
+        lastCueDist = b.distM;
+      }
+    }
+
+    const lastPt = ordered[ordered.length - 1];
+    cues.push({
+      lat: lastPt.latitude,
+      lng: lastPt.longitude,
+      name: 'Finish',
+      type: 'Flag',
+      desc: `Finish (${(cum / 1000).toFixed(2)} km)`,
+    });
+  }
+
+  const wptsXml = cues
+    .map(
+      (c) => `  <wpt lat="${c.lat.toFixed(6)}" lon="${c.lng.toFixed(6)}">
+    <name>${escapeXml(c.name)}</name>
+    <desc>${escapeXml(c.desc)}</desc>
+    <type>${escapeXml(c.type)}</type>
+  </wpt>`
+    )
+    .join('\n');
+
+  const trkptsXml = ordered
+    .map((p) => {
+      const ele = p.altitude != null ? `<ele>${p.altitude.toFixed(1)}</ele>` : '';
+      return `      <trkpt lat="${p.latitude.toFixed(6)}" lon="${p.longitude.toFixed(6)}">${ele}</trkpt>`;
+    })
+    .join('\n');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Weekend Pulse" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>${escapeXml(title)}</name></metadata>
+${wptsXml}
+  <trk>
+    <name>${escapeXml(title)}</name>
+    <trkseg>
+${trkptsXml}
+    </trkseg>
+  </trk>
+</gpx>`;
+
+  return {xml, cueCount: Math.max(0, cues.length - 2)};
+}
+
+// === Wave 7: Automatic Session PR & Milestone Detection ===
+
+export interface SessionMilestone {
+  id: string;
+  label: string;
+  detail: string;
+  tone: 'amber' | 'emerald' | 'sky';
+}
+
+export function computeSessionMilestones(
+  session: TrackingSession,
+  allSessions: TrackingSession[],
+  unit: SpeedUnit
+): SessionMilestone[] {
+  if (allSessions.length < 2) return [];
+  const sport = inferActivityType(session);
+  const meta = getActivityMeta(sport);
+  const sameSportOthers = allSessions.filter(
+    (s) => s.id !== session.id && inferActivityType(s) === sport
+  );
+  if (sameSportOthers.length === 0) return [];
+
+  const milestones: SessionMilestone[] = [];
+  const unitFactor = unit === 'mph' ? 1 / 1609.344 : 1 / 1000;
+  const distUnit = unit === 'mph' ? 'mi' : 'km';
+  const elevFactor = unit === 'mph' ? 3.28084 : 1;
+  const elevUnit = unit === 'mph' ? 'ft' : 'm';
+
+  const prevBestDist = Math.max(...sameSportOthers.map((s) => s.totalDistanceM), 0);
+  if (session.totalDistanceM >= 500 && session.totalDistanceM > prevBestDist) {
+    milestones.push({
+      id: 'longest-dist',
+      label: `Longest ${meta.shortLabel}`,
+      detail: `${(session.totalDistanceM * unitFactor).toFixed(2)} ${distUnit}`,
+      tone: 'amber',
+    });
+  }
+
+  const prevBestElev = Math.max(...sameSportOthers.map((s) => s.elevationGainM), 0);
+  if (session.elevationGainM >= 30 && session.elevationGainM > prevBestElev) {
+    milestones.push({
+      id: 'biggest-climb',
+      label: `Biggest Climb (${meta.shortLabel})`,
+      detail: `+${Math.round(session.elevationGainM * elevFactor)} ${elevUnit}`,
+      tone: 'emerald',
+    });
+  }
+
+  const prevBestAvgSpd = Math.max(
+    ...sameSportOthers.filter((s) => s.totalDistanceM >= 1000).map((s) => s.averageSpeedMps),
+    0
+  );
+  if (session.totalDistanceM >= 1000 && session.averageSpeedMps > prevBestAvgSpd && prevBestAvgSpd > 0) {
+    milestones.push({
+      id: 'fastest-avg',
+      label: meta.isPaceSport ? `Fastest ${meta.shortLabel} Pace` : `Fastest Avg ${meta.shortLabel}`,
+      detail: meta.isPaceSport
+        ? formatSpeedAsPace(session.averageSpeedMps, unit)
+        : `${(session.averageSpeedMps * (unit === 'mph' ? 2.23694 : 3.6)).toFixed(1)} ${unit === 'mph' ? 'mph' : 'km/h'}`,
+      tone: 'sky',
+    });
+  }
+
+  const prevBestPower = Math.max(...sameSportOthers.map((s) => s.avgPowerWatts ?? 0), 0);
+  if (session.avgPowerWatts && session.avgPowerWatts > prevBestPower && prevBestPower > 0) {
+    milestones.push({
+      id: 'peak-avg-power',
+      label: 'Highest Avg Power',
+      detail: `${session.avgPowerWatts} W`,
+      tone: 'amber',
+    });
+  }
+
+  const matches = findMatchedTrips(session, allSessions);
+  if (matches.length >= 2 && matches[0].session.id === session.id) {
+    milestones.push({
+      id: 'matched-pr',
+      label: 'Matched Route PR',
+      detail: `#1 of ${matches.length}`,
+      tone: 'amber',
+    });
+  }
+
+  return milestones;
+}
+
+
+
 

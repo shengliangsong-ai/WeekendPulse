@@ -77,7 +77,7 @@ The web build stays zero-dependency in browsers. Once your `ios/` folder exists 
   npx cap sync ios
   ```
 
-`src/services/nativeBridge.ts` already exposes `isNativeApp()`, `getAppPlatform()`, `isNativePluginAvailable('BackgroundGeolocation' | 'BluetoothLe')`, and `getNativeCapabilities()` so you can swap them in cleanly once added in Xcode.
+`src/services/nativeBridge.ts`, `src/services/sessionManager.ts`, and `src/services/wearableBluetooth.ts` are already pre-wired to automatically activate `BackgroundGeolocation` and `BluetoothLe` (HR `0x180D`, Power `0x1818`, Cadence `0x1816`) once installed in Xcode. Check **Settings → Runtime Environment** to confirm which native plugins are active.
 
 ---
 

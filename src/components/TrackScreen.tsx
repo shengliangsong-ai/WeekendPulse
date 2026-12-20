@@ -40,6 +40,7 @@ import {
   speedUnitLabel,
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
+import {triggerHaptic} from '../services/nativeBridge';
 import {
   type CameraZoomCapabilities,
   getMediaFileExtension,
@@ -308,6 +309,7 @@ export function TrackScreen({
     setActionBusy(true);
     try {
       if (snapshot.status === 'IDLE' || snapshot.status === 'COMPLETED' || snapshot.status === 'INTERRUPTED') {
+        triggerHaptic('medium');
         await trackingSessionController.startNewSession(optionalTitle.trim() || undefined, {
           activityType: selectedSport,
           gearId: selectedGearId || undefined,
@@ -315,8 +317,10 @@ export function TrackScreen({
         setOptionalTitle('');
         setShowTitleInput(false);
       } else if (isRecording) {
+        triggerHaptic('light');
         await trackingSessionController.pauseSession();
       } else if (isPaused) {
+        triggerHaptic('medium');
         await trackingSessionController.resumeSession();
       }
     } finally {
@@ -354,6 +358,7 @@ export function TrackScreen({
 
       const completed = await trackingSessionController.completeCurrentSession(false);
       if (completed) {
+        triggerHaptic('success');
         onSessionCompleted(completed.id);
       }
     } finally {
@@ -835,6 +840,7 @@ export function TrackScreen({
                 onClick={async () => {
                   const num = await trackingSessionController.addLapMarker();
                   if (num > 0) {
+                    triggerHaptic('light');
                     setLapFlash(num);
                     window.setTimeout(() => setLapFlash(null), 2200);
                     if (voiceCuesEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1120,7 +1126,7 @@ export function TrackScreen({
         </div>
 
         {/* Compact Secondary Telemetry Strip */}
-        {(hasActiveOrPaused || snapshot.heartRateBpm !== null || snapshot.powerWatts != null) && (
+        {(hasActiveOrPaused || snapshot.heartRateBpm !== null || snapshot.powerWatts != null || snapshot.cadenceRpm != null) && (
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-xs font-mono tabular-nums text-slate-600 border-t border-slate-100 pt-3">
             {hasActiveOrPaused && (
               <>
@@ -1143,6 +1149,14 @@ export function TrackScreen({
               <span className="text-amber-700 font-semibold">
                 PWR {snapshot.powerWatts} W
               </span>
+            )}
+            {snapshot.cadenceRpm != null && (
+              <span className="text-teal-700 font-semibold">
+                CAD {snapshot.cadenceRpm} rpm
+              </span>
+            )}
+            {snapshot.gpsProvider === 'native-background' && (
+              <span className="text-sky-700 font-semibold">BG GPS</span>
             )}
             {snapshot.wakeLockActive && (
               <span className="text-emerald-700 font-semibold">Screen Awake</span>

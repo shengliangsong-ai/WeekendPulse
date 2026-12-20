@@ -12,7 +12,10 @@
     "lint": "tsc --noEmit",
     "cap:add:ios": "npx cap add ios",
     "cap:sync": "npm run build && npx cap sync ios",
-    "cap:ios": "npm run cap:sync && npx cap open ios"
+    "cap:ios": "npm run cap:sync && npx cap open ios",
+    "cap:add:android": "npx cap add android",
+    "cap:sync:android": "npm run build && npx cap sync android",
+    "cap:android": "npm run cap:sync:android && npx cap open android"
   },
   "dependencies": {
     "@capacitor/cli": "^9.2.0",
