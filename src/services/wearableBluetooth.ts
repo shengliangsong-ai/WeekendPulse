@@ -127,3 +127,91 @@ export async function connectBleHeartRateMonitor(
     },
   };
 }
+
+export interface BlePowerSession {
+  deviceName: string;
+  disconnect: () => void;
+}
+
+/**
+ * Parses standard GATT Cycling Power Measurement (0x2A63):
+ * bytes 0..1: uint16le flags
+ * bytes 2..3: sint16le instantaneous power in Watts
+ */
+export function parseCyclingPowerMeasurement(value: DataView): number | null {
+  if (value.byteLength < 4) return null;
+  const watts = value.getInt16(2, true);
+  if (!Number.isFinite(watts) || watts < 0 || watts > 2500) return null;
+  return Math.round(watts);
+}
+
+export async function connectBlePowerMeter(
+  onWatts: (watts: number) => void,
+  onDisconnect?: () => void
+): Promise<BlePowerSession> {
+  const nav = navigator as NavigatorWithBluetooth;
+  if (!nav.bluetooth?.requestDevice) {
+    throw new Error(
+      'Web Bluetooth is unavailable in this browser. Use Chrome/Edge/Android for live BLE power meters, or import .FIT files.'
+    );
+  }
+
+  // Standard GATT Cycling Power Service (0x1818) and Measurement Characteristic (0x2A63)
+  const device = await nav.bluetooth.requestDevice({
+    filters: [{services: [0x1818]}],
+    optionalServices: [0x1818],
+  });
+
+  if (!device.gatt) {
+    throw new Error('Selected Bluetooth power meter does not expose GATT services.');
+  }
+
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(0x1818);
+  const characteristic = await service.getCharacteristic(0x2a63);
+
+  let active = true;
+
+  const handleNotification = (
+    ev: Event & {target?: {value?: DataView}}
+  ) => {
+    if (!active) return;
+    const view = ev.target?.value ?? characteristic.value;
+    if (!view) return;
+    const watts = parseCyclingPowerMeasurement(view);
+    if (watts !== null) {
+      onWatts(watts);
+    }
+  };
+
+  characteristic.addEventListener(
+    'characteristicvaluechanged',
+    handleNotification
+  );
+  await characteristic.startNotifications();
+
+  const handleGattDisconnected = () => {
+    active = false;
+    onDisconnect?.();
+  };
+  device.addEventListener('gattserverdisconnected', handleGattDisconnected);
+
+  return {
+    deviceName: device.name || 'BLE Cycling Power Meter',
+    disconnect: () => {
+      active = false;
+      try {
+        void characteristic.stopNotifications?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        if (device.gatt?.connected) {
+          device.gatt.disconnect();
+        }
+      } catch {
+        // Ignore disconnect errors
+      }
+    },
+  };
+}

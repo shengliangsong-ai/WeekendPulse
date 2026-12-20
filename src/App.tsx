@@ -618,6 +618,7 @@ export default function App() {
               selectedSessionId={selectedTripId}
               onSelectSession={setSelectedTripId}
               onStartNewTrip={() => setActiveTab('track')}
+              onFollowCourse={() => setActiveTab('track')}
               initialSyncCode={initialSyncCode}
               onConsumeSyncCode={() => setInitialSyncCode(null)}
               initialTripFocus={initialTripFocus}

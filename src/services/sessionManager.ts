@@ -11,7 +11,9 @@ import {
 import {idbCache} from './indexedDb';
 import {
   connectBleHeartRateMonitor,
+  connectBlePowerMeter,
   type BleHeartRateSession,
+  type BlePowerSession,
 } from './wearableBluetooth';
 import type {
   ActivityType,
@@ -140,6 +142,9 @@ class TrackingSessionController {
   private bleHrSession: BleHeartRateSession | null = null;
   private heartRateBpm: number | null = null;
   private hrDeviceName: string | null = null;
+  private blePowerSession: BlePowerSession | null = null;
+  private powerWatts: number | null = null;
+  private powerDeviceName: string | null = null;
 
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -189,6 +194,8 @@ class TrackingSessionController {
       isAutoPaused: this.isAutoPaused,
       heartRateBpm: this.heartRateBpm,
       hrDeviceName: this.hrDeviceName,
+      powerWatts: this.powerWatts,
+      powerDeviceName: this.powerDeviceName,
       wakeLockActive: this.wakeLockActive,
       visibilityState:
         typeof document !== 'undefined' && document.visibilityState === 'hidden'
@@ -392,6 +399,27 @@ class TrackingSessionController {
     this.currentSpeedMps = 0;
     await idbCache.saveTrackingSession(updated);
     this.emit();
+  }
+
+  async addLapMarker(label?: string): Promise<number> {
+    if (!this.session || (this.status !== 'RECORDING' && this.status !== 'PAUSED')) {
+      return 0;
+    }
+    const now = Date.now();
+    const prev = this.session.lapMarkers ?? [];
+    const next = [
+      ...prev,
+      {timestamp: now, label: label || `Lap ${prev.length + 1}`},
+    ];
+    const updated: TrackingSession = {
+      ...this.session,
+      lapMarkers: next,
+      lastUpdated: now,
+    };
+    this.session = updated;
+    await idbCache.saveTrackingSession(updated);
+    this.emit();
+    return next.length;
   }
 
   async resumeSession(): Promise<void> {
@@ -758,6 +786,7 @@ class TrackingSessionController {
         heading !== null && Number.isFinite(heading) ? Math.round(heading) : null,
       elevationSource: resolvedElev.source,
       ...(this.heartRateBpm !== null ? {heartRateBpm: this.heartRateBpm} : {}),
+      ...(this.powerWatts !== null ? {powerWatts: this.powerWatts} : {}),
     };
 
     this.points.push(nextPoint);
@@ -922,6 +951,36 @@ class TrackingSessionController {
     }
     this.heartRateBpm = null;
     this.hrDeviceName = null;
+    this.emit();
+  }
+
+  async connectPowerSensor(): Promise<string> {
+    this.disconnectPowerSensor();
+    const pSession = await connectBlePowerMeter(
+      (watts) => {
+        this.powerWatts = watts;
+        this.emit();
+      },
+      () => {
+        this.blePowerSession = null;
+        this.powerWatts = null;
+        this.powerDeviceName = null;
+        this.emit();
+      }
+    );
+    this.blePowerSession = pSession;
+    this.powerDeviceName = pSession.deviceName;
+    this.emit();
+    return pSession.deviceName;
+  }
+
+  disconnectPowerSensor(): void {
+    if (this.blePowerSession) {
+      this.blePowerSession.disconnect();
+      this.blePowerSession = null;
+    }
+    this.powerWatts = null;
+    this.powerDeviceName = null;
     this.emit();
   }
 

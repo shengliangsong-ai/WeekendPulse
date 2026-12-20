@@ -28,6 +28,7 @@ import {
 import QRCode from 'qrcode';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {copyTextToClipboard} from '../services/clipboard';
+import {getShareOrigin} from '../services/nativeBridge';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -341,7 +342,7 @@ export function LiveRoomScreen({
 
   const inviteUrl = useMemo(() => {
     if (!snapshot.roomId || typeof window === 'undefined') return '';
-    return `${window.location.origin}/?room=${encodeURIComponent(snapshot.roomId)}`;
+    return `${getShareOrigin()}/?room=${encodeURIComponent(snapshot.roomId)}`;
   }, [snapshot.roomId]);
 
   useEffect(() => {

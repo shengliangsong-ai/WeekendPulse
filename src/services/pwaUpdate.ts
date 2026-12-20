@@ -1,3 +1,5 @@
+import {resolveApiUrl} from './nativeBridge';
+
 export const APP_VERSION =
   typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0';
 
@@ -67,7 +69,7 @@ export async function checkForAppUpdate(): Promise<{
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 6_000);
   try {
-    const res = await fetch('/api/health', {
+    const res = await fetch(resolveApiUrl('/api/health'), {
       cache: 'no-store',
       signal: controller.signal,
     });

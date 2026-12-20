@@ -20,6 +20,7 @@ interface OfflineTrailMapProps {
   isRecording?: boolean;
   heightClassName?: string;
   highlightCoord?: {lat: number; lng: number} | null;
+  referenceCoursePoints?: Array<{lat: number; lng: number}>;
 }
 
 type RouteColorMode = 'accent' | 'speed' | 'elevation';
@@ -69,16 +70,19 @@ function GoogleRouteOverlay({
   mediaList,
   highlightCoord,
   routeColorMode,
+  referenceCoursePoints,
   onSelectMedia,
 }: {
   points: GpsPointRecord[];
   mediaList: MediaRecord[];
   highlightCoord: {lat: number; lng: number} | null;
   routeColorMode: RouteColorMode;
+  referenceCoursePoints?: Array<{lat: number; lng: number}>;
   onSelectMedia: (item: MediaRecord) => void;
 }) {
   const map = useMap();
   const polyRef = useRef<google.maps.Polyline | null>(null);
+  const coursePolyRef = useRef<google.maps.Polyline | null>(null);
   const coloredPolysRef = useRef<google.maps.Polyline[]>([]);
   const fittedKeyRef = useRef<string>('');
 
@@ -154,11 +158,41 @@ function GoogleRouteOverlay({
       }
     }
 
+    if (map && typeof google !== 'undefined' && referenceCoursePoints && referenceCoursePoints.length >= 2) {
+      if (!coursePolyRef.current) {
+        coursePolyRef.current = new google.maps.Polyline({
+          path: referenceCoursePoints,
+          geodesic: true,
+          strokeColor: '#0284C7',
+          strokeOpacity: 0,
+          strokeWeight: 3,
+          icons: [
+            {
+              icon: {
+                path: 'M 0,-1 0,1',
+                strokeOpacity: 0.78,
+                scale: 3,
+              },
+              offset: '0',
+              repeat: '14px',
+            },
+          ],
+          map,
+        });
+      } else {
+        coursePolyRef.current.setPath(referenceCoursePoints);
+        coursePolyRef.current.setMap(map);
+      }
+    } else {
+      coursePolyRef.current?.setMap(null);
+    }
+
     return () => {
       polyRef.current?.setMap(null);
+      coursePolyRef.current?.setMap(null);
       clearColored();
     };
-  }, [map, points, pointsKey, routeColorMode]);
+  }, [map, points, pointsKey, routeColorMode, referenceCoursePoints]);
 
   const geoMedia = mediaList.filter(
     (m) => m.latitude !== null && m.longitude !== null
@@ -216,6 +250,7 @@ export function OfflineTrailMap({
   isRecording = false,
   heightClassName = 'h-64 sm:h-80',
   highlightCoord = null,
+  referenceCoursePoints,
 }: OfflineTrailMapProps) {
   const [mapMode, setMapMode] = useState<'offline' | 'google'>('offline');
   const [routeColorMode, setRouteColorMode] = useState<RouteColorMode>('accent');
@@ -248,7 +283,19 @@ export function OfflineTrailMap({
   };
 
   const bounds = useMemo(() => {
-    if (points.length === 0) {
+    const lats: number[] = [];
+    const lngs: number[] = [];
+    for (const p of points) {
+      lats.push(p.latitude);
+      lngs.push(p.longitude);
+    }
+    if (referenceCoursePoints) {
+      for (const cp of referenceCoursePoints) {
+        lats.push(cp.lat);
+        lngs.push(cp.lng);
+      }
+    }
+    if (lats.length === 0) {
       return {
         minLat: 37.765,
         maxLat: 37.845,
@@ -256,8 +303,6 @@ export function OfflineTrailMap({
         maxLng: -122.39,
       };
     }
-    const lats = points.map((p) => p.latitude);
-    const lngs = points.map((p) => p.longitude);
     const minLat = Math.min(...lats);
     const maxLat = Math.max(...lats);
     const minLng = Math.min(...lngs);
@@ -270,7 +315,7 @@ export function OfflineTrailMap({
       minLng: minLng - padLng,
       maxLng: maxLng + padLng,
     };
-  }, [points]);
+  }, [points, referenceCoursePoints]);
 
   const svgW = 680;
   const svgH = 380;
@@ -299,6 +344,17 @@ export function OfflineTrailMap({
       .join(' ');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points, bounds]);
+
+  const referenceCoursePathD = useMemo(() => {
+    if (!referenceCoursePoints || referenceCoursePoints.length < 2) return '';
+    return referenceCoursePoints
+      .map((p, idx) => {
+        const {x, y} = projectXY(p.lat, p.lng);
+        return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(' ');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [referenceCoursePoints, bounds]);
 
   const colorMetric = useMemo(
     () => buildRouteColorMetric(points, routeColorMode),
@@ -433,6 +489,7 @@ export function OfflineTrailMap({
                 mediaList={mediaList}
                 highlightCoord={highlightCoord}
                 routeColorMode={routeColorMode}
+                referenceCoursePoints={referenceCoursePoints}
                 onSelectMedia={handleOpenMedia}
               />
             </GoogleMap>
@@ -486,6 +543,20 @@ export function OfflineTrailMap({
                 />
               );
             })}
+
+            {/* Reference Course Dashed Overlay */}
+            {referenceCoursePathD && (
+              <path
+                d={referenceCoursePathD}
+                fill="none"
+                stroke="#0284C7"
+                strokeOpacity="0.72"
+                strokeWidth="3.2"
+                strokeDasharray="7 5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
 
             {/* GPS Track Polyline */}
             {trackPathD && (

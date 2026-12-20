@@ -1,5 +1,7 @@
 import JSZip from 'jszip';
+import {parseFitBufferToTrackingSession} from './fitParser';
 import {idbCache} from './indexedDb';
+import {resolveApiUrl} from './nativeBridge';
 import type {
   ActivityType,
   GpsPointRecord,
@@ -741,6 +743,20 @@ export async function importTcxFileToTrackingSession(file: File): Promise<{
   return {session, pointsCount: points.length};
 }
 
+export async function importFitFileToTrackingSession(file: File): Promise<{
+  session: TrackingSession;
+  pointsCount: number;
+}> {
+  const buf = await file.arrayBuffer();
+  const {session, points} = parseFitBufferToTrackingSession(buf, file.name);
+  await idbCache.importSessionBundle({
+    session,
+    points,
+    media: [],
+  });
+  return {session, pointsCount: points.length};
+}
+
 const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // Switch to chunked upload above 8 MB
 const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks
 
@@ -768,7 +784,7 @@ export async function sendSessionsToTransferRelay(
   // Chunked path for large trips with video clips
   if (exported.blob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
     const totalChunks = Math.ceil(exported.blob.size / UPLOAD_CHUNK_BYTES);
-    const initRes = await fetch('/api/sync-relay/init', {
+    const initRes = await fetch(resolveApiUrl('/api/sync-relay/init'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -792,7 +808,7 @@ export async function sendSessionsToTransferRelay(
       const start = i * UPLOAD_CHUNK_BYTES;
       const end = Math.min(exported.blob.size, start + UPLOAD_CHUNK_BYTES);
       const chunk = exported.blob.slice(start, end);
-      const chunkRes = await fetch(`/api/sync-relay/${code}/chunk?index=${i}`, {
+      const chunkRes = await fetch(resolveApiUrl(`/api/sync-relay/${code}/chunk?index=${i}`), {
         method: 'POST',
         headers: {'Content-Type': 'application/octet-stream'},
         body: chunk,
@@ -804,7 +820,7 @@ export async function sendSessionsToTransferRelay(
       options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
     }
 
-    const doneRes = await fetch(`/api/sync-relay/${code}/complete`, {method: 'POST'});
+    const doneRes = await fetch(resolveApiUrl(`/api/sync-relay/${code}/complete`), {method: 'POST'});
     const doneBody = (await doneRes.json().catch(() => ({}))) as {
       code?: string;
       expiresAt?: number;
@@ -825,7 +841,7 @@ export async function sendSessionsToTransferRelay(
   }
 
   // Fast single-POST path for smaller archives
-  const res = await fetch('/api/sync-relay', {
+  const res = await fetch(resolveApiUrl('/api/sync-relay'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/zip',
@@ -869,7 +885,7 @@ export async function receiveSessionsFromTransferRelay(rawCode: string): Promise
     throw new Error('Enter the 6-digit transfer code shown on your phone.');
   }
 
-  const res = await fetch(`/api/sync-relay/${code}`);
+  const res = await fetch(resolveApiUrl(`/api/sync-relay/${code}`));
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as {error?: string};
     throw new Error(errBody.error || `Unable to retrieve transfer ${code}.`);

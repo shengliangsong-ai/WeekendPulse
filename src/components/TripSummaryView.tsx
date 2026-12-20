@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Compass,
   Download,
   Edit3,
   FileJson,
@@ -19,8 +20,8 @@ import {
   Mountain,
   Music,
   PackageCheck,
+  Scissors,
   Send,
-  Shield,
   Timer,
   Trash2,
   Trophy,
@@ -50,13 +51,19 @@ import {
 } from '../services/syncArchiveService';
 import {
   ACTIVITY_TYPES,
+  buildCourseFromSession,
+  buildCourseGpxXml,
   buildSplitsCsv,
   buildTcxXml,
   computeBestEfforts,
   computeGradeAdjustedSpeedMps,
   computeHeartRateZones,
+  computeManualLaps,
   computeMovingDurationSec,
   computePowerCurve,
+  computePowerZones,
+  computeRealPowerCurve,
+  computeRealPowerMetrics,
   computeRelativeEffort,
   computeSpeedZones,
   computeSplits,
@@ -76,6 +83,7 @@ import {
   loadLocalSegments,
   loadPrivacyZones,
   loadTrainingGoals,
+  saveActiveCourse,
   saveLocalSegments,
 } from '../services/stravaAnalytics';
 import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
@@ -100,6 +108,7 @@ import {
 } from '../services/youtubeAuth';
 import type {ElevationSample} from '../types/cycling';
 import type {
+  ActiveCourse,
   ActivityType,
   GearItem,
   GpsPointRecord,
@@ -120,6 +129,7 @@ interface TripSummaryViewProps {
   initialFocus?: 'video' | 'showcase' | null;
   allSessions?: TrackingSession[];
   onSelectSession?: (id: string) => void;
+  onFollowCourse?: (course: ActiveCourse) => void;
   onBack: () => void;
   onSessionUpdated: (updated: TrackingSession) => void;
 }
@@ -130,6 +140,7 @@ export function TripSummaryView({
   initialFocus = null,
   allSessions = [],
   onSelectSession,
+  onFollowCourse,
   onBack,
   onSessionUpdated,
 }: TripSummaryViewProps) {
@@ -150,8 +161,14 @@ export function TripSummaryView({
   const [showGpsTable, setShowGpsTable] = useState(false);
   const [chartTab, setChartTab] = useState<'elevation' | 'speed'>('elevation');
   const [analyticsTab, setAnalyticsTab] = useState<
-    'splits' | 'efforts' | 'zones' | 'climbs' | 'power' | 'segments'
+    'splits' | 'laps' | 'efforts' | 'zones' | 'climbs' | 'power' | 'segments'
   >('splits');
+  const [zoneViewMode, setZoneViewMode] = useState<'auto' | 'hr' | 'power' | 'speed'>('auto');
+  const [compareTripId, setCompareTripId] = useState<string | null>(null);
+  const [showCrop, setShowCrop] = useState(false);
+  const [cropStartPct, setCropStartPct] = useState(0);
+  const [cropEndPct, setCropEndPct] = useState(100);
+  const [cropBusy, setCropBusy] = useState(false);
   const [gearList] = useState<GearItem[]>(() => loadGearList());
   const [goals] = useState(() => loadTrainingGoals());
   const [savedSegments, setSavedSegments] = useState<LocalSegment[]>(() => loadLocalSegments());
@@ -430,8 +447,6 @@ export function TripSummaryView({
     () => computeSpeedZones(points, session?.maximumSpeedMps ?? 0),
     [points, session?.maximumSpeedMps]
   );
-  const activeZones = hrZones ?? speedZones;
-  const zoneMode: 'hr' | 'speed' = hrZones ? 'hr' : 'speed';
   const totalMassKg = (goals.riderWeightKg ?? 72) + (goals.bikeWeightKg ?? 10);
   const gapSpeedMps = useMemo(
     () =>
@@ -448,15 +463,137 @@ export function TripSummaryView({
     () => (session ? estimateCyclingPowerWatts(points, session, totalMassKg) : null),
     [points, session, totalMassKg]
   );
-  const powerCurve = useMemo(
+  const realPowerCurve = useMemo(() => computeRealPowerCurve(points), [points]);
+  const estPowerCurve = useMemo(
     () => (session ? computePowerCurve(points, session, totalMassKg) : null),
     [points, session, totalMassKg]
+  );
+  const powerCurve = realPowerCurve ?? estPowerCurve;
+  const isRealPowerCurve = Boolean(realPowerCurve);
+  const realPowerMetrics = useMemo(
+    () =>
+      session
+        ? computeRealPowerMetrics(points, session, powerCurve?.estFtpWatts ?? null)
+        : null,
+    [points, session, powerCurve?.estFtpWatts]
+  );
+  const powerZones = useMemo(
+    () =>
+      session
+        ? computePowerZones(points, session, powerCurve?.estFtpWatts ?? null, totalMassKg)
+        : null,
+    [points, session, powerCurve?.estFtpWatts, totalMassKg]
+  );
+  const resolvedZoneMode: 'hr' | 'power' | 'speed' =
+    zoneViewMode === 'power' && powerZones
+      ? 'power'
+      : zoneViewMode === 'hr' && hrZones
+        ? 'hr'
+        : zoneViewMode === 'speed' && speedZones
+          ? 'speed'
+          : hrZones
+            ? 'hr'
+            : powerZones?.isMeasured
+              ? 'power'
+              : speedZones
+                ? 'speed'
+                : 'power';
+  const activeZones =
+    resolvedZoneMode === 'power'
+      ? powerZones?.zones ?? null
+      : resolvedZoneMode === 'hr'
+        ? hrZones
+        : speedZones;
+  const manualLaps = useMemo(
+    () => computeManualLaps(points, session?.lapMarkers, speedUnit),
+    [points, session?.lapMarkers, speedUnit]
   );
   const matchedTrips = useMemo(
     () => (session && allSessions.length > 1 ? findMatchedTrips(session, allSessions) : []),
     [session, allSessions]
   );
   const detectedClimbs = useMemo(() => detectClimbs(points), [points]);
+
+  const cropPreview = useMemo(() => {
+    if (points.length < 4) return null;
+    const startIdx = Math.floor((Math.min(cropStartPct, cropEndPct - 2) / 100) * (points.length - 1));
+    const endIdx = Math.ceil((Math.max(cropEndPct, cropStartPct + 2) / 100) * (points.length - 1));
+    const kept = points.slice(startIdx, endIdx + 1);
+    if (kept.length < 2) return null;
+    let distM = 0;
+    let maxSpd = 0;
+    for (let i = 1; i < kept.length; i++) {
+      distM += haversineMeters(
+        kept[i - 1].latitude,
+        kept[i - 1].longitude,
+        kept[i].latitude,
+        kept[i].longitude
+      );
+      if (kept[i].speed != null && (kept[i].speed ?? 0) > maxSpd) maxSpd = kept[i].speed!;
+    }
+    const durationSec = Math.max(1, Math.round((kept[kept.length - 1].timestamp - kept[0].timestamp) / 1000));
+    const {gainM, lossM} = computeGainLossMeters(kept.map((p) => p.altitude));
+    return {startIdx, endIdx, kept, distM, durationSec, gainM, lossM, maxSpd};
+  }, [points, cropStartPct, cropEndPct]);
+
+  const handleApplyCrop = async () => {
+    if (!session || !cropPreview || cropBusy) return;
+    if (cropPreview.startIdx === 0 && cropPreview.endIdx === points.length - 1) return;
+    setCropBusy(true);
+    try {
+      const kept = cropPreview.kept;
+      const updated: TrackingSession = {
+        ...session,
+        startTime: kept[0].timestamp,
+        endTime: kept[kept.length - 1].timestamp,
+        totalDurationSec: cropPreview.durationSec,
+        movingDurationSec: computeMovingDurationSec(kept, cropPreview.durationSec),
+        totalDistanceM: Number(cropPreview.distM.toFixed(1)),
+        averageSpeedMps: Number((cropPreview.distM / Math.max(1, cropPreview.durationSec)).toFixed(2)),
+        maximumSpeedMps: Number(cropPreview.maxSpd.toFixed(2)),
+        elevationGainM: Number(cropPreview.gainM.toFixed(1)),
+        elevationLossM: Number(cropPreview.lossM.toFixed(1)),
+        currentElevationM: kept[kept.length - 1].altitude,
+        startCoordinates: {latitude: kept[0].latitude, longitude: kept[0].longitude},
+        endCoordinates: {
+          latitude: kept[kept.length - 1].latitude,
+          longitude: kept[kept.length - 1].longitude,
+        },
+        lastUpdated: Date.now(),
+      };
+      await idbCache.replaceSessionGpsPoints({session: updated, points: kept});
+      setSession(updated);
+      setPoints(kept);
+      setShowCrop(false);
+      setCropStartPct(0);
+      setCropEndPct(100);
+      onSessionUpdated(updated);
+      setStatusNotice(`Cropped activity to ${kept.length} GPS points (${formatDistance(updated.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}).`);
+      window.setTimeout(() => setStatusNotice(null), 4000);
+    } finally {
+      setCropBusy(false);
+    }
+  };
+
+  const handleFollowCourse = (reversed = false) => {
+    if (!session || points.length < 2) return;
+    const course = buildCourseFromSession(session, points, reversed);
+    if (!course) return;
+    saveActiveCourse(course);
+    if (onFollowCourse) {
+      onFollowCourse(course);
+    } else {
+      setStatusNotice(`Saved "${course.name}" as active course. Open the Track tab to start following with Ghost Pacer.`);
+      window.setTimeout(() => setStatusNotice(null), 4500);
+    }
+  };
+
+  const handleDownloadReverseGpx = () => {
+    if (!session || points.length < 2) return;
+    const xml = buildCourseGpxXml(session, points, true);
+    const safeName = (session.title || 'course').replace(/[^a-z0-9_-]+/gi, '_').toLowerCase();
+    downloadTextFile(`${safeName}_reverse.gpx`, xml, 'application/gpx+xml');
+  };
 
   const handleSaveSegment = (overrideName?: string, startIdxOverride?: number, endIdxOverride?: number) => {
     if (!session || points.length < 2) return;
@@ -1058,6 +1195,34 @@ export function TripSummaryView({
             <Film className="w-3.5 h-3.5 text-amber-600" />
             Video &amp; YouTube
           </button>
+          {points.length >= 2 && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleFollowCourse(false)}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 text-xs font-semibold hover:bg-sky-100 inline-flex items-center gap-1.5"
+              >
+                <Compass className="w-3.5 h-3.5 text-sky-600" />
+                Follow Course
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCropStartPct(0);
+                  setCropEndPct(100);
+                  setShowCrop((v) => !v);
+                }}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 ${
+                  showCrop
+                    ? 'border-rose-400 bg-rose-50 text-rose-900'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Scissors className="w-3.5 h-3.5 text-rose-600" />
+                Crop
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => void handleExportZip()}
@@ -1124,6 +1289,123 @@ export function TripSummaryView({
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
           {statusNotice}
         </div>
+      )}
+
+      {showCrop && points.length >= 4 && cropPreview && (
+        <section className="rounded-2xl border border-rose-200 bg-rose-50/60 p-4 shadow-sm space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                <Scissors className="w-4 h-4 text-rose-600" />
+                Crop Activity Route
+              </h2>
+              <p className="text-[11px] text-slate-600">
+                Trim accidental car rides, warm-up, or cool-down points from the start or end. Permanently updates this trip&apos;s saved GPS track and totals.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleFollowCourse(true)}
+                className="min-h-[34px] px-3 rounded-lg border border-sky-300 bg-white text-sky-900 font-semibold hover:bg-sky-50"
+              >
+                Follow in Reverse
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadReverseGpx}
+                className="min-h-[34px] px-3 rounded-lg border border-slate-300 bg-white text-slate-800 font-semibold hover:bg-slate-50 inline-flex items-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Reverse GPX
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCrop(false)}
+                className="min-h-[34px] px-3 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+            <div className="md:col-span-5 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+              {(() => {
+                let minLat = Infinity;
+                let maxLat = -Infinity;
+                let minLng = Infinity;
+                let maxLng = -Infinity;
+                for (const p of points) {
+                  if (p.latitude < minLat) minLat = p.latitude;
+                  if (p.latitude > maxLat) maxLat = p.latitude;
+                  if (p.longitude < minLng) minLng = p.longitude;
+                  if (p.longitude > maxLng) maxLng = p.longitude;
+                }
+                const latSpan = Math.max(0.001, maxLat - minLat);
+                const lngSpan = Math.max(0.001, maxLng - minLng);
+                const W = 320;
+                const H = 120;
+                const pad = 12;
+                const toX = (lng: number) => pad + ((lng - minLng) / lngSpan) * (W - pad * 2);
+                const toY = (lat: number) => H - pad - ((lat - minLat) / latSpan) * (H - pad * 2);
+                const toPts = (arr: GpsPointRecord[]) =>
+                  arr.map((p) => `${toX(p.longitude).toFixed(1)},${toY(p.latitude).toFixed(1)}`).join(' ');
+                return (
+                  <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-28 block" role="img" aria-label="Crop route preview">
+                    <polyline fill="none" stroke="#64748b" strokeWidth="2.5" strokeDasharray="4 4" points={toPts(points)} />
+                    <polyline fill="none" stroke="#fb923c" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" points={toPts(cropPreview.kept)} />
+                  </svg>
+                );
+              })()}
+            </div>
+            <div className="md:col-span-7 space-y-2.5">
+              <label className="block space-y-1">
+                <div className="flex justify-between font-semibold text-slate-700">
+                  <span>Trim Start ({cropStartPct}%)</span>
+                  <span className="font-mono">{new Date(cropPreview.kept[0].timestamp).toLocaleTimeString()}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={90}
+                  value={cropStartPct}
+                  onChange={(e) => setCropStartPct(Math.min(cropEndPct - 2, Number(e.target.value)))}
+                  className="w-full accent-rose-600"
+                />
+              </label>
+              <label className="block space-y-1">
+                <div className="flex justify-between font-semibold text-slate-700">
+                  <span>Trim End ({cropEndPct}%)</span>
+                  <span className="font-mono">{new Date(cropPreview.kept[cropPreview.kept.length - 1].timestamp).toLocaleTimeString()}</span>
+                </div>
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  value={cropEndPct}
+                  onChange={(e) => setCropEndPct(Math.max(cropStartPct + 2, Number(e.target.value)))}
+                  className="w-full accent-rose-600"
+                />
+              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="font-mono text-slate-800">
+                  Kept: <strong>{formatDistance(cropPreview.distM, speedUnit)} {distanceUnitLabel(speedUnit)}</strong> ·{' '}
+                  {formatElapsedClock(cropPreview.durationSec)} · +{formatElevation(cropPreview.gainM, speedUnit)} ·{' '}
+                  {cropPreview.kept.length}/{points.length} pts
+                </div>
+                <button
+                  type="button"
+                  disabled={cropBusy || (cropStartPct === 0 && cropEndPct === 100)}
+                  onClick={() => void handleApplyCrop()}
+                  className="min-h-[36px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold disabled:opacity-45"
+                >
+                  {cropBusy ? 'Cropping…' : 'Apply Crop'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Header & Rename Card */}
@@ -1330,10 +1612,23 @@ export function TripSummaryView({
           </div>
         </div>
 
-        {session.avgHeartRateBpm != null && (
-          <div className="mt-3 text-xs font-mono text-rose-700">
-            Heart Rate: {session.avgHeartRateBpm} bpm avg
-            {session.maxHeartRateBpm != null ? ` · ${session.maxHeartRateBpm} bpm max` : ''}
+        {(session.avgHeartRateBpm != null || realPowerMetrics != null) && (
+          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs font-mono">
+            {session.avgHeartRateBpm != null && (
+              <span className="text-rose-700">
+                Heart Rate: {session.avgHeartRateBpm} bpm avg
+                {session.maxHeartRateBpm != null ? ` · ${session.maxHeartRateBpm} bpm max` : ''}
+              </span>
+            )}
+            {realPowerMetrics != null && (
+              <span className="text-amber-800 font-semibold">
+                Power Meter: {realPowerMetrics.avgWatts} W avg · {realPowerMetrics.normalizedPowerWatts} W NP ·{' '}
+                {realPowerMetrics.maxWatts} W max
+                {realPowerMetrics.intensityFactor != null ? ` · IF ${realPowerMetrics.intensityFactor}` : ''}
+                {realPowerMetrics.tss != null ? ` · TSS ${realPowerMetrics.tss}` : ''}
+                {realPowerMetrics.avgCadenceRpm != null ? ` · ${realPowerMetrics.avgCadenceRpm} rpm` : ''}
+              </span>
+            )}
           </div>
         )}
 
@@ -1555,6 +1850,19 @@ export function TripSummaryView({
                 >
                   Splits ({splits.length})
                 </button>
+                {manualLaps.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAnalyticsTab('laps')}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                      analyticsTab === 'laps'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Laps ({manualLaps.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setAnalyticsTab('efforts')}
@@ -1575,7 +1883,11 @@ export function TripSummaryView({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {zoneMode === 'hr' ? 'HR Zones' : 'Speed Zones'}
+                  {resolvedZoneMode === 'hr'
+                    ? 'HR Zones'
+                    : resolvedZoneMode === 'power'
+                      ? 'Power Zones'
+                      : 'Speed Zones'}
                 </button>
                 <button
                   type="button"
@@ -1698,6 +2010,50 @@ export function TripSummaryView({
             )
           )}
 
+          {analyticsTab === 'laps' && manualLaps.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-3">Lap</th>
+                    <th className="py-2 pr-3">Dist</th>
+                    <th className="py-2 pr-3">{activityMeta.isPaceSport ? 'Pace' : 'Speed'}</th>
+                    <th className="py-2 pr-3">Elev</th>
+                    {manualLaps.some((l) => l.avgHrBpm != null) && <th className="py-2 pr-3">HR</th>}
+                    {manualLaps.some((l) => l.avgPowerWatts != null) && <th className="py-2 pr-3">Power</th>}
+                    <th className="py-2 text-right">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono tabular-nums text-slate-800">
+                  {manualLaps.map((lap) => (
+                    <tr key={lap.index}>
+                      <td className="py-2 pr-3 font-semibold text-slate-900">{lap.label}</td>
+                      <td className="py-2 pr-3">
+                        {formatDistance(lap.distanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {activityMeta.isPaceSport
+                          ? formatPace(lap.secPerUnit, speedUnit)
+                          : `${formatSpeed(lap.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                      </td>
+                      <td className="py-2 pr-3 text-slate-600">
+                        {lap.elevDeltaM >= 0 ? '+' : '-'}
+                        {formatElevation(Math.abs(lap.elevDeltaM), speedUnit)}
+                      </td>
+                      {manualLaps.some((l) => l.avgHrBpm != null) && (
+                        <td className="py-2 pr-3 text-rose-700">{lap.avgHrBpm ?? '—'}</td>
+                      )}
+                      {manualLaps.some((l) => l.avgPowerWatts != null) && (
+                        <td className="py-2 pr-3 text-amber-800">{lap.avgPowerWatts ? `${lap.avgPowerWatts} W` : '—'}</td>
+                      )}
+                      <td className="py-2 text-right text-slate-600">{formatCompactDuration(lap.durationSec)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {analyticsTab === 'efforts' && (
             bestEfforts.length === 0 ? (
               <p className="text-xs text-slate-500 py-3">
@@ -1731,15 +2087,62 @@ export function TripSummaryView({
           {analyticsTab === 'zones' && (
             !activeZones ? (
               <p className="text-xs text-slate-500 py-3">
-                Record heart rate (Bluetooth sensor) or more moving GPS speed samples to see time-in-zone.
+                Record heart rate, power (Bluetooth sensor or .FIT), or moving GPS speed samples to see time-in-zone.
               </p>
             ) : (
               <div className="space-y-2.5">
-                <p className="text-[11px] text-slate-500">
-                  {zoneMode === 'hr'
-                    ? `Heart rate zones based on Max HR ${goals.maxHeartRateBpm} bpm (editable in Trips → Training Insights).`
-                    : 'Estimated effort zones derived from your moving GPS speed relative to peak trip speed (pair a Bluetooth HR monitor for true heart rate zones).'}
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-slate-500">
+                    {resolvedZoneMode === 'hr'
+                      ? `Heart rate zones based on Max HR ${goals.maxHeartRateBpm} bpm (editable in Trips → Training Insights).`
+                      : resolvedZoneMode === 'power'
+                        ? `Coggan Power Zones (Z1–Z7) based on ${powerZones?.ftpUsed ?? 200} W ${powerZones?.isMeasured ? 'measured (BLE/.FIT)' : 'estimated FTP'}.`
+                        : 'Estimated effort zones derived from moving GPS speed relative to peak trip speed.'}
+                  </p>
+                  {([hrZones, powerZones, speedZones].filter(Boolean).length >= 2) && (
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+                      {hrZones && (
+                        <button
+                          type="button"
+                          onClick={() => setZoneViewMode('hr')}
+                          className={`px-2 py-0.5 rounded-md font-semibold ${
+                            resolvedZoneMode === 'hr'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          HR
+                        </button>
+                      )}
+                      {powerZones && (
+                        <button
+                          type="button"
+                          onClick={() => setZoneViewMode('power')}
+                          className={`px-2 py-0.5 rounded-md font-semibold ${
+                            resolvedZoneMode === 'power'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          Power
+                        </button>
+                      )}
+                      {speedZones && (
+                        <button
+                          type="button"
+                          onClick={() => setZoneViewMode('speed')}
+                          className={`px-2 py-0.5 rounded-md font-semibold ${
+                            resolvedZoneMode === 'speed'
+                              ? 'bg-white text-slate-900 shadow-sm'
+                              : 'text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          Speed
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 {activeZones.map((z) => (
                   <div key={z.zone} className="grid grid-cols-12 items-center gap-2 text-xs">
                     <div className="col-span-3 sm:col-span-2 font-semibold text-slate-800">
@@ -1791,7 +2194,7 @@ export function TripSummaryView({
                         {distanceUnitLabel(speedUnit)}
                       </span>
                       <span className="font-mono text-slate-600">
-                        Avg {c.avgGradePct}% · Max {c.maxGradePct}% · {formatCompactDuration(c.durationSec)}
+                        Avg {c.avgGradePct}% · Max {c.maxGradePct}% · VAM {c.vamMph} m/h · {formatCompactDuration(c.durationSec)}
                       </span>
                     </div>
                     <button
@@ -1817,11 +2220,13 @@ export function TripSummaryView({
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span>
-                  Physics-estimated peak power ({totalMassKg} kg rider + bike; edit in Trips → Training Log → Edit goals &amp; max HR).
+                  {isRealPowerCurve
+                    ? 'Peak power measured directly from your power meter (.FIT).'
+                    : `Physics-estimated peak power (${totalMassKg} kg rider + bike; edit in Trips → Training Log → Edit goals & max HR).`}
                 </span>
                 {powerCurve.estFtpWatts && (
                   <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 font-mono font-bold">
-                    Est. FTP ~{powerCurve.estFtpWatts} W
+                    {isRealPowerCurve ? 'FTP' : 'Est. FTP'} ~{powerCurve.estFtpWatts} W
                   </span>
                 )}
               </div>
@@ -1919,17 +2324,20 @@ export function TripSummaryView({
           <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden text-xs">
             {matchedTrips.slice(0, 8).map((m) => {
               const isCurrent = m.session.id === session.id;
+              const isComparing = compareTripId === m.session.id;
               return (
-                <button
+                <div
                   key={m.session.id}
-                  type="button"
-                  disabled={!onSelectSession || isCurrent}
-                  onClick={() => onSelectSession?.(m.session.id)}
-                  className={`w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left transition-colors ${
-                    isCurrent ? 'bg-amber-50/70' : 'hover:bg-slate-50'
+                  className={`px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 transition-colors ${
+                    isCurrent ? 'bg-amber-50/70' : isComparing ? 'bg-sky-50/70' : 'hover:bg-slate-50'
                   }`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    disabled={!onSelectSession || isCurrent}
+                    onClick={() => onSelectSession?.(m.session.id)}
+                    className="flex items-center gap-2 min-w-0 text-left flex-1"
+                  >
                     <span
                       className={`font-mono font-bold w-6 shrink-0 ${
                         m.isPr ? 'text-amber-600' : 'text-slate-500'
@@ -1944,8 +2352,8 @@ export function TripSummaryView({
                     <span className="text-[10px] font-mono text-slate-400 shrink-0">
                       {new Date(m.session.startTime).toLocaleDateString()}
                     </span>
-                  </div>
-                  <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                  </button>
+                  <div className="flex items-center gap-2.5 font-mono tabular-nums shrink-0">
                     <span className="text-slate-500">
                       {formatDistance(m.session.totalDistanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
                     </span>
@@ -1957,11 +2365,136 @@ export function TripSummaryView({
                         +{formatCompactDuration(m.deltaFromPrSec)}
                       </span>
                     )}
+                    {!isCurrent && (
+                      <button
+                        type="button"
+                        onClick={() => setCompareTripId(isComparing ? null : m.session.id)}
+                        className={`font-sans text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                          isComparing
+                            ? 'bg-sky-600 text-white border-sky-600'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        {isComparing ? 'Hide' : 'Compare'}
+                      </button>
+                    )}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
+          {(() => {
+            const other = compareTripId
+              ? matchedTrips.find((m) => m.session.id === compareTripId)?.session
+              : null;
+            if (!other) return null;
+            const curMoving = session.movingDurationSec ?? session.totalDurationSec;
+            const othMoving = other.movingDurationSec ?? other.totalDurationSec;
+            const curEffort = relativeEffort?.score ?? null;
+            const othEffort = computeRelativeEffort(other, [], goals.maxHeartRateBpm)?.score ?? null;
+            const rows: Array<{label: string; cur: string; oth: string; delta: string; better?: boolean}> = [
+              {
+                label: 'Distance',
+                cur: `${formatDistance(session.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+                oth: `${formatDistance(other.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+                delta: `${session.totalDistanceM >= other.totalDistanceM ? '+' : '-'}${formatDistance(Math.abs(session.totalDistanceM - other.totalDistanceM), speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+              },
+              {
+                label: 'Moving Time',
+                cur: formatCompactDuration(curMoving),
+                oth: formatCompactDuration(othMoving),
+                delta: `${curMoving <= othMoving ? '-' : '+'}${formatCompactDuration(Math.abs(curMoving - othMoving))}`,
+                better: curMoving < othMoving,
+              },
+              {
+                label: activityMeta.isPaceSport ? 'Avg Pace' : 'Avg Speed',
+                cur: activityMeta.isPaceSport
+                  ? formatSpeedAsPace(session.averageSpeedMps, speedUnit)
+                  : `${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`,
+                oth: activityMeta.isPaceSport
+                  ? formatSpeedAsPace(other.averageSpeedMps, speedUnit)
+                  : `${formatSpeed(other.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`,
+                delta: `${session.averageSpeedMps >= other.averageSpeedMps ? '+' : '-'}${formatSpeed(Math.abs(session.averageSpeedMps - other.averageSpeedMps), speedUnit)} ${speedUnitLabel(speedUnit)}`,
+                better: session.averageSpeedMps > other.averageSpeedMps,
+              },
+              {
+                label: 'Elev Gain',
+                cur: `+${formatElevation(session.elevationGainM, speedUnit)}`,
+                oth: `+${formatElevation(other.elevationGainM, speedUnit)}`,
+                delta: `${session.elevationGainM >= other.elevationGainM ? '+' : '-'}${formatElevation(Math.abs(session.elevationGainM - other.elevationGainM), speedUnit)}`,
+              },
+              ...(session.avgHeartRateBpm || other.avgHeartRateBpm
+                ? [{
+                    label: 'Avg HR',
+                    cur: session.avgHeartRateBpm ? `${session.avgHeartRateBpm} bpm` : '—',
+                    oth: other.avgHeartRateBpm ? `${other.avgHeartRateBpm} bpm` : '—',
+                    delta: session.avgHeartRateBpm && other.avgHeartRateBpm
+                      ? `${session.avgHeartRateBpm - other.avgHeartRateBpm >= 0 ? '+' : ''}${session.avgHeartRateBpm - other.avgHeartRateBpm} bpm`
+                      : '—',
+                  }]
+                : []),
+              ...(session.avgPowerWatts || other.avgPowerWatts
+                ? [{
+                    label: 'Avg Power',
+                    cur: session.avgPowerWatts ? `${session.avgPowerWatts} W` : '—',
+                    oth: other.avgPowerWatts ? `${other.avgPowerWatts} W` : '—',
+                    delta: session.avgPowerWatts && other.avgPowerWatts
+                      ? `${session.avgPowerWatts - other.avgPowerWatts >= 0 ? '+' : ''}${session.avgPowerWatts - other.avgPowerWatts} W`
+                      : '—',
+                  }]
+                : []),
+              ...(curEffort != null || othEffort != null
+                ? [{
+                    label: 'Rel. Effort',
+                    cur: curEffort != null ? String(curEffort) : '—',
+                    oth: othEffort != null ? String(othEffort) : '—',
+                    delta: curEffort != null && othEffort != null
+                      ? `${curEffort - othEffort >= 0 ? '+' : ''}${curEffort - othEffort}`
+                      : '—',
+                  }]
+                : []),
+            ];
+            return (
+              <div className="rounded-xl border border-sky-200 bg-sky-50/50 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900">
+                    Side-by-Side: This Trip vs. {other.title} ({new Date(other.startTime).toLocaleDateString()})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCompareTripId(null)}
+                    className="text-[11px] font-semibold text-slate-600 hover:text-slate-900"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left font-mono tabular-nums">
+                    <thead>
+                      <tr className="text-[10px] uppercase text-slate-500 border-b border-sky-200/70">
+                        <th className="py-1 font-sans">Metric</th>
+                        <th className="py-1 text-right">This Trip</th>
+                        <th className="py-1 text-right">Matched</th>
+                        <th className="py-1 text-right">Delta</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-sky-100">
+                      {rows.map((r) => (
+                        <tr key={r.label}>
+                          <td className="py-1 font-sans font-semibold text-slate-700">{r.label}</td>
+                          <td className="py-1 text-right text-slate-900 font-bold">{r.cur}</td>
+                          <td className="py-1 text-right text-slate-600">{r.oth}</td>
+                          <td className={`py-1 text-right font-semibold ${r.better === true ? 'text-emerald-700' : r.better === false ? 'text-rose-600' : 'text-slate-600'}`}>
+                            {r.delta}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
         </section>
       )}
 

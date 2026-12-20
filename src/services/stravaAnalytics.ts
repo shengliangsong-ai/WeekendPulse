@@ -844,6 +844,7 @@ export interface DetectedClimb {
   avgGradePct: number;
   maxGradePct: number;
   durationSec: number;
+  vamMph: number; // vertical ascent meters per hour
   category: 'HC' | 'Cat 1' | 'Cat 2' | 'Cat 3' | 'Cat 4' | 'Notable';
   score: number;
   startIdx: number;
@@ -927,6 +928,7 @@ export function detectClimbs(points: GpsPointRecord[]): DetectedClimb[] {
       avgGradePct: Number(avgGradePct.toFixed(1)),
       maxGradePct: Number(maxGradePct.toFixed(1)),
       durationSec,
+      vamMph: Math.round((gainM / Math.max(1, durationSec)) * 3600),
       category,
       score,
       startIdx: withAlt[startK].idx,
@@ -1568,6 +1570,583 @@ export function findMatchedTrips(
     deltaFromPrSec: session.totalDurationSec - bestSec,
     isPr: idx === 0,
   }));
+}
+
+// === Wave 4 Strava-Parity Analytics: Real Power NP/IF/TSS, Manual Laps, Active Course + Ghost Pacer, Streaks & All-Time PR Matrix ===
+
+export function computeRealPowerMetrics(
+  points: GpsPointRecord[],
+  session: TrackingSession,
+  estFtpWatts: number | null
+): {
+  avgWatts: number;
+  maxWatts: number;
+  normalizedPowerWatts: number;
+  intensityFactor: number | null;
+  tss: number | null;
+  avgCadenceRpm: number | null;
+} | null {
+  const powerPts = points.filter((p) => p.powerWatts != null && p.powerWatts >= 0);
+  if (powerPts.length < 5 && !session.avgPowerWatts) return null;
+
+  let avgWatts = session.avgPowerWatts ?? 0;
+  let maxWatts = session.maxPowerWatts ?? 0;
+  let normalizedPowerWatts = session.normalizedPowerWatts ?? 0;
+
+  if (powerPts.length >= 5) {
+    let sum = 0;
+    let mx = 0;
+    for (const p of powerPts) {
+      const w = p.powerWatts ?? 0;
+      sum += w;
+      if (w > mx) mx = w;
+    }
+    if (!avgWatts) avgWatts = Math.round(sum / powerPts.length);
+    if (!maxWatts) maxWatts = Math.round(mx);
+
+    if (!normalizedPowerWatts) {
+      let winSum = 0;
+      let winStart = 0;
+      let pow4Sum = 0;
+      let pow4Count = 0;
+      for (let i = 0; i < powerPts.length; i++) {
+        winSum += powerPts[i].powerWatts ?? 0;
+        while (
+          winStart < i &&
+          (powerPts[i].timestamp - powerPts[winStart].timestamp) / 1000 > 30
+        ) {
+          winSum -= powerPts[winStart].powerWatts ?? 0;
+          winStart += 1;
+        }
+        const winAvg = winSum / (i - winStart + 1);
+        pow4Sum += winAvg ** 4;
+        pow4Count += 1;
+      }
+      normalizedPowerWatts =
+        pow4Count > 0 ? Math.round((pow4Sum / pow4Count) ** 0.25) : avgWatts;
+    }
+  } else if (!normalizedPowerWatts) {
+    normalizedPowerWatts = avgWatts;
+  }
+
+  let avgCadenceRpm: number | null = session.avgCadenceRpm ?? null;
+  if (avgCadenceRpm == null) {
+    const cadPts = points.filter((p) => p.cadenceRpm != null && (p.cadenceRpm ?? 0) > 0);
+    if (cadPts.length >= 3) {
+      avgCadenceRpm = Math.round(
+        cadPts.reduce((acc, p) => acc + (p.cadenceRpm ?? 0), 0) / cadPts.length
+      );
+    }
+  }
+
+  const ftp = estFtpWatts && estFtpWatts > 40 ? estFtpWatts : null;
+  const intensityFactor = ftp ? Number((normalizedPowerWatts / ftp).toFixed(2)) : null;
+  const durSec = Math.max(1, session.movingDurationSec ?? session.totalDurationSec);
+  const tss =
+    ftp && intensityFactor != null
+      ? Math.round(((durSec * normalizedPowerWatts * intensityFactor) / (ftp * 3600)) * 100)
+      : null;
+
+  return {
+    avgWatts,
+    maxWatts,
+    normalizedPowerWatts,
+    intensityFactor,
+    tss,
+    avgCadenceRpm,
+  };
+}
+
+export function computeRealPowerCurve(
+  points: GpsPointRecord[]
+): {curve: PowerCurvePoint[]; estFtpWatts: number | null} | null {
+  const valid = points.filter((p) => p.powerWatts != null && (p.powerWatts ?? 0) >= 0);
+  if (valid.length < 5) return null;
+
+  const targets: Array<{label: string; seconds: number}> = [
+    {label: '5s', seconds: 5},
+    {label: '30s', seconds: 30},
+    {label: '1m', seconds: 60},
+    {label: '5m', seconds: 300},
+    {label: '20m', seconds: 1200},
+  ];
+  const curve: PowerCurvePoint[] = [];
+
+  for (const target of targets) {
+    let bestAvg = 0;
+    let left = 0;
+    let winDt = 0;
+    let winEnergy = 0;
+    for (let right = 1; right < valid.length; right++) {
+      const dt = (valid[right].timestamp - valid[right - 1].timestamp) / 1000;
+      if (dt <= 0 || dt > 60) continue;
+      winDt += dt;
+      winEnergy += (valid[right].powerWatts ?? 0) * dt;
+      while (left < right - 1) {
+        const ldt = (valid[left + 1].timestamp - valid[left].timestamp) / 1000;
+        if (ldt <= 0 || ldt > 60 || winDt - ldt >= target.seconds) {
+          if (ldt > 0 && ldt <= 60) {
+            winDt -= ldt;
+            winEnergy -= (valid[left + 1].powerWatts ?? 0) * ldt;
+          }
+          left += 1;
+        } else {
+          break;
+        }
+      }
+      if (winDt >= target.seconds * 0.9) {
+        const avg = winEnergy / winDt;
+        if (avg > bestAvg) bestAvg = avg;
+      }
+    }
+    if (bestAvg >= 10) {
+      curve.push({label: target.label, seconds: target.seconds, watts: Math.round(bestAvg)});
+    }
+  }
+
+  if (curve.length === 0) return null;
+  const best20 = curve.find((c) => c.seconds === 1200);
+  const best5 = curve.find((c) => c.seconds === 300);
+  const estFtpWatts = best20
+    ? Math.round(best20.watts * 0.95)
+    : best5
+      ? Math.round(best5.watts * 0.85)
+      : null;
+  return {curve, estFtpWatts};
+}
+
+export interface ManualLapRow {
+  index: number;
+  label: string;
+  distanceM: number;
+  durationSec: number;
+  speedMps: number;
+  secPerUnit: number;
+  elevDeltaM: number;
+  avgHrBpm: number | null;
+  avgPowerWatts: number | null;
+}
+
+export function computeManualLaps(
+  points: GpsPointRecord[],
+  lapMarkers: Array<{timestamp: number; label?: string}> | undefined,
+  unit: SpeedUnit
+): ManualLapRow[] {
+  if (!lapMarkers || lapMarkers.length === 0 || points.length < 2) return [];
+  const sortedMarks = [...lapMarkers].sort((a, b) => a.timestamp - b.timestamp);
+  const unitMeters = unit === 'mph' ? 1609.344 : 1000;
+
+  const boundaries = [points[0].timestamp, ...sortedMarks.map((m) => m.timestamp)];
+  const lastTs = points[points.length - 1].timestamp;
+  if (lastTs > boundaries[boundaries.length - 1] + 5000) {
+    boundaries.push(lastTs);
+  }
+
+  const rows: ManualLapRow[] = [];
+  for (let b = 1; b < boundaries.length; b++) {
+    const tStart = boundaries[b - 1];
+    const tEnd = boundaries[b];
+    const segPts = points.filter((p) => p.timestamp >= tStart && p.timestamp <= tEnd);
+    if (segPts.length < 2) continue;
+
+    let distM = 0;
+    let hrSum = 0;
+    let hrCnt = 0;
+    let pSum = 0;
+    let pCnt = 0;
+    for (let i = 1; i < segPts.length; i++) {
+      distM += haversineMeters(
+        segPts[i - 1].latitude,
+        segPts[i - 1].longitude,
+        segPts[i].latitude,
+        segPts[i].longitude
+      );
+      if (segPts[i].heartRateBpm && (segPts[i].heartRateBpm ?? 0) > 30) {
+        hrSum += segPts[i].heartRateBpm!;
+        hrCnt += 1;
+      }
+      if (segPts[i].powerWatts != null && (segPts[i].powerWatts ?? 0) >= 0) {
+        pSum += segPts[i].powerWatts!;
+        pCnt += 1;
+      }
+    }
+    const durationSec = Math.max(1, (tEnd - tStart) / 1000);
+    const speedMps = distM / durationSec;
+    const alt0 = segPts[0].altitude;
+    const alt1 = segPts[segPts.length - 1].altitude;
+    const elevDeltaM = alt0 != null && alt1 != null ? Number((alt1 - alt0).toFixed(1)) : 0;
+
+    rows.push({
+      index: rows.length + 1,
+      label: sortedMarks[b - 1]?.label || `Lap ${rows.length + 1}`,
+      distanceM: Math.round(distM),
+      durationSec,
+      speedMps,
+      secPerUnit: unitMeters / Math.max(0.1, speedMps),
+      elevDeltaM,
+      avgHrBpm: hrCnt > 0 ? Math.round(hrSum / hrCnt) : null,
+      avgPowerWatts: pCnt > 0 ? Math.round(pSum / pCnt) : null,
+    });
+  }
+  return rows;
+}
+
+const ACTIVE_COURSE_KEY = 'weekend_pulse_active_course_v1';
+
+export function buildCourseFromSession(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  reversed = false
+): import('../types/tracking').ActiveCourse | null {
+  if (points.length < 2) return null;
+  const ordered = reversed ? [...points].reverse() : points;
+  const maxSamples = 180;
+  const stride = Math.max(1, Math.floor(ordered.length / maxSamples));
+
+  const sampled: import('../types/tracking').CoursePoint[] = [];
+  let cumDist = 0;
+  const totalTimeSec = Math.max(1, session.totalDurationSec);
+
+  for (let i = 0; i < ordered.length; i++) {
+    if (i > 0) {
+      cumDist += haversineMeters(
+        ordered[i - 1].latitude,
+        ordered[i - 1].longitude,
+        ordered[i].latitude,
+        ordered[i].longitude
+      );
+    }
+    if (i === 0 || i === ordered.length - 1 || i % stride === 0) {
+      const elapsedSec = reversed
+        ? Math.round((cumDist / Math.max(1, session.totalDistanceM)) * totalTimeSec)
+        : Math.max(0, Math.round((ordered[i].timestamp - ordered[0].timestamp) / 1000));
+      sampled.push({
+        lat: Number(ordered[i].latitude.toFixed(6)),
+        lng: Number(ordered[i].longitude.toFixed(6)),
+        distM: Math.round(cumDist),
+        elapsedSec,
+        elevM: ordered[i].altitude != null ? Number(ordered[i].altitude!.toFixed(1)) : null,
+      });
+    }
+  }
+
+  return {
+    id: `course-${session.id}${reversed ? '-rev' : ''}`,
+    sourceSessionId: session.id,
+    name: `${session.title}${reversed ? ' (Reverse)' : ''}`,
+    reversed,
+    distanceM: Math.round(cumDist),
+    durationSec: totalTimeSec,
+    elevGainM: Math.round(reversed ? session.elevationLossM : session.elevationGainM),
+    points: sampled,
+  };
+}
+
+export function loadActiveCourse(): import('../types/tracking').ActiveCourse | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_COURSE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as import('../types/tracking').ActiveCourse;
+    if (!parsed || !Array.isArray(parsed.points) || parsed.points.length < 2) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveCourse(
+  course: import('../types/tracking').ActiveCourse | null
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!course) window.localStorage.removeItem(ACTIVE_COURSE_KEY);
+    else window.localStorage.setItem(ACTIVE_COURSE_KEY, JSON.stringify(course));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function evaluateGhostPacerProgress(
+  course: import('../types/tracking').ActiveCourse,
+  currentLat: number,
+  currentLng: number,
+  currentElapsedSec: number
+): {
+  offCourseM: number;
+  remainingM: number;
+  progressPct: number;
+  ghostDeltaSec: number;
+} {
+  let bestIdx = 0;
+  let bestDistM = Infinity;
+  for (let i = 0; i < course.points.length; i++) {
+    const d = haversineMeters(currentLat, currentLng, course.points[i].lat, course.points[i].lng);
+    if (d < bestDistM) {
+      bestDistM = d;
+      bestIdx = i;
+    }
+  }
+  const matched = course.points[bestIdx];
+  const remainingM = Math.max(0, course.distanceM - matched.distM);
+  const progressPct = Math.min(100, Math.round((matched.distM / Math.max(1, course.distanceM)) * 100));
+  const ghostDeltaSec = Math.round(currentElapsedSec - matched.elapsedSec);
+  return {
+    offCourseM: Math.round(bestDistM),
+    remainingM,
+    progressPct,
+    ghostDeltaSec,
+  };
+}
+
+export function computeExtendedTrainingStats(sessions: TrackingSession[]): {
+  allTimeDistanceM: number;
+  allTimeElevM: number;
+  allTimeDurationSec: number;
+  longestWeeklyStreak: number;
+  biggestWeekDistanceM: number;
+  biggestWeekLabel: string | null;
+} {
+  let allTimeDistanceM = 0;
+  let allTimeElevM = 0;
+  let allTimeDurationSec = 0;
+  const weekTotals = new Map<number, number>();
+
+  for (const s of sessions) {
+    allTimeDistanceM += s.totalDistanceM;
+    allTimeElevM += s.elevationGainM;
+    allTimeDurationSec += s.totalDurationSec;
+    const ws = startOfWeekMs(s.startTime);
+    weekTotals.set(ws, (weekTotals.get(ws) ?? 0) + s.totalDistanceM);
+  }
+
+  let biggestWeekDistanceM = 0;
+  let biggestWeekStart: number | null = null;
+  for (const [ws, dist] of weekTotals.entries()) {
+    if (dist > biggestWeekDistanceM) {
+      biggestWeekDistanceM = dist;
+      biggestWeekStart = ws;
+    }
+  }
+
+  const sortedWeeks = Array.from(weekTotals.keys()).sort((a, b) => a - b);
+  let longestWeeklyStreak = 0;
+  let run = 0;
+  for (let i = 0; i < sortedWeeks.length; i++) {
+    if (i > 0 && sortedWeeks[i] - sortedWeeks[i - 1] <= 8 * 86_400_000) {
+      run += 1;
+    } else {
+      run = 1;
+    }
+    if (run > longestWeeklyStreak) longestWeeklyStreak = run;
+  }
+
+  return {
+    allTimeDistanceM,
+    allTimeElevM,
+    allTimeDurationSec,
+    longestWeeklyStreak,
+    biggestWeekDistanceM,
+    biggestWeekLabel: biggestWeekStart
+      ? new Date(biggestWeekStart).toLocaleDateString([], {month: 'short', day: 'numeric'})
+      : null,
+  };
+}
+
+export interface AllTimeBestEffortEntry {
+  category: 'pace' | 'ride';
+  label: string;
+  distanceM: number;
+  durationSec: number;
+  speedMps: number;
+  sessionId: string;
+  sessionTitle: string;
+  startTime: number;
+}
+
+export function computeBestEffortForDistance(
+  points: GpsPointRecord[],
+  targetM: number
+): number | null {
+  if (points.length < 3) return null;
+  const cum: number[] = [0];
+  for (let i = 1; i < points.length; i++) {
+    cum.push(
+      cum[i - 1] +
+        haversineMeters(
+          points[i - 1].latitude,
+          points[i - 1].longitude,
+          points[i].latitude,
+          points[i].longitude
+        )
+    );
+  }
+  if (cum[cum.length - 1] < targetM) return null;
+
+  let bestSec = Infinity;
+  let left = 0;
+  for (let right = 1; right < points.length; right++) {
+    while (left < right - 1 && cum[right] - cum[left + 1] >= targetM) left += 1;
+    const covered = cum[right] - cum[left];
+    if (covered >= targetM) {
+      const dt = (points[right].timestamp - points[left].timestamp) / 1000;
+      if (dt > 0) {
+        const scaled = dt * (targetM / covered);
+        if (scaled < bestSec) bestSec = scaled;
+      }
+    }
+  }
+  return Number.isFinite(bestSec) && bestSec > 0 ? bestSec : null;
+}
+
+// === Wave 5 Analytics: Coggan Power Zones (Z1–Z7), 12-Week Sport Breakdown & Course GPX Export ===
+
+const POWER_ZONE_META = [
+  {zone: 'Z1', label: 'Active Recovery', colorClass: 'bg-slate-400', maxPct: 0.55},
+  {zone: 'Z2', label: 'Endurance', colorClass: 'bg-sky-500', maxPct: 0.75},
+  {zone: 'Z3', label: 'Tempo', colorClass: 'bg-emerald-500', maxPct: 0.9},
+  {zone: 'Z4', label: 'Threshold', colorClass: 'bg-amber-400', maxPct: 1.05},
+  {zone: 'Z5', label: 'VO2 Max', colorClass: 'bg-orange-500', maxPct: 1.2},
+  {zone: 'Z6', label: 'Anaerobic', colorClass: 'bg-rose-500', maxPct: 1.5},
+  {zone: 'Z7', label: 'Neuromuscular', colorClass: 'bg-fuchsia-600', maxPct: Infinity},
+];
+
+export function computePowerZones(
+  points: GpsPointRecord[],
+  session: TrackingSession,
+  ftpWatts: number | null,
+  totalMassKg = 82
+): {zones: ZoneBucket[]; isMeasured: boolean; ftpUsed: number} | null {
+  const realPts = points.filter((p) => p.powerWatts != null && (p.powerWatts ?? 0) >= 0);
+  const type = inferActivityType(session);
+  const isMeasured = realPts.length >= 5;
+  if (!isMeasured && type !== 'ride' && type !== 'ebike') return null;
+
+  const ftpUsed = Math.max(80, Math.round(ftpWatts ?? 200));
+  const secs = [0, 0, 0, 0, 0, 0, 0];
+  let total = 0;
+
+  if (isMeasured) {
+    for (let i = 1; i < realPts.length; i++) {
+      const dt = (realPts[i].timestamp - realPts[i - 1].timestamp) / 1000;
+      if (dt <= 0 || dt > 60) continue;
+      const pct = (realPts[i].powerWatts ?? 0) / ftpUsed;
+      const idx = POWER_ZONE_META.findIndex((z) => pct < z.maxPct);
+      secs[idx === -1 ? 6 : idx] += dt;
+      total += dt;
+    }
+  } else if (points.length >= 4) {
+    const g = 9.80665;
+    const crr = 0.005;
+    const rho = 1.225;
+    const cda = 0.35;
+    const scale = type === 'ebike' ? 0.55 : 1;
+    for (let i = 1; i < points.length; i++) {
+      const prev = points[i - 1];
+      const curr = points[i];
+      const dt = (curr.timestamp - prev.timestamp) / 1000;
+      if (dt <= 0 || dt > 60) continue;
+      const d = haversineMeters(prev.latitude, prev.longitude, curr.latitude, curr.longitude);
+      const v = d / dt;
+      if (v < 0.8 || v > 28) continue;
+      let grade = 0;
+      if (prev.altitude != null && curr.altitude != null && d >= 10) {
+        grade = Math.max(-0.2, Math.min(0.25, (curr.altitude - prev.altitude) / d));
+      }
+      const p = Math.max(0, Math.min(1400, (totalMassKg * g * (grade + crr) + 0.5 * rho * cda * v * v) * v)) * scale;
+      const pct = p / ftpUsed;
+      const idx = POWER_ZONE_META.findIndex((z) => pct < z.maxPct);
+      secs[idx === -1 ? 6 : idx] += dt;
+      total += dt;
+    }
+  }
+
+  if (total < 15) return null;
+  return {
+    isMeasured,
+    ftpUsed,
+    zones: POWER_ZONE_META.map((m, i) => ({
+      zone: m.zone,
+      label: m.label,
+      colorClass: m.colorClass,
+      seconds: Math.round(secs[i]),
+      percent: Math.round((secs[i] / total) * 100),
+    })),
+  };
+}
+
+export interface SportVolumeShare {
+  activityType: ActivityType;
+  label: string;
+  distanceM: number;
+  count: number;
+  pct: number;
+  colorClass: string;
+}
+
+const SPORT_COLOR_MAP: Record<ActivityType, string> = {
+  ride: 'bg-amber-500',
+  run: 'bg-emerald-500',
+  hike: 'bg-teal-600',
+  walk: 'bg-sky-500',
+  ebike: 'bg-orange-500',
+  other: 'bg-slate-400',
+};
+
+export function compute12WeekSportBreakdown(
+  sessions: TrackingSession[],
+  nowMs = Date.now()
+): SportVolumeShare[] {
+  const cutoff = startOfWeekMs(nowMs) - 11 * 7 * 86_400_000;
+  const map = new Map<ActivityType, {distanceM: number; count: number}>();
+  let totalDist = 0;
+
+  for (const s of sessions) {
+    if (s.startTime < cutoff) continue;
+    const t = inferActivityType(s);
+    const prev = map.get(t) ?? {distanceM: 0, count: 0};
+    prev.distanceM += s.totalDistanceM;
+    prev.count += 1;
+    map.set(t, prev);
+    totalDist += s.totalDistanceM;
+  }
+
+  if (totalDist <= 0) return [];
+  return Array.from(map.entries())
+    .map(([activityType, val]) => ({
+      activityType,
+      label: getActivityMeta(activityType).shortLabel,
+      distanceM: val.distanceM,
+      count: val.count,
+      pct: Math.max(1, Math.round((val.distanceM / totalDist) * 100)),
+      colorClass: SPORT_COLOR_MAP[activityType],
+    }))
+    .sort((a, b) => b.distanceM - a.distanceM);
+}
+
+export function buildCourseGpxXml(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  reversed = false
+): string {
+  const ordered = reversed ? [...points].reverse() : points;
+  const title = `${session.title}${reversed ? ' (Reverse Course)' : ' (Course)'}`;
+  const trkpts = ordered
+    .map((p) => {
+      const ele = p.altitude != null ? `<ele>${p.altitude.toFixed(1)}</ele>` : '';
+      return `      <trkpt lat="${p.latitude.toFixed(6)}" lon="${p.longitude.toFixed(6)}">${ele}</trkpt>`;
+    })
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Weekend Pulse" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>${escapeXml(title)}</name></metadata>
+  <trk>
+    <name>${escapeXml(title)}</name>
+    <trkseg>
+${trkpts}
+    </trkseg>
+  </trk>
+</gpx>`;
 }
 
 

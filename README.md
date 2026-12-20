@@ -18,14 +18,14 @@
 - **Elevation Sources:** Uses native GPS altitude when available, plus cached offline DEM tiles and optional server-proxied **Google Elevation API** backfill.
 - **Full-Screen Camera & Zoom:** Single-stream `<video>` preview toggling cleanly into a full-screen modal (prevents iOS stream drop) with hardware/digital **1×–4× zoom** (preset chips, slider, pinch-to-zoom), front/rear camera flip, torch toggle (where supported), shutter flash, and MIME-aware media saving (`MP4` on iPhone Safari, `WebM` elsewhere).
 - **Pocket Dim Mode:** OLED-friendly dark overlay that keeps GPS tracking and Wake Lock active while saving battery.
-- **Optional Heart Rate & Voice Split Cues:** Pairs Bluetooth LE heart rate monitors via Web Bluetooth (`0x180D` / `0x2A37`), and offers an opt-in **Voice Splits** toggle (`speechSynthesis`) that speaks each completed mile/km split time and average pace/speed while recording.
+- **Optional Heart Rate, Live Power Meter, Manual Laps, Voice Splits & Ghost Pacer:** Pairs Bluetooth LE heart rate monitors (`0x180D` / `0x2A37`) and **cycling power meters (`0x1818` / `0x2A63`)** via Web Bluetooth, supports one-tap **Lap** markers while recording, offers an opt-in **Voice Splits** toggle (`speechSynthesis`), and overlays any saved **Active Course** as a dashed route line on the map with live **On/Off Course** status, remaining distance, and **Ghost Pacer (±time)** delta.
 - **Offline Map Packs:** Stores regional vector features (roads, trails, water) and elevation tiles locally so routes render without cell service.
 
 ### 2. Phone-to-Computer Sync (`Trips` Tab)
 - **6-Digit Transfer Relay (`/api/sync-relay*`):** Sends selected trips from phone to computer via a temporary 30-minute verified ZIP bundle and QR code (`/?sync=123456`). Archives larger than 8 MB upload automatically in **4 MB chunks** (up to **250 MB** total) with live progress.
 - **Selective Media & Storage Cleanup:** Toggle **Include videos in sync/ZIP** before transferring, and use one-tap **Clear Videos** buttons (with confirmation) to free phone storage after syncing.
-- **Portable Exports, Imports & Manual Entry:** Export or import verified **ZIP** archives, import **GPX** & **TCX** files (with heart rate, elevation, sport, and lap calories), use **Log Activity** to record manual workouts directly into IndexedDB, and download individual **JSON**, **GPX**, **TCX (Strava/Garmin compatible)**, **Splits CSV**, **All Trips CSV**, or printable **PDF** trip summaries.
-- **Training Insights (Strava-Parity Analytics):** Pre-ride **Sport & Gear** selector on `Track` with live pace for runs/hikes/walks. Track **Activity Types** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Other`), **Moving Time**, **Grade-Adjusted Pace (GAP)**, **Relative Effort** + **12-Week Training Load Chart**, **Fitness, Fatigue & Form (`CTL`/`ATL`/`TSB`)** curve, **Estimated Cycling Power (W)** + **Power Curve (`5s`–`20m` & Est. FTP)** calibrated with **Rider & Bike Weight**, estimated **Calories**, and **Perceived Effort (RPE 1–10)**. Inspect per-mile/km **Splits**, **Best Efforts** (`1 km`, `1 mi`, `5 km`, `10 km`), **Auto-Detected Climbs** (`Notable` / `Cat 4`–`HC`), **Matched Activities** (same-route comparisons ranked fastest→slowest), **Local Personal Segments** (cross-trip PR leaderboards & time deltas), **HR / Speed Zones (Z1–Z5)**, **Personal Records (PRs)**, **Weekly/Monthly/Yearly Goals**, **12-Week Consistency Calendar**, **Gear / Wear Tracker**, and a local **Personal Route Heatmap**.
+- **Portable Exports, Imports & Manual Entry:** Export or import verified **ZIP** archives, import **GPX**, **TCX**, and binary **`.FIT`** files (Garmin/Wahoo/Coros/Suunto — incl. HR, cadence, power watts, elevation, sport, and calories), use **Log Activity** to record manual workouts directly into IndexedDB, use **Crop** to trim accidental car/warm-up/cool-down points, and download **JSON**, **GPX** (incl. **Reverse Course GPX**), **TCX (Strava/Garmin compatible)**, **Splits CSV**, **All Trips CSV**, or printable **PDF** trip summaries.
+- **Training Insights (Strava-Parity Analytics):** Pre-ride **Sport & Gear** selector on `Track` with live pace for runs/hikes/walks. Track **Activity Types** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Other`), **Moving Time**, **Manual Laps**, **Grade-Adjusted Pace (GAP)**, **Relative Effort** + **12-Week Training Load Chart**, **12-Week Volume by Sport** stacked breakdown, **Fitness, Fatigue & Form (`CTL`/`ATL`/`TSB`)**, **Live BLE / `.FIT` Power Metrics (`NP`, `IF`, `TSS`, Cadence)** or physics-estimated **Power Curve (`5s`–`20m` & FTP)** using **Rider & Bike Weight**, **Calories**, and **RPE (1–10)**. Inspect per-mile/km **Splits**, **All-Time Distance Best Efforts Matrix** (`1 km`–`100 km`), **Auto-Detected Climbs** (`Notable` / `Cat 4`–`HC`) with **VAM (`m/h`)**, **Follow as Course / Reverse + Reverse GPX**, **Matched Activities** with **side-by-side comparison**, **Local Personal Segments**, **HR / Power (Coggan Z1–Z7) / Speed Zones switcher**, **Longest Streak / Biggest Week / All-Time Totals**, **Weekly/Monthly/Yearly Goals**, **12-Week Consistency Calendar**, **Gear / Wear Tracker**, and a local **Personal Route Heatmap**.
 - **Privacy Zones:** Configure home/office circles in **Settings** to automatically trim start/end GPS points from exported **GPX** and **TCX** files while preserving complete raw tracks in IndexedDB.
 
 ### 3. Media Gallery, Video Studio, Showcase & YouTube
@@ -88,19 +88,19 @@ Additional practical limitations:
 | **Pricing & Paywalls** | **Free & open-source**; all analytics unlocked | Free tier limited; full analytics/routes/heatmaps paid |
 | **Privacy & Data Ownership** | **Local-first IndexedDB**; zero mandatory account | Cloud-hosted social account; platform owns sync graph |
 | **Offline Recording & Maps** | Offline vector packs + local GPS/DEM + ZIP relay | Offline recording; maps/routes strongest on paid mobile app |
-| **Activity Types, Manual Log & Cues** | Ride, Run, Hike, Walk, E-Bike, Other + **Manual Log**, **Voice Splits** & sport-aware pace | 30+ sports, manual entry, audio cues & dedicated sensor profiles |
-| **Splits, Power Curve & Form** | Splits, 1K/1mi/5K/10K efforts, **GAP**, **Rel. Effort + 12-wk load**, **Fitness/Fatigue/Form (CTL/ATL/TSB)**, **Power Curve + Est. FTP**, **Climbs (Cat 4–HC)**, HR/Speed Z1–Z5 | Global segments, real power-meter curves & Fitness/Freshness |
-| **Goals, PRs, Matches & Segments** | Goals, PR badges, 12-wk grid, **Matched Activities**, **Local Personal Segments** (cross-trip PR deltas) | Training log, challenges, clubs, matched routes & global leaderboards |
+| **Activity Types, Laps, Crop & Cues** | Ride, Run, Hike, Walk, E-Bike, Other + **Manual Log**, **Lap Button**, **Crop**, **Voice Splits**, **Dashed Course Overlay, Reverse GPX & Ghost Pacer** | 30+ sports, manual entry, crop, laps, route guidance & audio cues |
+| **Splits, Power Curve & Form** | Splits, Laps, **All-Time PR Matrix**, **GAP**, **Rel. Effort + 12-wk load & sport breakdown**, **CTL/ATL/TSB**, **Live BLE / `.FIT` Power (`NP`/`IF`/`TSS`/Cadence) + Power Curve**, **Climbs (Cat 4–HC) + VAM**, **HR / Coggan Power Z1–Z7 / Speed Zones switcher** | Global segments, ANT+/BLE sensors & Fitness/Freshness |
+| **Goals, PRs, Matches & Segments** | Goals, PR badges, **Longest Streak / Biggest Wk**, 12-wk grid, **Matched Activities + Side-by-Side Compare**, **Local Personal Segments** | Training log, challenges, clubs, matched routes & global leaderboards |
 | **Gear / Wear Tracking** | Local bikes/shoes mileage, pre-ride gear picker & threshold alerts | Full component-level tracking & reminders |
 | **Personal Route Heatmap** | Local SVG multi-trip overlay (zero API quota) | High-res global + personal mapbox/vector heatmaps |
 | **Privacy Zones (Start/End Trim)** | Applied to GPX & TCX exports (raw DB preserved) | Applied server-side to public maps & shared activities |
-| **Import / Export (GPX / TCX / CSV)** | **GPX & TCX import/export**, Splits CSV, Trips CSV, ZIP, JSON, PDF | GPX, TCX, bulk archive export |
+| **Import / Export (FIT / GPX / TCX)** | **GPX, TCX & binary `.FIT` import**, GPX/Reverse GPX/TCX export, Splits/Trips CSV, ZIP, JSON, PDF | GPX, TCX, FIT, bulk archive export |
 | **Built-in Video Recap & YouTube** | **100× map+photo+audio video studio + direct YouTube upload** | Limited Flyby/photo feed; no map video renderer |
 | **Group Comms & Discreet Safety** | **Walkie-talkie PTT, 4-cam WebRTC, discreet Photo Album safety mode** | Beacon live tracking link (no walkie-talkie/video/discreet cover) |
-| **Social Graph & Wearables** | No social feed, clubs, global segments, or native watch sync | **Massive community, clubs, segments, Garmin/Apple Watch sync** |
+| **Social Graph & Wearables** | Live BLE HR + Power + manual `.FIT`/TCX/GPX import; no social feed, clubs, or cloud watch sync | **Massive community, clubs, segments, Garmin/Apple Watch auto-sync** |
 
 **Where Weekend Pulse wins:** Privacy, zero subscription cost, local-first offline ownership, built-in fast-forward trip video & YouTube studio, live walkie-talkie/multi-cam rooms, and discreet Photo Album safety mode.  
-**Where Strava wins:** Global community/clubs, competitive segment leaderboards, native watch/bike-computer auto-sync (Garmin, Wahoo, Coros, Apple Watch), real power-meter hardware pairing, and reliable cloud backup across devices.
+**Where Strava wins:** Global community/clubs, competitive segment leaderboards, automatic wireless watch/bike-computer cloud sync (Garmin, Wahoo, Coros, Apple Watch), ANT+ sensor support, and reliable cloud backup across devices.
 
 > See **[`ARCHITECTURE.md`](./ARCHITECTURE.md)** for the full system diagram, **Architecture Differences Table (Weekend Pulse vs. Strava)**, data-flow comparison, IndexedDB/localStorage layout, and scaling trade-offs.
 
@@ -133,6 +133,9 @@ npm run lint   # Runs tsc --noEmit
 npm run build  # Builds production assets
 npm start      # Runs production server
 ```
+
+### 4. Native iOS App (Capacitor)
+This repo includes `capacitor.config.ts`, `src/services/nativeBridge.ts`, and helper scripts (`npm run cap:add:ios`, `npm run cap:sync`, `npm run cap:ios`) to compile the app into a native Xcode iOS project. See **[`IOS_BUILD.md`](./IOS_BUILD.md)** for Mac/Xcode steps, `Info.plist` permissions, `VITE_API_BASE_URL`, and optional background GPS / CoreBluetooth plugins.
 
 ---
 
@@ -183,7 +186,8 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │   └── services/
 │       ├── sessionManager.ts          # GPS tracking state machine, auto-pause, Wake Lock & recovery
 │       ├── gpsFilter.ts               # Filtering, distance/gain math, unit formatting
-│       ├── stravaAnalytics.ts         # Splits, best efforts, HR/Speed zones, PRs, rollups, privacy trim & TCX/CSV exports
+│       ├── fitParser.ts               # Zero-dependency binary Garmin/Wahoo/Coros .FIT file decoder
+│       ├── stravaAnalytics.ts         # Splits, Laps, Climbs+VAM, GAP, Z1–Z7 Zones, Real/Est Power (NP/IF/TSS), CTL/ATL/TSB, Course/Ghost/Rev GPX, Sport Breakdown, PR Matrix & TCX/CSV exports
 │       ├── indexedDb.ts               # Persistent IndexedDB storage (incl. lightweight key/cursor stats)
 │       ├── liveRoomClient.ts          # WebSocket room client, PCM walkie-talkie audio & WebRTC video mesh
 │       ├── safetyClient.ts            # /ws/safety client, haptic/alert chime, notifications & rolling audio capture
@@ -197,7 +201,7 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │       ├── tripHtmlExport.ts          # Standalone offline HTML showcase exporter
 │       ├── tripPdfService.ts          # Printable PDF summary generator (incl. Trip Notes)
 │       ├── videoGenerator.ts          # Canvas + MediaRecorder video renderer, size cap & YouTube chapters
-│       ├── wearableBluetooth.ts       # Optional Web Bluetooth heart rate monitor client
+│       ├── wearableBluetooth.ts       # Optional Web Bluetooth HR (0x180D) & Cycling Power (0x1818) client
 │       ├── clipboard.ts               # Safe clipboard copy helper with fallback
 │       └── youtubeAuth.ts             # In-memory Google OAuth, resumable upload, cancel & thumbnail resize
 ├── .env.example

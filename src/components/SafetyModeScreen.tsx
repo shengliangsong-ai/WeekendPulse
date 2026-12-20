@@ -30,6 +30,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import lakeSunriseImg from '../assets/images/peaceful_lake_sunrise_1797697946507.jpg';
 import meadowCloudsImg from '../assets/images/peaceful_meadow_clouds_1797697946813.jpg';
 import {copyTextToClipboard} from '../services/clipboard';
+import {getShareOrigin} from '../services/nativeBridge';
 import {
   generateSafetyCode,
   loadSafetyConfig,
@@ -740,12 +741,12 @@ export function SafetyModeScreen({
 
   const parentMonitorUrl = useMemo(() => {
     if (typeof window === 'undefined') return '';
-    return `${window.location.origin}/?safety=${encodeURIComponent(config.safetyCode)}`;
+    return `${getShareOrigin()}/?safety=${encodeURIComponent(config.safetyCode)}`;
   }, [config.safetyCode]);
 
   const shortcutSosUrl = useMemo(() => {
     if (typeof window === 'undefined') return '';
-    return `${window.location.origin}/?safety=${encodeURIComponent(config.safetyCode)}&sos=1`;
+    return `${getShareOrigin()}/?safety=${encodeURIComponent(config.safetyCode)}&sos=1`;
   }, [config.safetyCode]);
 
   useEffect(() => {

@@ -23,12 +23,16 @@ import {idbCache} from '../services/indexedDb';
 import {
   compute12WeekEffortTrend,
   compute12WeekGrid,
+  compute12WeekSportBreakdown,
   computeAllTimeRecords,
+  computeBestEffortForDistance,
+  computeExtendedTrainingStats,
   computeFitnessFreshness,
   computePeriodRollups,
   formatCompactDuration,
   formatSpeedAsPace,
   getActivityMeta,
+  inferActivityType,
   loadGearList,
   loadLocalSegments,
   loadTrainingGoals,
@@ -37,6 +41,7 @@ import {
   saveGearList,
   saveLocalSegments,
   saveTrainingGoals,
+  type AllTimeBestEffortEntry,
   type SegmentEffort,
 } from '../services/stravaAnalytics';
 import type {
@@ -195,8 +200,11 @@ export function TrainingInsightsPanel({
   const [segments, setSegments] = useState<LocalSegment[]>(() => loadLocalSegments());
   const [segmentEfforts, setSegmentEfforts] = useState<Record<string, SegmentEffort[]>>({});
   const [matchingSegments, setMatchingSegments] = useState(false);
+  const [allTimeEfforts, setAllTimeEfforts] = useState<AllTimeBestEffortEntry[]>([]);
+  const [loadingBestEfforts, setLoadingBestEfforts] = useState(false);
 
   const rollups = useMemo(() => computePeriodRollups(sessions), [sessions]);
+  const extStats = useMemo(() => computeExtendedTrainingStats(sessions), [sessions]);
   const grid = useMemo(() => compute12WeekGrid(sessions), [sessions]);
   const effortTrend = useMemo(
     () => compute12WeekEffortTrend(sessions, goals.maxHeartRateBpm),
@@ -206,7 +214,70 @@ export function TrainingInsightsPanel({
     () => computeFitnessFreshness(sessions, goals.maxHeartRateBpm),
     [sessions, goals.maxHeartRateBpm]
   );
+  const sportBreakdown = useMemo(() => compute12WeekSportBreakdown(sessions), [sessions]);
   const records = useMemo(() => computeAllTimeRecords(sessions), [sessions]);
+
+  useEffect(() => {
+    if (tab !== 'prs') return;
+    let active = true;
+    setLoadingBestEfforts(true);
+    void (async () => {
+      try {
+        const paceTargets = [
+          {label: '1 km', distanceM: 1000},
+          {label: '1 mi', distanceM: 1609.344},
+          {label: '5 km', distanceM: 5000},
+          {label: '10 km', distanceM: 10000},
+          {label: 'Half (21.1 km)', distanceM: 21097.5},
+        ];
+        const rideTargets = [
+          {label: '10 km', distanceM: 10000},
+          {label: '20 km', distanceM: 20000},
+          {label: '40 km', distanceM: 40000},
+          {label: '50 km', distanceM: 50000},
+          {label: '100 km', distanceM: 100000},
+        ];
+        const bestMap = new Map<string, AllTimeBestEffortEntry>();
+        const subset = sessions.slice(0, 80);
+
+        for (const s of subset) {
+          if (s.totalDistanceM < 1000) continue;
+          const pts = await idbCache.getGpsPointsForSession(s.id);
+          if (pts.length < 3) continue;
+          const meta = getActivityMeta(inferActivityType(s));
+          const category: 'pace' | 'ride' = meta.isPaceSport ? 'pace' : 'ride';
+          const targets = category === 'pace' ? paceTargets : rideTargets;
+          for (const t of targets) {
+            if (s.totalDistanceM < t.distanceM * 0.98) continue;
+            const sec = computeBestEffortForDistance(pts, t.distanceM);
+            if (!sec) continue;
+            const key = `${category}:${t.label}`;
+            const prev = bestMap.get(key);
+            if (!prev || sec < prev.durationSec) {
+              bestMap.set(key, {
+                category,
+                label: t.label,
+                distanceM: t.distanceM,
+                durationSec: sec,
+                speedMps: t.distanceM / sec,
+                sessionId: s.id,
+                sessionTitle: s.title,
+                startTime: s.startTime,
+              });
+            }
+          }
+        }
+        if (active) {
+          setAllTimeEfforts(Array.from(bestMap.values()));
+        }
+      } finally {
+        if (active) setLoadingBestEfforts(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [tab, sessions]);
 
   useEffect(() => {
     if (tab !== 'segments' || segments.length === 0) return;
@@ -450,6 +521,31 @@ export function TrainingInsightsPanel({
                     </strong>{' '}
                     ({rollups.thisYear.count})
                   </span>
+                  <span>
+                    All-Time:{' '}
+                    <strong className="font-mono text-slate-900">
+                      {formatDistance(extStats.allTimeDistanceM, speedUnit)} {distUnit}
+                    </strong>{' '}
+                    · +{formatElevation(extStats.allTimeElevM, speedUnit)} ·{' '}
+                    {Math.round(extStats.allTimeDurationSec / 3600)}h
+                  </span>
+                  {extStats.longestWeeklyStreak > 0 && (
+                    <span>
+                      Best Streak:{' '}
+                      <strong className="font-mono text-slate-900">
+                        {extStats.longestWeeklyStreak}w
+                      </strong>
+                    </span>
+                  )}
+                  {extStats.biggestWeekDistanceM > 0 && (
+                    <span>
+                      Biggest Wk:{' '}
+                      <strong className="font-mono text-slate-900">
+                        {formatDistance(extStats.biggestWeekDistanceM, speedUnit)} {distUnit}
+                      </strong>
+                      {extStats.biggestWeekLabel ? ` (${extStats.biggestWeekLabel})` : ''}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -635,6 +731,39 @@ export function TrainingInsightsPanel({
                 })()}
               </div>
 
+              {/* 12-Week Volume by Sport Stacked Bar */}
+              {sportBreakdown.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500">
+                    <span className="font-semibold text-slate-700">12-Week Volume by Sport</span>
+                    <span className="font-mono">
+                      {sportBreakdown.reduce((sum, s) => sum + s.count, 0)} activities
+                    </span>
+                  </div>
+                  <div className="h-3 w-full rounded-full overflow-hidden flex bg-slate-100">
+                    {sportBreakdown.map((s) => (
+                      <div
+                        key={s.activityType}
+                        className={`${s.colorClass} h-full transition-all`}
+                        style={{width: `${s.pct}%`}}
+                        title={`${s.label}: ${formatDistance(s.distanceM, speedUnit)} ${distUnit} (${s.pct}%)`}
+                      />
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                    {sportBreakdown.map((s) => (
+                      <span key={s.activityType} className="inline-flex items-center gap-1.5 text-slate-700">
+                        <span className={`w-2 h-2 rounded-full ${s.colorClass}`} />
+                        <span className="font-semibold">{s.label}</span>
+                        <span className="font-mono text-slate-500">
+                          {formatDistance(s.distanceM, speedUnit)} {distUnit} ({s.pct}%)
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Fitness / Fatigue / Form (CTL / ATL / TSB) */}
               <div className="space-y-1.5 pt-2 border-t border-slate-100">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -696,61 +825,115 @@ export function TrainingInsightsPanel({
 
           {/* === PERSONAL RECORDS === */}
           {tab === 'prs' && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              {[
-                {
-                  title: 'Longest Trip',
-                  value: records.longestDistanceSession
-                    ? `${formatDistance(records.longestDistanceSession.totalDistanceM, speedUnit)} ${distUnit}`
-                    : '—',
-                  session: records.longestDistanceSession,
-                },
-                {
-                  title: 'Biggest Climb',
-                  value: records.biggestClimbSession
-                    ? formatElevation(records.biggestClimbSession.elevationGainM, speedUnit)
-                    : '—',
-                  session: records.biggestClimbSession,
-                },
-                {
-                  title: 'Longest Time',
-                  value: records.longestDurationSession
-                    ? formatCompactDuration(records.longestDurationSession.totalDurationSec)
-                    : '—',
-                  session: records.longestDurationSession,
-                },
-                {
-                  title: 'Fastest Avg',
-                  value: records.fastestSpeedSession
-                    ? `${formatSpeed(
-                        records.fastestSpeedSession.averageSpeedMps,
-                        speedUnit
-                      )} ${speedUnitLabel(speedUnit)}`
-                    : '—',
-                  session: records.fastestSpeedSession,
-                },
-              ].map((card) => (
-                <button
-                  key={card.title}
-                  type="button"
-                  disabled={!card.session}
-                  onClick={() => card.session && onSelectSession(card.session.id)}
-                  className="rounded-xl border border-slate-200 bg-slate-50 hover:bg-amber-50 hover:border-amber-300 p-3 text-left transition-colors disabled:opacity-60"
-                >
-                  <div className="text-[11px] font-semibold text-slate-500 inline-flex items-center gap-1">
-                    <Award className="w-3.5 h-3.5 text-amber-600" />
-                    {card.title}
-                  </div>
-                  <div className="text-base font-bold font-mono text-slate-900 mt-1">
-                    {card.value}
-                  </div>
-                  {card.session && (
-                    <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                      {card.session.title}
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {[
+                  {
+                    title: 'Longest Trip',
+                    value: records.longestDistanceSession
+                      ? `${formatDistance(records.longestDistanceSession.totalDistanceM, speedUnit)} ${distUnit}`
+                      : '—',
+                    session: records.longestDistanceSession,
+                  },
+                  {
+                    title: 'Biggest Climb',
+                    value: records.biggestClimbSession
+                      ? formatElevation(records.biggestClimbSession.elevationGainM, speedUnit)
+                      : '—',
+                    session: records.biggestClimbSession,
+                  },
+                  {
+                    title: 'Longest Time',
+                    value: records.longestDurationSession
+                      ? formatCompactDuration(records.longestDurationSession.totalDurationSec)
+                      : '—',
+                    session: records.longestDurationSession,
+                  },
+                  {
+                    title: 'Fastest Avg',
+                    value: records.fastestSpeedSession
+                      ? `${formatSpeed(
+                          records.fastestSpeedSession.averageSpeedMps,
+                          speedUnit
+                        )} ${speedUnitLabel(speedUnit)}`
+                      : '—',
+                    session: records.fastestSpeedSession,
+                  },
+                ].map((card) => (
+                  <button
+                    key={card.title}
+                    type="button"
+                    disabled={!card.session}
+                    onClick={() => card.session && onSelectSession(card.session.id)}
+                    className="rounded-xl border border-slate-200 bg-slate-50 hover:bg-amber-50 hover:border-amber-300 p-3 text-left transition-colors disabled:opacity-60"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500 inline-flex items-center gap-1">
+                      <Award className="w-3.5 h-3.5 text-amber-600" />
+                      {card.title}
                     </div>
+                    <div className="text-base font-bold font-mono text-slate-900 mt-1">
+                      {card.value}
+                    </div>
+                    {card.session && (
+                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                        {card.session.title}
+                      </div>
+                    )}
+                  </button>
+                ))}
+              </div>
+
+              {/* All-Time Distance Best Efforts Matrix */}
+              <div className="space-y-2 pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-slate-800">All-Time Distance Best Efforts</span>
+                  {loadingBestEfforts && (
+                    <span className="text-[11px] text-slate-500">Scanning GPS tracks…</span>
                   )}
-                </button>
-              ))}
+                </div>
+                {allTimeEfforts.length === 0 && !loadingBestEfforts ? (
+                  <p className="text-xs text-slate-500">
+                    Record or import trips ≥ 1 km (runs/walks) or ≥ 10 km (rides) to populate your all-time best-efforts matrix.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    {(['pace', 'ride'] as const).map((cat) => {
+                      const items = allTimeEfforts.filter((e) => e.category === cat);
+                      if (items.length === 0) return null;
+                      return (
+                        <div key={cat} className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                          <div className="px-3 py-1.5 bg-slate-100 font-bold text-[11px] uppercase text-slate-600">
+                            {cat === 'pace' ? 'Run / Walk / Hike PRs' : 'Cycling PRs'}
+                          </div>
+                          <div className="divide-y divide-slate-200/70">
+                            {items.map((eff) => (
+                              <button
+                                key={`${eff.category}-${eff.label}`}
+                                type="button"
+                                onClick={() => onSelectSession(eff.sessionId)}
+                                className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-amber-50/70 transition-colors"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-bold text-slate-900">{eff.label}</div>
+                                  <div className="text-[10px] text-slate-500 truncate">{eff.sessionTitle}</div>
+                                </div>
+                                <div className="text-right font-mono tabular-nums shrink-0">
+                                  <div className="font-bold text-slate-900">{formatCompactDuration(eff.durationSec)}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {cat === 'pace'
+                                      ? formatSpeedAsPace(eff.speedMps, speedUnit)
+                                      : `${formatSpeed(eff.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                                  </div>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

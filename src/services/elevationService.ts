@@ -1,3 +1,4 @@
+import {resolveApiUrl} from './nativeBridge';
 import type {
   ElevationSource,
   OfflineDemTile,
@@ -195,9 +196,11 @@ export async function resolveElevation(params: {
     lastRemoteLookupMs = Date.now();
     try {
       const res = await fetch(
-        `/api/elevation?lat=${encodeURIComponent(latitude.toFixed(5))}&lng=${encodeURIComponent(
-          longitude.toFixed(5)
-        )}`
+        resolveApiUrl(
+          `/api/elevation?lat=${encodeURIComponent(latitude.toFixed(5))}&lng=${encodeURIComponent(
+            longitude.toFixed(5)
+          )}`
+        )
       );
       if (res.status === 429) {
         if (typeof window !== 'undefined') {
@@ -287,7 +290,7 @@ export async function runElevationDiagnostic(
   }
 
   try {
-    const res = await fetch('/api/elevation?lat=37.8266&lng=-122.4995');
+    const res = await fetch(resolveApiUrl('/api/elevation?lat=37.8266&lng=-122.4995'));
     const body = (await res.json()) as {
       ok?: boolean;
       status?: string;
@@ -378,9 +381,11 @@ export async function backfillPointsElevation(
     ) {
       try {
         const res = await fetch(
-          `/api/elevation?lat=${encodeURIComponent(
-            pt.latitude.toFixed(5)
-          )}&lng=${encodeURIComponent(pt.longitude.toFixed(5))}`
+          resolveApiUrl(
+            `/api/elevation?lat=${encodeURIComponent(
+              pt.latitude.toFixed(5)
+            )}&lng=${encodeURIComponent(pt.longitude.toFixed(5))}`
+          )
         );
         const body = (await res.json()) as {
           ok?: boolean;

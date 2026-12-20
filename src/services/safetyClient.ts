@@ -1,3 +1,4 @@
+import {resolveWsUrl} from './nativeBridge';
 import type {
   SafetyAudioClip,
   SafetyClientSnapshot,
@@ -388,7 +389,6 @@ class SafetyClient {
       this.ws.close();
       this.ws = null;
     }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     if (!this.onlineBound) {
       this.onlineBound = true;
       window.addEventListener('online', () => {
@@ -398,7 +398,7 @@ class SafetyClient {
         }
       });
     }
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/safety`);
+    const ws = new WebSocket(resolveWsUrl('/ws/safety'));
     this.ws = ws;
 
     ws.onopen = () => {

@@ -29,8 +29,10 @@ import {
   speedUnitLabel,
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
+import {getShareOrigin} from '../services/nativeBridge';
 import {
   exportSessionsToZipArchive,
+  importFitFileToTrackingSession,
   importGpxFileToTrackingSession,
   importSessionsFromZipArchive,
   importTcxFileToTrackingSession,
@@ -56,6 +58,7 @@ interface TripsScreenProps {
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   onStartNewTrip: () => void;
+  onFollowCourse?: () => void;
   initialSyncCode?: string | null;
   onConsumeSyncCode?: () => void;
   initialTripFocus?: 'video' | 'showcase' | null;
@@ -67,6 +70,7 @@ export function TripsScreen({
   selectedSessionId,
   onSelectSession,
   onStartNewTrip,
+  onFollowCourse,
   initialSyncCode = null,
   onConsumeSyncCode,
   initialTripFocus = null,
@@ -253,14 +257,18 @@ export function TripsScreen({
     setBusyZip(true);
     setSyncError(null);
     try {
-      const isTcx = file.name.toLowerCase().endsWith('.tcx');
-      const res = isTcx
-        ? await importTcxFileToTrackingSession(file)
-        : await importGpxFileToTrackingSession(file);
+      const lowerName = file.name.toLowerCase();
+      const isFit = lowerName.endsWith('.fit');
+      const isTcx = lowerName.endsWith('.tcx');
+      const res = isFit
+        ? await importFitFileToTrackingSession(file)
+        : isTcx
+          ? await importTcxFileToTrackingSession(file)
+          : await importGpxFileToTrackingSession(file);
       await loadTrips();
       onSelectSession(res.session.id);
       setSyncNotice(
-        `Imported "${res.session.title}" (${res.pointsCount} GPS points${isTcx ? ' · TCX' : ''}).`
+        `Imported "${res.session.title}" (${res.pointsCount} GPS points${isFit ? ' · FIT' : isTcx ? ' · TCX' : ''}).`
       );
       window.setTimeout(() => setSyncNotice(null), 5000);
     } catch (err) {
@@ -286,7 +294,7 @@ export function TripsScreen({
         excludeVideos: !includeVideosInTransfer,
         onProgress: setTransferProgress,
       });
-      const shareUrl = `${window.location.origin}/?sync=${res.code}`;
+      const shareUrl = `${getShareOrigin()}/?sync=${res.code}`;
       const qrDataUrl = await QRCode.toDataURL(shareUrl, {
         width: 180,
         margin: 1,
@@ -434,6 +442,11 @@ export function TripsScreen({
           setInitialSectionFocus(null);
           onSelectSession(id);
         }}
+        onFollowCourse={() => {
+          setInitialSectionFocus(null);
+          if (onFollowCourse) onFollowCourse();
+          else onStartNewTrip();
+        }}
         onBack={() => {
           setInitialSectionFocus(null);
           onSelectSession(null);
@@ -562,12 +575,12 @@ export function TripsScreen({
               className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
               <FileUp className="w-3.5 h-3.5 text-sky-600" />
-              Import GPX / TCX
+              Import GPX / TCX / FIT
             </button>
             <input
               ref={importGpxRef}
               type="file"
-              accept=".gpx,.tcx,application/gpx+xml,application/vnd.garmin.tcx+xml,application/xml,text/xml"
+              accept=".gpx,.tcx,.fit,application/gpx+xml,application/vnd.garmin.tcx+xml,application/octet-stream,application/xml,text/xml"
               className="hidden"
               onChange={(e) => {
                 void handleImportGpx(e.target.files);

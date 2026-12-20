@@ -6,6 +6,7 @@ import {
   Compass,
   Download,
   Edit3,
+  Flag,
   Flashlight,
   FolderPlus,
   MapPin,
@@ -51,11 +52,16 @@ import {
 } from '../services/sessionManager';
 import {
   ACTIVITY_TYPES,
+  evaluateGhostPacerProgress,
+  formatCompactDuration,
   formatSpeedAsPace,
   getActivityMeta,
+  loadActiveCourse,
   loadGearList,
+  saveActiveCourse,
 } from '../services/stravaAnalytics';
 import type {
+  ActiveCourse,
   ActivityType,
   LiveTrackingSnapshot,
   MediaRecord,
@@ -100,6 +106,12 @@ export function TrackScreen({
     }
   });
   const lastSpokenSplitRef = useRef(0);
+  const [activeCourse, setActiveCourse] = useState<ActiveCourse | null>(() => loadActiveCourse());
+  const [lapFlash, setLapFlash] = useState<number | null>(null);
+
+  useEffect(() => {
+    setActiveCourse(loadActiveCourse());
+  }, []);
 
   // Camera & Video state
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -816,15 +828,38 @@ export function TrackScreen({
           </button>
 
           {hasActiveOrPaused && (
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={() => void handleStopAndSave()}
-              className="w-full min-h-[52px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white px-6 py-3 text-base font-bold tracking-wide flex items-center justify-center gap-2.5 transition-colors"
-            >
-              <Square className="w-4 h-4 fill-current" />
-              <span>STOP TRACKING</span>
-            </button>
+            <div className="grid grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={async () => {
+                  const num = await trackingSessionController.addLapMarker();
+                  if (num > 0) {
+                    setLapFlash(num);
+                    window.setTimeout(() => setLapFlash(null), 2200);
+                    if (voiceCuesEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                      const u = new SpeechSynthesisUtterance(
+                        `Lap ${num} marked at ${formatElapsedClock(snapshot.elapsedSec)}.`
+                      );
+                      window.speechSynthesis.speak(u);
+                    }
+                  }
+                }}
+                className="col-span-1 min-h-[52px] rounded-2xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 px-3 py-3 text-sm font-bold tracking-wide flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Flag className="w-4 h-4 text-amber-600" />
+                <span>{lapFlash ? `LAP ${lapFlash}` : `LAP${(activeSession?.lapMarkers?.length ?? 0) > 0 ? ` (${activeSession!.lapMarkers!.length})` : ''}`}</span>
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => void handleStopAndSave()}
+                className="col-span-2 min-h-[52px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white px-6 py-3 text-base font-bold tracking-wide flex items-center justify-center gap-2.5 transition-colors"
+              >
+                <Square className="w-4 h-4 fill-current" />
+                <span>STOP TRACKING</span>
+              </button>
+            </div>
           )}
 
           {/* Visible Recording Status Indicator + Voice Split Cues Toggle */}
@@ -869,6 +904,69 @@ export function TrackScreen({
             )}
           </div>
         </div>
+
+        {/* Active Course & Live Ghost Pacer Strip */}
+        {activeCourse && (() => {
+          const pacer = snapshot.lastPoint
+            ? evaluateGhostPacerProgress(
+                activeCourse,
+                snapshot.lastPoint.latitude,
+                snapshot.lastPoint.longitude,
+                snapshot.elapsedSec
+              )
+            : null;
+          const offCourseWarning = pacer != null && pacer.offCourseM > 100;
+          return (
+            <div className={`rounded-xl border p-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+              offCourseWarning
+                ? 'border-rose-300 bg-rose-50 text-rose-950'
+                : 'border-sky-200 bg-sky-50/80 text-sky-950'
+            }`}>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-bold truncate">
+                  <Compass className={`w-4 h-4 shrink-0 ${offCourseWarning ? 'text-rose-600' : 'text-sky-600'}`} />
+                  <span className="truncate">Course: {activeCourse.name}</span>
+                </span>
+                <span className="font-mono text-[11px] text-slate-700">
+                  {pacer
+                    ? `${formatDistance(pacer.remainingM, speedUnit)} ${distanceUnitLabel(speedUnit)} left (${pacer.progressPct}%)`
+                    : `${formatDistance(activeCourse.distanceM, speedUnit)} ${distanceUnitLabel(speedUnit)} · Target ${formatCompactDuration(activeCourse.durationSec)}`}
+                </span>
+                {pacer && (
+                  <span className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                    pacer.offCourseM > 100
+                      ? 'bg-rose-200 text-rose-950'
+                      : 'bg-emerald-100 text-emerald-900'
+                  }`}>
+                    {pacer.offCourseM > 100
+                      ? `Off course ${formatElevation(pacer.offCourseM, speedUnit)}`
+                      : 'On course'}
+                  </span>
+                )}
+                {pacer && isRecording && (
+                  <span className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                    pacer.ghostDeltaSec <= 0
+                      ? 'bg-emerald-100 text-emerald-900'
+                      : 'bg-amber-200 text-amber-950'
+                  }`}>
+                    Ghost {pacer.ghostDeltaSec <= 0 ? 'ahead' : 'behind'}{' '}
+                    {formatCompactDuration(Math.abs(pacer.ghostDeltaSec))}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  saveActiveCourse(null);
+                  setActiveCourse(null);
+                }}
+                className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 underline shrink-0"
+              >
+                Clear
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Live Telemetry Dashboard (Clean 2x2 on Mobile, 4-Across on Desktop) */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1022,7 +1120,7 @@ export function TrackScreen({
         </div>
 
         {/* Compact Secondary Telemetry Strip */}
-        {(hasActiveOrPaused || snapshot.heartRateBpm !== null) && (
+        {(hasActiveOrPaused || snapshot.heartRateBpm !== null || snapshot.powerWatts != null) && (
           <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-xs font-mono tabular-nums text-slate-600 border-t border-slate-100 pt-3">
             {hasActiveOrPaused && (
               <>
@@ -1039,6 +1137,11 @@ export function TrackScreen({
             {snapshot.heartRateBpm !== null && (
               <span className="text-rose-600 font-semibold">
                 HR {snapshot.heartRateBpm} bpm
+              </span>
+            )}
+            {snapshot.powerWatts != null && (
+              <span className="text-amber-700 font-semibold">
+                PWR {snapshot.powerWatts} W
               </span>
             )}
             {snapshot.wakeLockActive && (
@@ -1066,6 +1169,7 @@ export function TrackScreen({
             mediaList={sessionMedia}
             isRecording={isRecording}
             heightClassName="h-64 sm:h-80"
+            referenceCoursePoints={activeCourse?.points}
           />
         </div>
 

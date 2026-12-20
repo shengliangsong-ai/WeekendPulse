@@ -1,3 +1,4 @@
+import {resolveWsUrl} from './nativeBridge';
 import type {
   ClientToServerMessage,
   LiveChatMessage,
@@ -513,8 +514,7 @@ class LiveRoomClient {
       this.ws = null;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws/live-room`;
+    const url = resolveWsUrl('/ws/live-room');
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;

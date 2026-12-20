@@ -291,6 +291,24 @@ export const idbCache = {
     });
   },
 
+  // Atomic crop/trim: replace GPS points and updated session totals in one transaction
+  replaceSessionGpsPoints: async (params: {
+    session: TrackingSession;
+    points: GpsPointRecord[];
+  }): Promise<void> => {
+    const existing = await idbCache.getGpsPointsForSession(params.session.id);
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(['trackingSessions', 'gpsPoints'], 'readwrite');
+      tx.objectStore('trackingSessions').put(params.session);
+      const gpsStore = tx.objectStore('gpsPoints');
+      for (const oldPt of existing) gpsStore.delete(oldPt.id);
+      for (const newPt of params.points) gpsStore.put(newPt);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+
   // === v3 Offline Map Assets ===
   saveMapAsset: (asset: MapAssetRecord) => putOne('mapAssets', asset),
   getAllMapAssets: () => getAll<MapAssetRecord>('mapAssets'),

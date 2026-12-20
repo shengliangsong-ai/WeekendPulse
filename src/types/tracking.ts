@@ -55,6 +55,11 @@ export interface TrackingSession {
   effortLevel?: number; // 1–10 perceived effort (RPE)
   caloriesEst?: number;
   movingDurationSec?: number;
+  avgCadenceRpm?: number;
+  avgPowerWatts?: number;
+  maxPowerWatts?: number;
+  normalizedPowerWatts?: number;
+  lapMarkers?: Array<{timestamp: number; label?: string}>;
   schemaVersion: 3;
 }
 
@@ -100,6 +105,8 @@ export interface GpsPointRecord {
   heading: number | null;
   elevationSource?: ElevationSource;
   heartRateBpm?: number | null;
+  cadenceRpm?: number | null;
+  powerWatts?: number | null;
 }
 
 export type MediaType = 'photo' | 'video';
@@ -232,6 +239,8 @@ export interface LiveTrackingSnapshot {
   isAutoPaused: boolean;
   heartRateBpm: number | null;
   hrDeviceName: string | null;
+  powerWatts?: number | null;
+  powerDeviceName?: string | null;
   wakeLockActive: boolean;
   visibilityState: 'visible' | 'hidden';
   recoverableSession: TrackingSession | null;
@@ -256,3 +265,21 @@ export interface LocalSegment {
   radiusM: number; // matching corridor tolerance (default 80m)
 }
 
+export interface CoursePoint {
+  lat: number;
+  lng: number;
+  distM: number;
+  elapsedSec: number;
+  elevM: number | null;
+}
+
+export interface ActiveCourse {
+  id: string;
+  sourceSessionId: string;
+  name: string;
+  reversed: boolean;
+  distanceM: number;
+  durationSec: number;
+  elevGainM: number;
+  points: CoursePoint[];
+}
