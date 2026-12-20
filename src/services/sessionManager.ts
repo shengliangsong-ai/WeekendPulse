@@ -14,6 +14,7 @@ import {
   type BleHeartRateSession,
 } from './wearableBluetooth';
 import type {
+  ActivityType,
   ElevationSource,
   GpsPointRecord,
   LiveTrackingSnapshot,
@@ -308,7 +309,10 @@ class TrackingSessionController {
     this.emit();
   };
 
-  async startNewSession(optionalTitle?: string): Promise<void> {
+  async startNewSession(
+    optionalTitle?: string,
+    meta?: {activityType?: ActivityType; gearId?: string}
+  ): Promise<void> {
     this.errorMessage = null;
     this.maxDurationBanner = null;
     this.recoverableSession = null;
@@ -331,6 +335,8 @@ class TrackingSessionController {
     const session: TrackingSession = {
       id,
       title: cleanTitle,
+      ...(meta?.activityType ? {activityType: meta.activityType} : {}),
+      ...(meta?.gearId ? {gearId: meta.gearId} : {}),
       status: 'RECORDING',
       startTime: now,
       pausedTotalMs: 0,

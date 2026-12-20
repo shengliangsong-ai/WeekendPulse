@@ -1,4 +1,5 @@
 import {
+  Activity,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   FileSpreadsheet,
   FileText,
   Film,
+  Flame,
   FolderPlus,
   Globe,
   LayoutTemplate,
@@ -18,9 +20,13 @@ import {
   Music,
   PackageCheck,
   Send,
+  Shield,
+  Timer,
   Trash2,
+  Trophy,
   Upload,
   Youtube,
+  Zap,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {backfillPointsElevation} from '../services/elevationService';
@@ -42,6 +48,36 @@ import {
   exportSessionsToZipArchive,
   sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
+import {
+  ACTIVITY_TYPES,
+  buildSplitsCsv,
+  buildTcxXml,
+  computeBestEfforts,
+  computeGradeAdjustedSpeedMps,
+  computeHeartRateZones,
+  computeMovingDurationSec,
+  computePowerCurve,
+  computeRelativeEffort,
+  computeSpeedZones,
+  computeSplits,
+  createLocalSegmentFromPoints,
+  detectClimbs,
+  downloadTextFile,
+  estimateCalories,
+  estimateCyclingPowerWatts,
+  filterPointsByPrivacyZones,
+  findMatchedTrips,
+  formatCompactDuration,
+  formatPace,
+  formatSpeedAsPace,
+  getActivityMeta,
+  inferActivityType,
+  loadGearList,
+  loadLocalSegments,
+  loadPrivacyZones,
+  loadTrainingGoals,
+  saveLocalSegments,
+} from '../services/stravaAnalytics';
 import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
@@ -64,7 +100,10 @@ import {
 } from '../services/youtubeAuth';
 import type {ElevationSample} from '../types/cycling';
 import type {
+  ActivityType,
+  GearItem,
   GpsPointRecord,
+  LocalSegment,
   MediaRecord,
   SpeedUnit,
   TrackingSession,
@@ -79,6 +118,8 @@ interface TripSummaryViewProps {
   sessionId: string;
   speedUnit: SpeedUnit;
   initialFocus?: 'video' | 'showcase' | null;
+  allSessions?: TrackingSession[];
+  onSelectSession?: (id: string) => void;
   onBack: () => void;
   onSessionUpdated: (updated: TrackingSession) => void;
 }
@@ -87,6 +128,8 @@ export function TripSummaryView({
   sessionId,
   speedUnit,
   initialFocus = null,
+  allSessions = [],
+  onSelectSession,
   onBack,
   onSessionUpdated,
 }: TripSummaryViewProps) {
@@ -106,6 +149,15 @@ export function TripSummaryView({
   } | null>(null);
   const [showGpsTable, setShowGpsTable] = useState(false);
   const [chartTab, setChartTab] = useState<'elevation' | 'speed'>('elevation');
+  const [analyticsTab, setAnalyticsTab] = useState<
+    'splits' | 'efforts' | 'zones' | 'climbs' | 'power' | 'segments'
+  >('splits');
+  const [gearList] = useState<GearItem[]>(() => loadGearList());
+  const [goals] = useState(() => loadTrainingGoals());
+  const [savedSegments, setSavedSegments] = useState<LocalSegment[]>(() => loadLocalSegments());
+  const [segName, setSegName] = useState('');
+  const [segStartPct, setSegStartPct] = useState(0);
+  const [segEndPct, setSegEndPct] = useState(100);
   const [viewMode, setViewMode] = useState<'studio' | 'showcase'>(
     initialFocus === 'showcase' ? 'showcase' : 'studio'
   );
@@ -347,6 +399,91 @@ export function TripSummaryView({
     return mediaList;
   }, [mediaList, videoMediaMode, selectedVideoMediaIds]);
 
+  const activeActivityType: ActivityType = useMemo(
+    () => (session ? inferActivityType(session) : 'ride'),
+    [session]
+  );
+  const activityMeta = useMemo(
+    () => getActivityMeta(activeActivityType),
+    [activeActivityType]
+  );
+  const movingSec = useMemo(
+    () =>
+      session
+        ? session.movingDurationSec && session.movingDurationSec > 0
+          ? session.movingDurationSec
+          : computeMovingDurationSec(points, session.totalDurationSec)
+        : 0,
+    [points, session]
+  );
+  const caloriesEst = useMemo(
+    () => (session ? estimateCalories(session, movingSec, goals.riderWeightKg ?? 72) : 0),
+    [session, movingSec, goals.riderWeightKg]
+  );
+  const splits = useMemo(() => computeSplits(points, speedUnit), [points, speedUnit]);
+  const bestEfforts = useMemo(() => computeBestEfforts(points, speedUnit), [points, speedUnit]);
+  const hrZones = useMemo(
+    () => computeHeartRateZones(points, goals.maxHeartRateBpm),
+    [points, goals.maxHeartRateBpm]
+  );
+  const speedZones = useMemo(
+    () => computeSpeedZones(points, session?.maximumSpeedMps ?? 0),
+    [points, session?.maximumSpeedMps]
+  );
+  const activeZones = hrZones ?? speedZones;
+  const zoneMode: 'hr' | 'speed' = hrZones ? 'hr' : 'speed';
+  const totalMassKg = (goals.riderWeightKg ?? 72) + (goals.bikeWeightKg ?? 10);
+  const gapSpeedMps = useMemo(
+    () =>
+      session && activityMeta.isPaceSport
+        ? computeGradeAdjustedSpeedMps(points, session.averageSpeedMps)
+        : null,
+    [points, session, activityMeta.isPaceSport]
+  );
+  const relativeEffort = useMemo(
+    () => (session ? computeRelativeEffort(session, points, goals.maxHeartRateBpm) : null),
+    [session, points, goals.maxHeartRateBpm]
+  );
+  const cyclingPower = useMemo(
+    () => (session ? estimateCyclingPowerWatts(points, session, totalMassKg) : null),
+    [points, session, totalMassKg]
+  );
+  const powerCurve = useMemo(
+    () => (session ? computePowerCurve(points, session, totalMassKg) : null),
+    [points, session, totalMassKg]
+  );
+  const matchedTrips = useMemo(
+    () => (session && allSessions.length > 1 ? findMatchedTrips(session, allSessions) : []),
+    [session, allSessions]
+  );
+  const detectedClimbs = useMemo(() => detectClimbs(points), [points]);
+
+  const handleSaveSegment = (overrideName?: string, startIdxOverride?: number, endIdxOverride?: number) => {
+    if (!session || points.length < 2) return;
+    const startIdx =
+      startIdxOverride ?? Math.floor((Math.min(segStartPct, segEndPct - 5) / 100) * (points.length - 1));
+    const endIdx =
+      endIdxOverride ?? Math.ceil((Math.max(segEndPct, segStartPct + 5) / 100) * (points.length - 1));
+    const created = createLocalSegmentFromPoints({
+      name: overrideName || segName || `${session.title} Segment`,
+      session,
+      points,
+      startIdx,
+      endIdx,
+    });
+    if (!created) {
+      setStatusNotice('Select a segment at least 100 m long.');
+      window.setTimeout(() => setStatusNotice(null), 3500);
+      return;
+    }
+    const next = [created, ...savedSegments];
+    setSavedSegments(next);
+    saveLocalSegments(next);
+    setSegName('');
+    setStatusNotice(`Saved personal segment "${created.name}". View cross-trip rankings in Trips → Training Log → Segments.`);
+    window.setTimeout(() => setStatusNotice(null), 4500);
+  };
+
   const buildDefaultDescriptionWithChapters = useCallback(
     (s: TrackingSession, pts: GpsPointRecord[], includedMedia: MediaRecord[], cfg: VideoExportConfig) => {
       const chapters = buildYouTubeChapters(s, pts, includedMedia, cfg);
@@ -411,6 +548,20 @@ export function TripSummaryView({
     } finally {
       setNotesSaving(false);
     }
+  };
+
+  const handleUpdateActivityMeta = async (
+    patch: Partial<Pick<TrackingSession, 'activityType' | 'gearId' | 'effortLevel'>>
+  ) => {
+    if (!session) return;
+    const updated: TrackingSession = {
+      ...session,
+      ...patch,
+      lastUpdated: Date.now(),
+    };
+    await idbCache.saveTrackingSession(updated);
+    setSession(updated);
+    onSessionUpdated(updated);
   };
 
   const handleLookupAddresses = async () => {
@@ -571,6 +722,48 @@ export function TripSummaryView({
     a.download = `${session.id}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportGpxWithPrivacy = () => {
+    if (!session) return;
+    const zones = loadPrivacyZones();
+    const {points: filteredPts, trimmedCount} = filterPointsByPrivacyZones(points, zones);
+    if (points.length > 0 && filteredPts.length === 0) {
+      setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
+      window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    downloadGpxForSession(session, filteredPts);
+    if (trimmedCount > 0) {
+      setStatusNotice(`Exported GPX with ${trimmedCount} start/end point(s) trimmed by Privacy Zones.`);
+      window.setTimeout(() => setStatusNotice(null), 4000);
+    }
+  };
+
+  const handleExportTcx = () => {
+    if (!session) return;
+    const zones = loadPrivacyZones();
+    const {xml, trimmedCount} = buildTcxXml(session, points, zones);
+    if (points.length > 0 && trimmedCount >= points.length) {
+      setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
+      window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    downloadTextFile(`${session.id}.tcx`, xml, 'application/vnd.garmin.tcx+xml');
+    setStatusNotice(
+      trimmedCount > 0
+        ? `Exported Strava-ready TCX (${trimmedCount} start/end point(s) trimmed by Privacy Zones).`
+        : 'Exported Strava-ready TCX file.'
+    );
+    window.setTimeout(() => setStatusNotice(null), 4000);
+  };
+
+  const handleExportSplitsCsv = () => {
+    if (!session || splits.length === 0) return;
+    const csv = buildSplitsCsv(session, splits, speedUnit);
+    downloadTextFile(`${session.id}-splits.csv`, csv, 'text/csv;charset=utf-8');
+    setStatusNotice(`Exported ${splits.length} split(s) to CSV.`);
+    window.setTimeout(() => setStatusNotice(null), 3500);
   };
 
   const handleGenerateVideo = async () => {
@@ -885,11 +1078,20 @@ export function TripSummaryView({
           </button>
           <button
             type="button"
-            onClick={() => downloadGpxForSession(session, points)}
+            onClick={handleExportGpxWithPrivacy}
             className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
             GPX
+          </button>
+          <button
+            type="button"
+            onClick={handleExportTcx}
+            title="Strava & Garmin compatible TCX export (respects Privacy Zones)"
+            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-orange-300 bg-orange-50 text-orange-900 text-xs font-semibold hover:bg-orange-100 inline-flex items-center gap-1.5"
+          >
+            <Activity className="w-3.5 h-3.5 text-orange-600" />
+            TCX
           </button>
           <button
             type="button"
@@ -965,8 +1167,79 @@ export function TripSummaryView({
           </div>
         </div>
 
+        {/* Activity Type, Gear & Effort (Strava-style) */}
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-xs border-t border-slate-100 pt-3">
+          <label className="inline-flex items-center gap-1.5">
+            <span className="font-semibold text-slate-500">Sport</span>
+            <select
+              value={activeActivityType}
+              onChange={(e) =>
+                void handleUpdateActivityMeta({activityType: e.target.value as ActivityType})
+              }
+              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800"
+            >
+              {ACTIVITY_TYPES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {gearList.length > 0 && (
+            <label className="inline-flex items-center gap-1.5">
+              <span className="font-semibold text-slate-500">Gear</span>
+              <select
+                value={session.gearId ?? ''}
+                onChange={(e) =>
+                  void handleUpdateActivityMeta({gearId: e.target.value || undefined})
+                }
+                className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 font-semibold text-slate-800"
+              >
+                <option value="">None</option>
+                {gearList.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <div className="inline-flex items-center gap-1.5 flex-wrap">
+            <span className="font-semibold text-slate-500">Effort (RPE)</span>
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+              {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((lvl) => {
+                const selected = session.effortLevel === lvl;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() =>
+                      void handleUpdateActivityMeta({
+                        effortLevel: selected ? undefined : lvl,
+                      })
+                    }
+                    className={`w-6 h-6 rounded text-[11px] font-bold transition-colors ${
+                      selected
+                        ? lvl >= 8
+                          ? 'bg-rose-600 text-white'
+                          : lvl >= 5
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
         {/* Summary Stats Grid */}
-        <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
             <div className="text-[11px] font-semibold uppercase text-slate-500">Distance</div>
             <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
@@ -974,15 +1247,29 @@ export function TripSummaryView({
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <div className="text-[11px] font-semibold uppercase text-slate-500">Duration</div>
+            <div className="text-[11px] font-semibold uppercase text-slate-500">Moving Time</div>
             <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
-              {formatElapsedClock(session.totalDurationSec)}
+              {formatElapsedClock(movingSec)}
             </div>
+            {movingSec < session.totalDurationSec - 5 && (
+              <div className="text-[10px] font-mono text-slate-500">
+                Elapsed {formatElapsedClock(session.totalDurationSec)}
+              </div>
+            )}
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <div className="text-[11px] font-semibold uppercase text-slate-500">Avg Speed</div>
+            <div className="text-[11px] font-semibold uppercase text-slate-500">
+              {activityMeta.isPaceSport ? 'Avg Pace' : 'Avg Speed'}
+            </div>
             <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
-              {formatSpeed(session.averageSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
+              {activityMeta.isPaceSport
+                ? formatSpeedAsPace(session.averageSpeedMps, speedUnit)
+                : `${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+            </div>
+            <div className="text-[10px] font-mono text-slate-500">
+              {activityMeta.isPaceSport
+                ? `${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`
+                : formatSpeedAsPace(session.averageSpeedMps, speedUnit)}
             </div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
@@ -1005,6 +1292,40 @@ export function TripSummaryView({
               {session.elevationSource === 'unavailable' && session.elevationLossM === 0
                 ? 'Unavailable'
                 : `-${formatElevation(session.elevationLossM, speedUnit)}`}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500 flex items-center gap-1">
+              <Flame className="w-3 h-3 text-orange-500" />
+              Est. Cal
+            </div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {caloriesEst > 0 ? `${caloriesEst}` : '—'}
+            </div>
+            <div className="text-[10px] text-slate-500">kcal est.</div>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="text-[11px] font-semibold uppercase text-slate-500 flex items-center gap-1">
+              <Zap className="w-3 h-3 text-amber-500" />
+              {cyclingPower ? 'Est. Power' : gapSpeedMps ? 'GAP Pace' : 'Effort'}
+            </div>
+            <div className="mt-0.5 text-lg font-bold font-mono tabular-nums text-slate-900">
+              {cyclingPower
+                ? `${cyclingPower.avgWatts} W`
+                : gapSpeedMps
+                  ? formatSpeedAsPace(gapSpeedMps, speedUnit).replace(/ \/(mi|km)$/, '')
+                  : relativeEffort
+                    ? `${relativeEffort.score}`
+                    : '—'}
+            </div>
+            <div className="text-[10px] text-slate-500">
+              {cyclingPower
+                ? `Effort ${relativeEffort?.score ?? '—'} (${relativeEffort?.source.toUpperCase() ?? ''})`
+                : gapSpeedMps
+                  ? `Grade-adj · Eff ${relativeEffort?.score ?? '—'}`
+                  : relativeEffort
+                    ? `Rel. Effort (${relativeEffort.source.toUpperCase()})`
+                    : 'Relative load'}
             </div>
           </div>
         </div>
@@ -1197,6 +1518,452 @@ export function TripSummaryView({
           )}
         </div>
       </div>
+
+      {/* Splits, Best Efforts & Training Zones (Strava-style Analytics) */}
+      {(splits.length > 0 || bestEfforts.length > 0 || activeZones) && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <Zap className="w-4 h-4 text-orange-500" />
+                Performance Analysis
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Per-{speedUnit === 'mph' ? 'mile' : 'km'} splits, best efforts, and effort zones calculated locally from GPS{hrZones ? ' & heart rate' : ''}.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {analyticsTab === 'splits' && splits.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportSplitsCsv}
+                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+                >
+                  <Download className="w-3 h-3" />
+                  Splits CSV
+                </button>
+              )}
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsTab('splits')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                    analyticsTab === 'splits'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Splits ({splits.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsTab('efforts')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                    analyticsTab === 'efforts'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Best Efforts ({bestEfforts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsTab('zones')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                    analyticsTab === 'zones'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {zoneMode === 'hr' ? 'HR Zones' : 'Speed Zones'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsTab('climbs')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                    analyticsTab === 'climbs'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Climbs ({detectedClimbs.length})
+                </button>
+                {powerCurve && (
+                  <button
+                    type="button"
+                    onClick={() => setAnalyticsTab('power')}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                      analyticsTab === 'power'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Power Curve
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsTab('segments')}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                    analyticsTab === 'segments'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Segments
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {analyticsTab === 'splits' && (
+            splits.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">Not enough GPS distance yet to calculate splits.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">{speedUnit === 'mph' ? 'Mi' : 'Km'}</th>
+                      <th className="py-2 pr-3">{activityMeta.isPaceSport ? 'Pace' : 'Speed'}</th>
+                      <th className="py-2 pr-3 w-1/3">Relative</th>
+                      <th className="py-2 pr-3">Elev</th>
+                      {splits.some((r) => r.avgHrBpm != null) && (
+                        <th className="py-2 pr-3">HR</th>
+                      )}
+                      <th className="py-2 text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono tabular-nums text-slate-800">
+                    {(() => {
+                      const maxSpd = Math.max(...splits.map((s) => s.speedMps), 0.1);
+                      return splits.map((row) => {
+                        const pct = Math.max(8, Math.min(100, Math.round((row.speedMps / maxSpd) * 100)));
+                        return (
+                          <tr
+                            key={row.index}
+                            className={row.isFastest ? 'bg-amber-50/70' : ''}
+                          >
+                            <td className="py-2 pr-3 font-semibold text-slate-900 whitespace-nowrap">
+                              {row.isPartial ? `${row.index}*` : row.index}
+                              {row.isFastest && (
+                                <span
+                                  title="Fastest split"
+                                  className="ml-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-950 font-sans text-[10px] font-bold"
+                                >
+                                  <Trophy className="w-2.5 h-2.5" />
+                                  Fast
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 pr-3 whitespace-nowrap">
+                              {activityMeta.isPaceSport
+                                ? formatPace(row.secPerUnit, speedUnit)
+                                : `${formatSpeed(row.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                            </td>
+                            <td className="py-2 pr-3">
+                              <div className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    row.isFastest ? 'bg-orange-500' : 'bg-sky-500'
+                                  }`}
+                                  style={{width: `${pct}%`}}
+                                />
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3 whitespace-nowrap text-slate-600">
+                              {row.elevDeltaM >= 0 ? '+' : ''}
+                              {formatElevation(Math.abs(row.elevDeltaM), speedUnit).replace(/^/, row.elevDeltaM < 0 ? '-' : '')}
+                            </td>
+                            {splits.some((r) => r.avgHrBpm != null) && (
+                              <td className="py-2 pr-3 whitespace-nowrap text-rose-700">
+                                {row.avgHrBpm != null ? `${row.avgHrBpm}` : '—'}
+                              </td>
+                            )}
+                            <td className="py-2 text-right whitespace-nowrap text-slate-600">
+                              {formatCompactDuration(row.durationSec)}
+                            </td>
+                          </tr>
+                        );
+                      });
+                    })()}
+                  </tbody>
+                </table>
+                {splits.some((r) => r.isPartial) && (
+                  <p className="mt-1.5 text-[10px] text-slate-400">
+                    * Trailing partial {speedUnit === 'mph' ? 'mile' : 'kilometer'} split (excluded from fastest-split highlight when full splits exist).
+                  </p>
+                )}
+              </div>
+            )
+          )}
+
+          {analyticsTab === 'efforts' && (
+            bestEfforts.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">
+                Complete at least 1 km in a single trip to unlock best-effort estimates.
+              </p>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {bestEfforts.map((eff) => (
+                  <div
+                    key={eff.label}
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1"
+                  >
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                      <Timer className="w-3 h-3 text-orange-500" />
+                      Best {eff.label}
+                    </div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-slate-900">
+                      {formatCompactDuration(eff.durationSec)}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-600">
+                      {activityMeta.isPaceSport
+                        ? formatPace(eff.secPerUnit, speedUnit)
+                        : `${formatSpeed(eff.speedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {analyticsTab === 'zones' && (
+            !activeZones ? (
+              <p className="text-xs text-slate-500 py-3">
+                Record heart rate (Bluetooth sensor) or more moving GPS speed samples to see time-in-zone.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                <p className="text-[11px] text-slate-500">
+                  {zoneMode === 'hr'
+                    ? `Heart rate zones based on Max HR ${goals.maxHeartRateBpm} bpm (editable in Trips → Training Insights).`
+                    : 'Estimated effort zones derived from your moving GPS speed relative to peak trip speed (pair a Bluetooth HR monitor for true heart rate zones).'}
+                </p>
+                {activeZones.map((z) => (
+                  <div key={z.zone} className="grid grid-cols-12 items-center gap-2 text-xs">
+                    <div className="col-span-3 sm:col-span-2 font-semibold text-slate-800">
+                      <span className="font-mono">{z.zone}</span>{' '}
+                      <span className="text-slate-500 font-normal hidden sm:inline">{z.label}</span>
+                    </div>
+                    <div className="col-span-6 sm:col-span-7 h-3 rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${z.colorClass}`}
+                        style={{width: `${z.percent}%`}}
+                      />
+                    </div>
+                    <div className="col-span-3 text-right font-mono tabular-nums text-slate-700">
+                      {z.percent}% · {formatCompactDuration(z.seconds)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+          {analyticsTab === 'climbs' && (
+            detectedClimbs.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">
+                No sustained climbs detected on this trip (minimum 250 m length, 18 m gain, and 2.8% average grade).
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {detectedClimbs.map((c) => (
+                  <div
+                    key={c.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded font-bold text-[10px] uppercase ${
+                          c.category === 'HC' || c.category === 'Cat 1'
+                            ? 'bg-rose-600 text-white'
+                            : c.category === 'Cat 2' || c.category === 'Cat 3'
+                              ? 'bg-orange-500 text-white'
+                              : c.category === 'Cat 4'
+                                ? 'bg-amber-400 text-amber-950'
+                                : 'bg-slate-200 text-slate-800'
+                        }`}
+                      >
+                        {c.category}
+                      </span>
+                      <span className="font-mono font-bold text-slate-900">
+                        +{formatElevation(c.elevGainM, speedUnit)} in {formatDistance(c.distanceM, speedUnit)}{' '}
+                        {distanceUnitLabel(speedUnit)}
+                      </span>
+                      <span className="font-mono text-slate-600">
+                        Avg {c.avgGradePct}% · Max {c.maxGradePct}% · {formatCompactDuration(c.durationSec)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSaveSegment(
+                          `${session.title} Climb (${c.category})`,
+                          c.startIdx,
+                          c.endIdx
+                        )
+                      }
+                      className="min-h-[30px] px-2.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
+                    >
+                      Save as Segment
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {analyticsTab === 'power' && powerCurve && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>
+                  Physics-estimated peak power ({totalMassKg} kg rider + bike; edit in Trips → Training Log → Edit goals &amp; max HR).
+                </span>
+                {powerCurve.estFtpWatts && (
+                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 font-mono font-bold">
+                    Est. FTP ~{powerCurve.estFtpWatts} W
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                {(() => {
+                  const maxW = Math.max(...powerCurve.curve.map((p) => p.watts), 1);
+                  return powerCurve.curve.map((pt) => (
+                    <div
+                      key={pt.label}
+                      className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5"
+                    >
+                      <div className="text-[11px] font-bold uppercase text-slate-500">
+                        Peak {pt.label}
+                      </div>
+                      <div className="text-xl font-bold font-mono tabular-nums text-slate-900">
+                        {pt.watts} <span className="text-xs font-sans text-slate-500">W</span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-amber-500"
+                          style={{width: `${Math.max(12, Math.round((pt.watts / maxW) * 100))}%`}}
+                        />
+                      </div>
+                    </div>
+                  ));
+                })()}
+              </div>
+            </div>
+          )}
+
+          {analyticsTab === 'segments' && (
+            <div className="space-y-3 text-xs">
+              <p className="text-slate-600">
+                Create a private <strong>Personal Segment</strong> from any part of this route. Weekend Pulse automatically matches every saved trip that crosses the start→finish corridor and ranks your PRs locally.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={segName}
+                  onChange={(e) => setSegName(e.target.value)}
+                  placeholder="Segment name (e.g., Park Hill Sprint)"
+                  className="sm:col-span-5 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                />
+                <label className="sm:col-span-2 flex flex-col justify-center text-[10px] text-slate-600 font-semibold">
+                  <span>Start {segStartPct}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={90}
+                    value={segStartPct}
+                    onChange={(e) => setSegStartPct(Math.min(segEndPct - 5, Number(e.target.value)))}
+                  />
+                </label>
+                <label className="sm:col-span-2 flex flex-col justify-center text-[10px] text-slate-600 font-semibold">
+                  <span>End {segEndPct}%</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    value={segEndPct}
+                    onChange={(e) => setSegEndPct(Math.max(segStartPct + 5, Number(e.target.value)))}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleSaveSegment()}
+                  className="sm:col-span-3 min-h-[36px] px-3 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800"
+                >
+                  Save Segment
+                </button>
+              </div>
+              {savedSegments.length > 0 && (
+                <div className="text-[11px] text-slate-500">
+                  {savedSegments.length} personal segment{savedSegments.length === 1 ? '' : 's'} saved. Open <strong>Trips → Training Log → Segments</strong> to compare all efforts and PR deltas.
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Matched Trips (Strava-style repeat route comparison) */}
+      {matchedTrips.length >= 2 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Trophy className="w-4 h-4 text-amber-500" />
+              Matched Activities ({matchedTrips.length})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Same sport, similar start location and distance across your saved trips.
+            </p>
+          </div>
+          <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden text-xs">
+            {matchedTrips.slice(0, 8).map((m) => {
+              const isCurrent = m.session.id === session.id;
+              return (
+                <button
+                  key={m.session.id}
+                  type="button"
+                  disabled={!onSelectSession || isCurrent}
+                  onClick={() => onSelectSession?.(m.session.id)}
+                  className={`w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left transition-colors ${
+                    isCurrent ? 'bg-amber-50/70' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`font-mono font-bold w-6 shrink-0 ${
+                        m.isPr ? 'text-amber-600' : 'text-slate-500'
+                      }`}
+                    >
+                      {m.isPr ? 'PR' : `#${m.rank}`}
+                    </span>
+                    <span className="font-semibold text-slate-900 truncate">
+                      {m.session.title}
+                      {isCurrent ? ' (this trip)' : ''}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                      {new Date(m.session.startTime).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                    <span className="text-slate-500">
+                      {formatDistance(m.session.totalDistanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
+                    </span>
+                    <span className="font-bold text-slate-900">
+                      {formatCompactDuration(m.session.totalDurationSec)}
+                    </span>
+                    {!m.isPr && (
+                      <span className="text-[10px] text-rose-600">
+                        +{formatCompactDuration(m.deltaFromPrSec)}
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Session Photos & Videos */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">

@@ -7,6 +7,8 @@ export type TrackingStatus =
 
 export type SpeedUnit = 'mph' | 'kmh';
 
+export type ActivityType = 'ride' | 'run' | 'walk' | 'hike' | 'ebike' | 'other';
+
 export type ElevationSource =
   | 'gps-altitude'
   | 'barometer'
@@ -48,7 +50,41 @@ export interface TrackingSession {
   youtubeVideoId?: string;
   youtubeTitle?: string;
   notes?: string;
+  activityType?: ActivityType;
+  gearId?: string;
+  effortLevel?: number; // 1–10 perceived effort (RPE)
+  caloriesEst?: number;
+  movingDurationSec?: number;
   schemaVersion: 3;
+}
+
+export interface GearItem {
+  id: string;
+  name: string;
+  kind: 'bike' | 'shoes' | 'other';
+  brandModel?: string;
+  initialDistanceM?: number;
+  maxDistanceM?: number; // optional service/replacement alert threshold
+  retired?: boolean;
+  createdAt: number;
+}
+
+export interface TrainingGoals {
+  weeklyDistanceKm: number;
+  weeklyActivities: number;
+  weeklyHours: number;
+  maxHeartRateBpm: number;
+  riderWeightKg?: number;
+  bikeWeightKg?: number;
+}
+
+export interface PrivacyZoneConfig {
+  id: string;
+  label: string;
+  latitude: number;
+  longitude: number;
+  radiusM: number;
+  enabled: boolean;
 }
 
 export interface GpsPointRecord {
@@ -204,3 +240,19 @@ export interface LiveTrackingSnapshot {
   backgroundGapWarning: string | null;
   errorMessage: string | null;
 }
+
+export interface LocalSegment {
+  id: string;
+  name: string;
+  createdAt: number;
+  sourceSessionId: string;
+  activityType: ActivityType;
+  startLat: number;
+  startLng: number;
+  endLat: number;
+  endLng: number;
+  distanceM: number;
+  elevationGainM: number;
+  radiusM: number; // matching corridor tolerance (default 80m)
+}
+

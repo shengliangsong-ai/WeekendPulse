@@ -10,11 +10,15 @@ import {
   Heart,
   Layers,
   Mountain,
+  Navigation,
+  Plus,
   RefreshCw,
+  Shield,
   Smartphone,
   Trash2,
 } from 'lucide-react';
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {copyTextToClipboard} from '../services/clipboard';
 import {
   runElevationDiagnostic,
   type ElevationDiagnosticReport,
@@ -32,10 +36,15 @@ import {
   reloadToLatestVersion,
 } from '../services/pwaUpdate';
 import {trackingSessionController} from '../services/sessionManager';
+import {
+  loadPrivacyZones,
+  savePrivacyZones,
+} from '../services/stravaAnalytics';
 import {exportSessionsToZipArchive} from '../services/syncArchiveService';
 import {isWebBluetoothSupported} from '../services/wearableBluetooth';
 import type {
   MapAssetRecord,
+  PrivacyZoneConfig,
   StorageQuotaInfo,
   UserPreferences,
 } from '../types/tracking';
@@ -72,6 +81,14 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [copiedClone, setCopiedClone] = useState(false);
+  const [privacyZones, setPrivacyZones] = useState<PrivacyZoneConfig[]>(() =>
+    loadPrivacyZones()
+  );
+  const [pzLabel, setPzLabel] = useState('Home');
+  const [pzLat, setPzLat] = useState('');
+  const [pzLng, setPzLng] = useState('');
+  const [pzRadius, setPzRadius] = useState(500);
+  const [pzLocating, setPzLocating] = useState(false);
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
@@ -241,6 +258,71 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     } finally {
       setCheckingUpdate(false);
     }
+  };
+
+  const handleUseCurrentLocationForZone = () => {
+    if (!navigator.geolocation) {
+      setNotice('Geolocation is not supported in this browser.');
+      return;
+    }
+    setPzLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setPzLat(pos.coords.latitude.toFixed(5));
+        setPzLng(pos.coords.longitude.toFixed(5));
+        setPzLocating(false);
+      },
+      () => {
+        setNotice('Could not read current location. Enter coordinates manually.');
+        setPzLocating(false);
+      },
+      {enableHighAccuracy: true, timeout: 10000}
+    );
+  };
+
+  const handleAddPrivacyZone = () => {
+    const lat = Number(pzLat);
+    const lng = Number(pzLng);
+    if (
+      !pzLabel.trim() ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      Math.abs(lat) > 90 ||
+      Math.abs(lng) > 180
+    ) {
+      setNotice('Enter a label and valid latitude (-90..90) and longitude (-180..180).');
+      return;
+    }
+    const next: PrivacyZoneConfig[] = [
+      ...privacyZones,
+      {
+        id: `pz-${Date.now()}`,
+        label: pzLabel.trim().slice(0, 40),
+        latitude: lat,
+        longitude: lng,
+        radiusM: pzRadius,
+        enabled: true,
+      },
+    ];
+    setPrivacyZones(next);
+    savePrivacyZones(next);
+    setPzLabel('');
+    setPzLat('');
+    setPzLng('');
+    setNotice('Privacy zone saved. Start/end points inside it will be trimmed from GPX & TCX exports.');
+    window.setTimeout(() => setNotice(null), 4000);
+  };
+
+  const handleTogglePrivacyZone = (id: string) => {
+    const next = privacyZones.map((z) => (z.id === id ? {...z, enabled: !z.enabled} : z));
+    setPrivacyZones(next);
+    savePrivacyZones(next);
+  };
+
+  const handleDeletePrivacyZone = (id: string) => {
+    const next = privacyZones.filter((z) => z.id !== id);
+    setPrivacyZones(next);
+    savePrivacyZones(next);
   };
 
   return (
@@ -456,6 +538,116 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
                   onClick={() => void handleDeleteMapAsset(a.id)}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                   aria-label="Delete map pack"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Privacy Zones (Start/End Trim for Exports) */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Shield className="w-4 h-4 text-sky-600" />
+              Privacy Zones (Export Trim)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Hide your home or office from exported GPX/TCX files. Full tracks remain intact on this device.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={pzLocating}
+            onClick={handleUseCurrentLocationForZone}
+            className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            <Navigation className="w-3.5 h-3.5 text-sky-600" />
+            {pzLocating ? 'Locating...' : 'Use Current Location'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs">
+          <input
+            type="text"
+            value={pzLabel}
+            onChange={(e) => setPzLabel(e.target.value)}
+            maxLength={40}
+            placeholder="Label (e.g., Home)"
+            className="sm:col-span-3 min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-slate-900"
+          />
+          <input
+            type="number"
+            step="any"
+            value={pzLat}
+            onChange={(e) => setPzLat(e.target.value)}
+            placeholder="Latitude (e.g., 37.7749)"
+            className="sm:col-span-3 min-h-[38px] rounded-lg border border-slate-300 px-2.5 font-mono text-slate-900"
+          />
+          <input
+            type="number"
+            step="any"
+            value={pzLng}
+            onChange={(e) => setPzLng(e.target.value)}
+            placeholder="Longitude (e.g., -122.4194)"
+            className="sm:col-span-3 min-h-[38px] rounded-lg border border-slate-300 px-2.5 font-mono text-slate-900"
+          />
+          <select
+            aria-label="Privacy zone radius"
+            value={pzRadius}
+            onChange={(e) => setPzRadius(Number(e.target.value))}
+            className="sm:col-span-2 min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-slate-900"
+          >
+            <option value={200}>200 m</option>
+            <option value={500}>500 m</option>
+            <option value={1000}>1 km</option>
+            <option value={2000}>2 km</option>
+          </select>
+          <button
+            type="button"
+            onClick={handleAddPrivacyZone}
+            className="sm:col-span-1 min-h-[38px] px-2.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 inline-flex items-center justify-center gap-1"
+            aria-label="Add privacy zone"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="sm:hidden">Add Zone</span>
+          </button>
+        </div>
+
+        {privacyZones.length === 0 ? (
+          <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-xl p-3">
+            No privacy zones configured. When you add a circle, start and end GPS points inside it are trimmed from exported GPX and Strava TCX files.
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl">
+            {privacyZones.map((z) => (
+              <div
+                key={z.id}
+                className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <label className="flex items-center gap-2.5 cursor-pointer min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={z.enabled}
+                    onChange={() => handleTogglePrivacyZone(z.id)}
+                  />
+                  <div className="min-w-0">
+                    <div className={`font-semibold ${z.enabled ? 'text-slate-900' : 'text-slate-400 line-through'}`}>
+                      {z.label} · {z.radiusM >= 1000 ? `${z.radiusM / 1000} km` : `${z.radiusM} m`}
+                    </div>
+                    <div className="text-slate-500 font-mono text-[11px]">
+                      {z.latitude.toFixed(5)}, {z.longitude.toFixed(5)}
+                    </div>
+                  </div>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleDeletePrivacyZone(z.id)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                  aria-label={`Delete privacy zone ${z.label}`}
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -724,23 +916,25 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
           <div className="text-xs text-slate-600 min-w-0">
             <span className="font-semibold text-slate-900">Source Code:</span>{' '}
             <a
-              href="https://github.com/Shengliang/BayPeloton"
+              href="https://github.com/shengliangsong-ai/WeekendPulse"
               target="_blank"
               rel="noopener noreferrer"
               className="text-amber-700 hover:underline font-mono break-all"
             >
-              github.com/Shengliang/BayPeloton
+              github.com/shengliangsong-ai/WeekendPulse
             </a>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(
-                  'git clone https://github.com/Shengliang/BayPeloton.git'
+              onClick={async () => {
+                const ok = await copyTextToClipboard(
+                  'git clone https://github.com/shengliangsong-ai/WeekendPulse.git'
                 );
-                setCopiedClone(true);
-                window.setTimeout(() => setCopiedClone(false), 2000);
+                if (ok) {
+                  setCopiedClone(true);
+                  window.setTimeout(() => setCopiedClone(false), 2000);
+                }
               }}
               className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
@@ -748,7 +942,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
               {copiedClone ? 'Copied clone cmd' : 'Copy git clone'}
             </button>
             <a
-              href="https://github.com/Shengliang/BayPeloton"
+              href="https://github.com/shengliangsong-ai/WeekendPulse"
               target="_blank"
               rel="noopener noreferrer"
               className="min-h-[36px] px-3 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"

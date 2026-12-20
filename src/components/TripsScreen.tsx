@@ -2,20 +2,24 @@ import {
   CheckSquare,
   Copy,
   Download,
+  FileSpreadsheet,
   FileUp,
   Film,
   LayoutTemplate,
   MapPin,
   Package,
+  Plus,
   QrCode,
   Search,
   Send,
   Square,
   Trash2,
+  Trophy,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {copyTextToClipboard} from '../services/clipboard';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -29,10 +33,22 @@ import {
   exportSessionsToZipArchive,
   importGpxFileToTrackingSession,
   importSessionsFromZipArchive,
+  importTcxFileToTrackingSession,
   receiveSessionsFromTransferRelay,
   sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
-import type {SpeedUnit, SyncJobRecord, TrackingSession} from '../types/tracking';
+import {
+  ACTIVITY_TYPES,
+  buildTripsCsv,
+  computeAllTimeRecords,
+  downloadTextFile,
+  formatSpeedAsPace,
+  getActivityMeta,
+  inferActivityType,
+  loadGearList,
+} from '../services/stravaAnalytics';
+import type {ActivityType, SpeedUnit, SyncJobRecord, TrackingSession} from '../types/tracking';
+import {TrainingInsightsPanel} from './TrainingInsightsPanel';
 import {TripSummaryView} from './TripSummaryView';
 
 interface TripsScreenProps {
@@ -60,6 +76,7 @@ export function TripsScreen({
   const [syncJobs, setSyncJobs] = useState<SyncJobRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [activityFilter, setActivityFilter] = useState<'all' | ActivityType>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'distance' | 'duration' | 'elevation'>('newest');
   const [savedVideoIds, setSavedVideoIds] = useState<Set<string>>(new Set());
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
@@ -70,6 +87,17 @@ export function TripsScreen({
   const [transferProgress, setTransferProgress] = useState<number | null>(null);
   const [includeVideosInTransfer, setIncludeVideosInTransfer] = useState(true);
   const [confirmClearSentVideos, setConfirmClearSentVideos] = useState(false);
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [manualTitle, setManualTitle] = useState('');
+  const [manualSport, setManualSport] = useState<ActivityType>('run');
+  const [manualDate, setManualDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [manualDistance, setManualDistance] = useState('');
+  const [manualMinutes, setManualMinutes] = useState('30');
+  const [manualElev, setManualElev] = useState('');
+  const [manualGearId, setManualGearId] = useState('');
+  const [manualRpe, setManualRpe] = useState('');
+  const [manualNotes, setManualNotes] = useState('');
+  const gearList = useMemo(() => loadGearList(), [showManualForm]); // eslint-disable-line react-hooks/exhaustive-deps
   const [initialSectionFocus, setInitialSectionFocus] = useState<'video' | 'showcase' | null>(
     initialTripFocus
   );
@@ -225,13 +253,18 @@ export function TripsScreen({
     setBusyZip(true);
     setSyncError(null);
     try {
-      const res = await importGpxFileToTrackingSession(file);
+      const isTcx = file.name.toLowerCase().endsWith('.tcx');
+      const res = isTcx
+        ? await importTcxFileToTrackingSession(file)
+        : await importGpxFileToTrackingSession(file);
       await loadTrips();
       onSelectSession(res.session.id);
-      setSyncNotice(`Imported "${res.session.title}" (${res.pointsCount} GPS points).`);
+      setSyncNotice(
+        `Imported "${res.session.title}" (${res.pointsCount} GPS points${isTcx ? ' · TCX' : ''}).`
+      );
       window.setTimeout(() => setSyncNotice(null), 5000);
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'GPX import failed.');
+      setSyncError(err instanceof Error ? err.message : 'Track import failed.');
     } finally {
       setBusyZip(false);
     }
@@ -337,12 +370,70 @@ export function TripsScreen({
     await loadTrips();
   };
 
+  const allTimeRecords = useMemo(() => computeAllTimeRecords(sessions), [sessions]);
+
+  const handleSaveManualActivity = async () => {
+    const mins = Math.max(1, Number(manualMinutes) || 0);
+    const distVal = Math.max(0, Number(manualDistance) || 0);
+    const elevVal = Math.max(0, Number(manualElev) || 0);
+    const distM = speedUnit === 'mph' ? distVal * 1609.344 : distVal * 1000;
+    const elevM = speedUnit === 'mph' ? elevVal / 3.28084 : elevVal;
+    const durationSec = Math.round(mins * 60);
+    const parsedDate = Date.parse(`${manualDate}T09:00:00`);
+    const startTime = Number.isFinite(parsedDate) ? parsedDate : Date.now();
+    const id = `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const meta = getActivityMeta(manualSport);
+    const rpe = Number(manualRpe);
+
+    const session: TrackingSession = {
+      id,
+      title: manualTitle.trim() || `${meta.label} — ${new Date(startTime).toLocaleDateString()}`,
+      activityType: manualSport,
+      status: 'COMPLETED',
+      startTime,
+      endTime: startTime + durationSec * 1000,
+      pausedTotalMs: 0,
+      lastUpdated: Date.now(),
+      totalDurationSec: durationSec,
+      movingDurationSec: durationSec,
+      totalDistanceM: Number(distM.toFixed(1)),
+      averageSpeedMps: distM > 0 ? Number((distM / durationSec).toFixed(2)) : 0,
+      maximumSpeedMps: distM > 0 ? Number(((distM / durationSec) * 1.15).toFixed(2)) : 0,
+      elevationGainM: Number(elevM.toFixed(1)),
+      elevationLossM: 0,
+      currentElevationM: null,
+      elevationSource: 'unavailable',
+      startCoordinates: null,
+      endCoordinates: null,
+      ...(manualGearId ? {gearId: manualGearId} : {}),
+      ...(Number.isFinite(rpe) && rpe >= 1 && rpe <= 10 ? {effortLevel: Math.round(rpe)} : {}),
+      ...(manualNotes.trim() ? {notes: manualNotes.trim()} : {}),
+      schemaVersion: 3,
+    };
+
+    await idbCache.saveTrackingSession(session);
+    await loadTrips();
+    setShowManualForm(false);
+    setManualTitle('');
+    setManualDistance('');
+    setManualElev('');
+    setManualNotes('');
+    setManualRpe('');
+    setSyncNotice(`Logged "${session.title}" (included in Goals, Training Load & CSV exports).`);
+    window.setTimeout(() => setSyncNotice(null), 4000);
+  };
+
   if (selectedSessionId) {
     return (
       <TripSummaryView
         sessionId={selectedSessionId}
         speedUnit={speedUnit}
         initialFocus={initialSectionFocus}
+        allSessions={sessions}
+        onSelectSession={(id) => {
+          setInitialSectionFocus(null);
+          onSelectSession(id);
+        }}
         onBack={() => {
           setInitialSectionFocus(null);
           onSelectSession(null);
@@ -359,6 +450,9 @@ export function TripsScreen({
   const q = searchQuery.trim().toLowerCase();
   const filtered = sessions
     .filter((s) => {
+      if (activityFilter !== 'all' && inferActivityType(s) !== activityFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -373,6 +467,14 @@ export function TripsScreen({
       if (sortBy === 'elevation') return b.elevationGainM - a.elevationGainM;
       return b.startTime - a.startTime;
     });
+
+  const handleExportTripsCsv = () => {
+    if (filtered.length === 0) return;
+    const csv = buildTripsCsv(filtered, speedUnit);
+    downloadTextFile('weekend-pulse-trips.csv', csv, 'text/csv;charset=utf-8');
+    setSyncNotice(`Exported ${filtered.length} trip(s) to CSV.`);
+    window.setTimeout(() => setSyncNotice(null), 3500);
+  };
 
   const totals = sessions.reduce(
     (acc, s) => {
@@ -460,20 +562,152 @@ export function TripsScreen({
               className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
             >
               <FileUp className="w-3.5 h-3.5 text-sky-600" />
-              Import GPX
+              Import GPX / TCX
             </button>
             <input
               ref={importGpxRef}
               type="file"
-              accept=".gpx,application/gpx+xml"
+              accept=".gpx,.tcx,application/gpx+xml,application/vnd.garmin.tcx+xml,application/xml,text/xml"
               className="hidden"
               onChange={(e) => {
                 void handleImportGpx(e.target.files);
                 e.currentTarget.value = '';
               }}
             />
+
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={handleExportTripsCsv}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 disabled:opacity-45 inline-flex items-center gap-1.5"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-orange-600" />
+              Export CSV
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowManualForm((v) => !v)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-900 text-xs font-semibold hover:bg-emerald-100 inline-flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5 text-emerald-700" />
+              Log Activity
+            </button>
           </div>
         </div>
+
+        {/* Manual Activity Entry (Indoor / No-GPS Workouts) */}
+        {showManualForm && (
+          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-slate-900">
+                Log Manual Activity (Treadmill, Trainer, Gym, or Forgotten Trip)
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowManualForm(false)}
+                className="text-slate-500 hover:text-slate-900 font-semibold"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <input
+                type="text"
+                maxLength={80}
+                value={manualTitle}
+                onChange={(e) => setManualTitle(e.target.value)}
+                placeholder="Title (e.g., Treadmill Tempo)"
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+              />
+              <select
+                aria-label="Activity sport"
+                value={manualSport}
+                onChange={(e) => setManualSport(e.target.value as ActivityType)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+              >
+                {ACTIVITY_TYPES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="date"
+                aria-label="Activity date"
+                value={manualDate}
+                onChange={(e) => setManualDate(e.target.value)}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+              />
+              <input
+                type="number"
+                min={1}
+                value={manualMinutes}
+                onChange={(e) => setManualMinutes(e.target.value)}
+                placeholder="Duration (min)"
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+              />
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={manualDistance}
+                onChange={(e) => setManualDistance(e.target.value)}
+                placeholder={`Distance (${distanceUnitLabel(speedUnit)}, opt.)`}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+              />
+              <input
+                type="number"
+                min={0}
+                value={manualElev}
+                onChange={(e) => setManualElev(e.target.value)}
+                placeholder={`Elev gain (${speedUnit === 'mph' ? 'ft' : 'm'}, opt.)`}
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+              />
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={manualRpe}
+                onChange={(e) => setManualRpe(e.target.value)}
+                placeholder="Effort RPE 1–10 (opt.)"
+                className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
+              />
+              {gearList.length > 0 && (
+                <select
+                  aria-label="Gear used"
+                  value={manualGearId}
+                  onChange={(e) => setManualGearId(e.target.value)}
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+                >
+                  <option value="">No Gear</option>
+                  {gearList.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                maxLength={240}
+                value={manualNotes}
+                onChange={(e) => setManualNotes(e.target.value)}
+                placeholder="Optional workout notes..."
+                className="flex-1 min-w-[200px] min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-900"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSaveManualActivity()}
+                className="min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+              >
+                Save Activity
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Receive from Phone Transfer Code Box */}
         {showReceiveBox && (
@@ -523,10 +757,12 @@ export function TripsScreen({
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(relayResult.shareUrl);
-                    setCopiedCode(true);
-                    window.setTimeout(() => setCopiedCode(false), 2000);
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(relayResult.shareUrl);
+                    if (ok) {
+                      setCopiedCode(true);
+                      window.setTimeout(() => setCopiedCode(false), 2000);
+                    }
                   }}
                   className="min-h-[34px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
                 >
@@ -683,7 +919,52 @@ export function TripsScreen({
             </button>
           )}
         </div>
+
+        {sessions.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActivityFilter('all')}
+              className={`min-h-[30px] px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                activityFilter === 'all'
+                  ? 'border-slate-900 bg-slate-900 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              All ({sessions.length})
+            </button>
+            {ACTIVITY_TYPES.map((t) => {
+              const count = sessions.filter((s) => inferActivityType(s) === t.id).length;
+              if (count === 0 && activityFilter !== t.id) return null;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActivityFilter(t.id)}
+                  className={`min-h-[30px] px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                    activityFilter === t.id
+                      ? 'border-orange-500 bg-orange-500 text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {t.shortLabel} ({count})
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
+
+      {sessions.length > 0 && (
+        <TrainingInsightsPanel
+          sessions={sessions}
+          speedUnit={speedUnit}
+          onSelectSession={(id) => {
+            setInitialSectionFocus(null);
+            onSelectSession(id);
+          }}
+        />
+      )}
 
       {syncNotice && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950">
@@ -747,38 +1028,64 @@ export function TripsScreen({
                     }}
                     className="flex-1 text-left min-w-0"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <h2 className="text-base font-bold text-slate-900 truncate">
-                          {s.title}
-                        </h2>
-                        {savedVideoIds.has(s.id) && (
-                          <span className="shrink-0 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
-                            Saved Video
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-xs font-mono text-slate-500">
-                        {new Date(s.startTime).toLocaleDateString()} · {s.status}
-                      </span>
-                    </div>
+                    {(() => {
+                      const sType = inferActivityType(s);
+                      const sMeta = getActivityMeta(sType);
+                      const isPr = allTimeRecords.recordSessionIds.has(s.id);
+                      return (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
+                                {sMeta.shortLabel}
+                              </span>
+                              <h2 className="text-base font-bold text-slate-900 truncate">
+                                {s.title}
+                              </h2>
+                              {isPr && (
+                                <span
+                                  title="Holds an all-time personal record"
+                                  className="shrink-0 inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded"
+                                >
+                                  <Trophy className="w-2.5 h-2.5 text-amber-600" />
+                                  PR
+                                </span>
+                              )}
+                              {savedVideoIds.has(s.id) && (
+                                <span className="shrink-0 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                  Saved Video
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-xs font-mono text-slate-500">
+                              {new Date(s.startTime).toLocaleDateString()} · {s.status}
+                            </span>
+                          </div>
 
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-slate-700">
-                      <span>
-                        {formatDistance(s.totalDistanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
-                      </span>
-                      <span>{formatElapsedClock(s.totalDurationSec)}</span>
-                      <span>
-                        Avg {formatSpeed(s.averageSpeedMps, speedUnit)} {speedUnitLabel(speedUnit)}
-                      </span>
-                      {s.startCoordinates && (
-                        <span className="inline-flex items-center gap-1 text-slate-500">
-                          <MapPin className="w-3 h-3" />
-                          {s.startAddress ||
-                            `${s.startCoordinates.latitude.toFixed(3)}, ${s.startCoordinates.longitude.toFixed(3)}`}
-                        </span>
-                      )}
-                    </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-slate-700">
+                            <span>
+                              {formatDistance(s.totalDistanceM, speedUnit)} {distanceUnitLabel(speedUnit)}
+                            </span>
+                            <span>{formatElapsedClock(s.totalDurationSec)}</span>
+                            <span>
+                              {sMeta.isPaceSport
+                                ? `Pace ${formatSpeedAsPace(s.averageSpeedMps, speedUnit)}`
+                                : `Avg ${formatSpeed(s.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`}
+                            </span>
+                            {s.elevationGainM > 0 && (
+                              <span>+{formatElevation(s.elevationGainM, speedUnit)}</span>
+                            )}
+                            {s.startCoordinates && (
+                              <span className="inline-flex items-center gap-1 text-slate-500">
+                                <MapPin className="w-3 h-3" />
+                                {s.startAddress ||
+                                  `${s.startCoordinates.latitude.toFixed(3)}, ${s.startCoordinates.longitude.toFixed(3)}`}
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
                   </button>
 
                   <div className="shrink-0 flex items-center gap-1.5">

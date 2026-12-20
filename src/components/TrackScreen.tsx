@@ -23,6 +23,8 @@ import {
   Trash2,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
   X,
   ZoomIn,
   ZoomOut,
@@ -47,7 +49,14 @@ import {
   generateDefaultTripTitle,
   trackingSessionController,
 } from '../services/sessionManager';
+import {
+  ACTIVITY_TYPES,
+  formatSpeedAsPace,
+  getActivityMeta,
+  loadGearList,
+} from '../services/stravaAnalytics';
 import type {
+  ActivityType,
   LiveTrackingSnapshot,
   MediaRecord,
   SpeedUnit,
@@ -72,6 +81,25 @@ export function TrackScreen({
   const [optionalTitle, setOptionalTitle] = useState('');
   const [showTitleInput, setShowTitleInput] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [selectedSport, setSelectedSport] = useState<ActivityType>(() => {
+    try {
+      const saved = window.localStorage.getItem('weekend_pulse_default_sport_v1');
+      if (saved && ACTIVITY_TYPES.some((t) => t.id === saved)) return saved as ActivityType;
+    } catch {
+      // ignore
+    }
+    return 'ride';
+  });
+  const [selectedGearId, setSelectedGearId] = useState('');
+  const gearList = loadGearList();
+  const [voiceCuesEnabled, setVoiceCuesEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('weekend_pulse_voice_cues_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const lastSpokenSplitRef = useRef(0);
 
   // Camera & Video state
   const [cameraOpen, setCameraOpen] = useState(false);
@@ -121,6 +149,52 @@ export function TrackScreen({
       setSessionMedia(records);
     });
   }, [activeSession?.id, snapshot.pointsCount]);
+
+  // Reset spoken split counter on new/stopped session and announce every completed mile/km
+  useEffect(() => {
+    if (!isRecording || !activeSession) {
+      if (snapshot.status === 'IDLE' || snapshot.status === 'COMPLETED') {
+        lastSpokenSplitRef.current = 0;
+      }
+      return;
+    }
+    if (!voiceCuesEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+    const unitMeters = speedUnit === 'mph' ? 1609.344 : 1000;
+    const completedSplits = Math.floor(snapshot.totalDistanceM / unitMeters);
+    if (completedSplits > lastSpokenSplitRef.current && completedSplits > 0) {
+      lastSpokenSplitRef.current = completedSplits;
+      const meta = getActivityMeta(activeSession.activityType ?? selectedSport);
+      const unitWord = speedUnit === 'mph' ? (completedSplits === 1 ? 'mile' : 'miles') : 'kilometers';
+      const paceOrSpeed = meta.isPaceSport
+        ? `average pace ${formatSpeedAsPace(snapshot.averageSpeedMps, speedUnit)
+            .replace(':', ' minutes ')
+            .replace('/mi', 'seconds per mile')
+            .replace('/km', 'seconds per kilometer')}`
+        : `average speed ${formatSpeed(snapshot.averageSpeedMps, speedUnit)} ${
+            speedUnit === 'mph' ? 'miles per hour' : 'kilometers per hour'
+          }`;
+      const utter = new SpeechSynthesisUtterance(
+        `${completedSplits} ${unitWord} completed. Time ${formatElapsedClock(
+          snapshot.elapsedSec
+        )}. ${paceOrSpeed}.`
+      );
+      utter.rate = 1.02;
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
+    }
+  }, [
+    isRecording,
+    activeSession,
+    voiceCuesEnabled,
+    snapshot.status,
+    snapshot.totalDistanceM,
+    snapshot.elapsedSec,
+    snapshot.averageSpeedMps,
+    speedUnit,
+    selectedSport,
+  ]);
 
   // Incrementally manage Object URLs for sessionMedia without recreating unchanged URLs
   useEffect(() => {
@@ -222,7 +296,10 @@ export function TrackScreen({
     setActionBusy(true);
     try {
       if (snapshot.status === 'IDLE' || snapshot.status === 'COMPLETED' || snapshot.status === 'INTERRUPTED') {
-        await trackingSessionController.startNewSession(optionalTitle.trim() || undefined);
+        await trackingSessionController.startNewSession(optionalTitle.trim() || undefined, {
+          activityType: selectedSport,
+          gearId: selectedGearId || undefined,
+        });
         setOptionalTitle('');
         setShowTitleInput(false);
       } else if (isRecording) {
@@ -667,6 +744,49 @@ export function TrackScreen({
 
         {/* Prominent Contextual Action Area */}
         <div className="max-w-md mx-auto flex flex-col gap-3">
+          {!hasActiveOrPaused && (
+            <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
+              <div className="inline-flex flex-wrap items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1">
+                {ACTIVITY_TYPES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedSport(t.id);
+                      try {
+                        window.localStorage.setItem('weekend_pulse_default_sport_v1', t.id);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className={`min-h-[30px] px-2.5 rounded-lg font-semibold transition-colors ${
+                      selectedSport === t.id
+                        ? 'bg-slate-900 text-white shadow-sm'
+                        : 'text-slate-600 hover:bg-white'
+                    }`}
+                  >
+                    {t.shortLabel}
+                  </button>
+                ))}
+              </div>
+              {gearList.length > 0 && (
+                <select
+                  aria-label="Select gear"
+                  value={selectedGearId}
+                  onChange={(e) => setSelectedGearId(e.target.value)}
+                  className="min-h-[38px] rounded-xl border border-slate-200 bg-slate-50 px-2.5 font-semibold text-slate-800"
+                >
+                  <option value="">No Gear</option>
+                  {gearList.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
           <button
             type="button"
             disabled={actionBusy}
@@ -707,18 +827,46 @@ export function TrackScreen({
             </button>
           )}
 
-          {/* Visible Recording Status Indicator */}
-          <div className="flex items-center justify-center gap-2 pt-1 text-xs font-bold tracking-wider uppercase text-slate-600">
-            {isRecording && (
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse" />
-            )}
-            <span>
-              {isRecording
-                ? 'RECORDING IN PROGRESS'
-                : isPaused
-                  ? 'RECORDING PAUSED'
-                  : 'READY TO RECORD'}
+          {/* Visible Recording Status Indicator + Voice Split Cues Toggle */}
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1 text-xs font-bold tracking-wider uppercase text-slate-600">
+            <span className="inline-flex items-center gap-2">
+              {isRecording && (
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse" />
+              )}
+              <span>
+                {isRecording
+                  ? 'RECORDING IN PROGRESS'
+                  : isPaused
+                    ? 'RECORDING PAUSED'
+                    : 'READY TO RECORD'}
+              </span>
             </span>
+            {typeof window !== 'undefined' && 'speechSynthesis' in window && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !voiceCuesEnabled;
+                  setVoiceCuesEnabled(next);
+                  try {
+                    window.localStorage.setItem('weekend_pulse_voice_cues_v1', next ? '1' : '0');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className={`min-h-[28px] px-2.5 rounded-lg border text-[11px] font-semibold tracking-normal normal-case inline-flex items-center gap-1 transition-colors ${
+                  voiceCuesEnabled
+                    ? 'border-amber-400 bg-amber-50 text-amber-900'
+                    : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                {voiceCuesEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 text-amber-600" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                <span>Voice Splits {voiceCuesEnabled ? 'On' : 'Off'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -746,15 +894,32 @@ export function TrackScreen({
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              SPEED
-            </div>
-            <div className="mt-1.5 text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900">
-              {hasActiveOrPaused ? formatSpeed(snapshot.currentSpeedMps, speedUnit) : '--'}{' '}
-              <span className="text-xs font-sans font-semibold text-slate-500">
-                {speedUnitLabel(speedUnit)}
-              </span>
-            </div>
+            {(() => {
+              const liveMeta = getActivityMeta(activeSession?.activityType ?? selectedSport);
+              return (
+                <>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    {liveMeta.isPaceSport ? 'PACE' : 'SPEED'}
+                  </div>
+                  <div className="mt-1.5 text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900">
+                    {hasActiveOrPaused ? (
+                      liveMeta.isPaceSport ? (
+                        formatSpeedAsPace(snapshot.currentSpeedMps, speedUnit)
+                      ) : (
+                        <>
+                          {formatSpeed(snapshot.currentSpeedMps, speedUnit)}{' '}
+                          <span className="text-xs font-sans font-semibold text-slate-500">
+                            {speedUnitLabel(speedUnit)}
+                          </span>
+                        </>
+                      )
+                    ) : (
+                      '--'
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">

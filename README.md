@@ -7,7 +7,7 @@
 3. **Video Generation, Showcase & YouTube Publishing:** Render a customizable fast-forward trip recap video in the browser (default **100×** speed scale), present the trip in a dynamic **Showcase View**, and upload directly to your own **YouTube** channel with auto-generated chapters.
 4. **Live Walkie-Talkie & Multi-Cam Rooms *(Optional)*:** Coordinate group outings in real time with a push-to-talk audio channel (FIFO talk queue), room text chat, and up to **4 simultaneous live camera angles**.
 
-> **Source Code & Clone:** [`https://github.com/Shengliang/BayPeloton`](https://github.com/Shengliang/BayPeloton)
+> **Source Code & Clone:** [`https://github.com/shengliangsong-ai/WeekendPulse`](https://github.com/shengliangsong-ai/WeekendPulse)
 
 ---
 
@@ -18,13 +18,15 @@
 - **Elevation Sources:** Uses native GPS altitude when available, plus cached offline DEM tiles and optional server-proxied **Google Elevation API** backfill.
 - **Full-Screen Camera & Zoom:** Single-stream `<video>` preview toggling cleanly into a full-screen modal (prevents iOS stream drop) with hardware/digital **1×–4× zoom** (preset chips, slider, pinch-to-zoom), front/rear camera flip, torch toggle (where supported), shutter flash, and MIME-aware media saving (`MP4` on iPhone Safari, `WebM` elsewhere).
 - **Pocket Dim Mode:** OLED-friendly dark overlay that keeps GPS tracking and Wake Lock active while saving battery.
-- **Optional Heart Rate:** Pairs Bluetooth LE heart rate monitors via Web Bluetooth (`0x180D` / `0x2A37`).
+- **Optional Heart Rate & Voice Split Cues:** Pairs Bluetooth LE heart rate monitors via Web Bluetooth (`0x180D` / `0x2A37`), and offers an opt-in **Voice Splits** toggle (`speechSynthesis`) that speaks each completed mile/km split time and average pace/speed while recording.
 - **Offline Map Packs:** Stores regional vector features (roads, trails, water) and elevation tiles locally so routes render without cell service.
 
 ### 2. Phone-to-Computer Sync (`Trips` Tab)
 - **6-Digit Transfer Relay (`/api/sync-relay*`):** Sends selected trips from phone to computer via a temporary 30-minute verified ZIP bundle and QR code (`/?sync=123456`). Archives larger than 8 MB upload automatically in **4 MB chunks** (up to **250 MB** total) with live progress.
 - **Selective Media & Storage Cleanup:** Toggle **Include videos in sync/ZIP** before transferring, and use one-tap **Clear Videos** buttons (with confirmation) to free phone storage after syncing.
-- **Portable Exports & Imports:** Export or import verified **ZIP** archives, import **GPX** files, and download individual **JSON**, **GPX**, or printable **PDF** trip summaries.
+- **Portable Exports, Imports & Manual Entry:** Export or import verified **ZIP** archives, import **GPX** & **TCX** files (with heart rate, elevation, sport, and lap calories), use **Log Activity** to record manual workouts directly into IndexedDB, and download individual **JSON**, **GPX**, **TCX (Strava/Garmin compatible)**, **Splits CSV**, **All Trips CSV**, or printable **PDF** trip summaries.
+- **Training Insights (Strava-Parity Analytics):** Pre-ride **Sport & Gear** selector on `Track` with live pace for runs/hikes/walks. Track **Activity Types** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Other`), **Moving Time**, **Grade-Adjusted Pace (GAP)**, **Relative Effort** + **12-Week Training Load Chart**, **Fitness, Fatigue & Form (`CTL`/`ATL`/`TSB`)** curve, **Estimated Cycling Power (W)** + **Power Curve (`5s`–`20m` & Est. FTP)** calibrated with **Rider & Bike Weight**, estimated **Calories**, and **Perceived Effort (RPE 1–10)**. Inspect per-mile/km **Splits**, **Best Efforts** (`1 km`, `1 mi`, `5 km`, `10 km`), **Auto-Detected Climbs** (`Notable` / `Cat 4`–`HC`), **Matched Activities** (same-route comparisons ranked fastest→slowest), **Local Personal Segments** (cross-trip PR leaderboards & time deltas), **HR / Speed Zones (Z1–Z5)**, **Personal Records (PRs)**, **Weekly/Monthly/Yearly Goals**, **12-Week Consistency Calendar**, **Gear / Wear Tracker**, and a local **Personal Route Heatmap**.
+- **Privacy Zones:** Configure home/office circles in **Settings** to automatically trim start/end GPS points from exported **GPX** and **TCX** files while preserving complete raw tracks in IndexedDB.
 
 ### 3. Media Gallery, Video Studio, Showcase & YouTube
 - **Media Gallery (`Media` Tab):** Browse saved photos and clips with caption/trip search, sorting (newest, oldest, largest file), MIME-aware download, file size badges, inline caption editing, keyboard preview navigation (`Esc` / arrows), and delete confirmation.
@@ -79,6 +81,31 @@ Additional practical limitations:
 
 ---
 
+## Weekend Pulse vs. Strava
+
+| Feature | Weekend Pulse | Strava |
+| :--- | :--- | :--- |
+| **Pricing & Paywalls** | **Free & open-source**; all analytics unlocked | Free tier limited; full analytics/routes/heatmaps paid |
+| **Privacy & Data Ownership** | **Local-first IndexedDB**; zero mandatory account | Cloud-hosted social account; platform owns sync graph |
+| **Offline Recording & Maps** | Offline vector packs + local GPS/DEM + ZIP relay | Offline recording; maps/routes strongest on paid mobile app |
+| **Activity Types, Manual Log & Cues** | Ride, Run, Hike, Walk, E-Bike, Other + **Manual Log**, **Voice Splits** & sport-aware pace | 30+ sports, manual entry, audio cues & dedicated sensor profiles |
+| **Splits, Power Curve & Form** | Splits, 1K/1mi/5K/10K efforts, **GAP**, **Rel. Effort + 12-wk load**, **Fitness/Fatigue/Form (CTL/ATL/TSB)**, **Power Curve + Est. FTP**, **Climbs (Cat 4–HC)**, HR/Speed Z1–Z5 | Global segments, real power-meter curves & Fitness/Freshness |
+| **Goals, PRs, Matches & Segments** | Goals, PR badges, 12-wk grid, **Matched Activities**, **Local Personal Segments** (cross-trip PR deltas) | Training log, challenges, clubs, matched routes & global leaderboards |
+| **Gear / Wear Tracking** | Local bikes/shoes mileage, pre-ride gear picker & threshold alerts | Full component-level tracking & reminders |
+| **Personal Route Heatmap** | Local SVG multi-trip overlay (zero API quota) | High-res global + personal mapbox/vector heatmaps |
+| **Privacy Zones (Start/End Trim)** | Applied to GPX & TCX exports (raw DB preserved) | Applied server-side to public maps & shared activities |
+| **Import / Export (GPX / TCX / CSV)** | **GPX & TCX import/export**, Splits CSV, Trips CSV, ZIP, JSON, PDF | GPX, TCX, bulk archive export |
+| **Built-in Video Recap & YouTube** | **100× map+photo+audio video studio + direct YouTube upload** | Limited Flyby/photo feed; no map video renderer |
+| **Group Comms & Discreet Safety** | **Walkie-talkie PTT, 4-cam WebRTC, discreet Photo Album safety mode** | Beacon live tracking link (no walkie-talkie/video/discreet cover) |
+| **Social Graph & Wearables** | No social feed, clubs, global segments, or native watch sync | **Massive community, clubs, segments, Garmin/Apple Watch sync** |
+
+**Where Weekend Pulse wins:** Privacy, zero subscription cost, local-first offline ownership, built-in fast-forward trip video & YouTube studio, live walkie-talkie/multi-cam rooms, and discreet Photo Album safety mode.  
+**Where Strava wins:** Global community/clubs, competitive segment leaderboards, native watch/bike-computer auto-sync (Garmin, Wahoo, Coros, Apple Watch), real power-meter hardware pairing, and reliable cloud backup across devices.
+
+> See **[`ARCHITECTURE.md`](./ARCHITECTURE.md)** for the full system diagram, **Architecture Differences Table (Weekend Pulse vs. Strava)**, data-flow comparison, IndexedDB/localStorage layout, and scaling trade-offs.
+
+---
+
 ## Quick Start
 
 ### 1. Prerequisites
@@ -88,8 +115,8 @@ Additional practical limitations:
 
 ### 2. Clone, Install & Configure
 ```bash
-git clone https://github.com/Shengliang/BayPeloton.git
-cd BayPeloton
+git clone https://github.com/shengliangsong-ai/WeekendPulse.git
+cd WeekendPulse
 npm install
 cp .env.example .env
 ```
@@ -130,23 +157,25 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 ## Project Structure
 
 ```text
-├── server.ts                          # Express + Vite server (/api/*, /ws/live-room WebSocket hub)
+├── ARCHITECTURE.md                    # System diagram, Weekend Pulse vs. Strava architecture table & storage layout
+├── server.ts                          # Express + Vite server (/api/*, /ws/live-room & /ws/safety WebSocket hubs)
 ├── src/
-│   ├── App.tsx                        # App shell, 5-tab nav + Safety Mode, ?sync=, ?room=, ?safety=, ?sos= deep-links
+│   ├── App.tsx                        # App shell, 5-tab nav + Album/Safety Mode, ?sync=, ?room=, ?safety=, ?sos= deep-links
 │   ├── types/
-│   │   ├── tracking.ts                # TrackingSession, GpsPointRecord, MediaRecord, VideoExportConfig
+│   │   ├── tracking.ts                # TrackingSession, ActivityType, GearItem, TrainingGoals, PrivacyZoneConfig
 │   │   ├── liveRoom.ts                # Shared Live Room WebSocket, PTT, chat & WebRTC signaling types
 │   │   ├── safety.ts                  # Child Safety Mode alert, breadcrumb, audio clip & room state types
 │   │   └── cycling.ts                 # Shared ElevationSample / LatLngPoint & legacy compatibility types
 │   ├── components/
 │   │   ├── TrackScreen.tsx            # Live GPS recording, full-screen zoom camera, flip/torch, dim mode
-│   │   ├── TripsScreen.tsx            # Trip history, totals strip, 6-digit relay send/receive, QR code, ZIP/GPX sync
-│   │   ├── TripSummaryView.tsx        # Trip studio: map, charts, media filter, video studio & YouTube upload
+│   │   ├── TripsScreen.tsx            # Trip history, activity filters, CSV export, relay send/receive, QR code, ZIP/GPX sync
+│   │   ├── TrainingInsightsPanel.tsx  # Goals & 12-week calendar, PR cards, gear tracker & local SVG personal heatmap
+│   │   ├── TripSummaryView.tsx        # Trip studio: sport/gear/RPE, splits, best efforts, zones, TCX/GPX, video & YouTube
 │   │   ├── TripShowcaseView.tsx       # Dynamic editorial trip template with video hero & moment timeline
 │   │   ├── LiveRoomScreen.tsx         # Push-to-talk walkie-talkie + queue, chat & 4-angle WebRTC live video grid
-│   │   ├── SafetyModeScreen.tsx       # Eyes-free child trigger pad, parent monitor, SVG trail & audio clips
+│   │   ├── SafetyModeScreen.tsx       # Discreet Photo Album eyes-free trigger pad, parent monitor, SVG trail & audio clips
 │   │   ├── MediaGalleryScreen.tsx     # Saved photos/clips gallery with search, sort, captions & keyboard preview
-│   │   ├── SettingsScreen.tsx         # Units, sensors, offline packs, per-trip storage breakdown & version updates
+│   │   ├── SettingsScreen.tsx         # Units, sensors, offline packs, privacy zones, storage breakdown & version updates
 │   │   ├── OfflineTrailMap.tsx        # Offline vector & Google Map renderer with Route/Speed/Elev coloring
 │   │   ├── ElevationProfileChart.tsx  # Interactive elevation chart synced with map hover
 │   │   ├── SpeedProfileChart.tsx      # Interactive speed chart synced with map hover
@@ -154,6 +183,7 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │   └── services/
 │       ├── sessionManager.ts          # GPS tracking state machine, auto-pause, Wake Lock & recovery
 │       ├── gpsFilter.ts               # Filtering, distance/gain math, unit formatting
+│       ├── stravaAnalytics.ts         # Splits, best efforts, HR/Speed zones, PRs, rollups, privacy trim & TCX/CSV exports
 │       ├── indexedDb.ts               # Persistent IndexedDB storage (incl. lightweight key/cursor stats)
 │       ├── liveRoomClient.ts          # WebSocket room client, PCM walkie-talkie audio & WebRTC video mesh
 │       ├── safetyClient.ts            # /ws/safety client, haptic/alert chime, notifications & rolling audio capture
@@ -168,6 +198,7 @@ All relay files are stored temporarily in `data/sync-relay/`, rate-limited, path
 │       ├── tripPdfService.ts          # Printable PDF summary generator (incl. Trip Notes)
 │       ├── videoGenerator.ts          # Canvas + MediaRecorder video renderer, size cap & YouTube chapters
 │       ├── wearableBluetooth.ts       # Optional Web Bluetooth heart rate monitor client
+│       ├── clipboard.ts               # Safe clipboard copy helper with fallback
 │       └── youtubeAuth.ts             # In-memory Google OAuth, resumable upload, cancel & thumbnail resize
 ├── .env.example
 └── metadata.json
