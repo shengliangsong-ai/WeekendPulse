@@ -193,6 +193,26 @@ export function TripSummaryView({
   const [elevBusy, setElevBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [storyCardBusy, setStoryCardBusy] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [exportMenuOpen]);
 
   // Media object URLs keyed by media ID
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
@@ -1303,16 +1323,7 @@ export function TripSummaryView({
             className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
             <LayoutTemplate className="w-3.5 h-3.5 text-amber-600" />
-            Showcase View
-          </button>
-          <button
-            type="button"
-            disabled={sendingRelay}
-            onClick={() => void handleSendThisTrip()}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5"
-          >
-            <Send className="w-3.5 h-3.5" />
-            {sendingRelay ? 'Sending...' : 'Send to Computer'}
+            Showcase
           </button>
           <button
             type="button"
@@ -1325,95 +1336,138 @@ export function TripSummaryView({
             Video &amp; YouTube
           </button>
           {points.length >= 2 && (
-            <>
-              <button
-                type="button"
-                onClick={() => handleFollowCourse(false)}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 text-xs font-semibold hover:bg-sky-100 inline-flex items-center gap-1.5"
-              >
-                <Compass className="w-3.5 h-3.5 text-sky-600" />
-                Follow Course
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCropStartPct(0);
-                  setCropEndPct(100);
-                  setShowCrop((v) => !v);
-                }}
-                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 ${
-                  showCrop
-                    ? 'border-rose-400 bg-rose-50 text-rose-900'
-                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
-                }`}
-              >
-                <Scissors className="w-3.5 h-3.5 text-rose-600" />
-                Crop
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={() => handleFollowCourse(false)}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 text-xs font-semibold hover:bg-sky-100 inline-flex items-center gap-1.5"
+            >
+              <Compass className="w-3.5 h-3.5 text-sky-600" />
+              Follow Course
+            </button>
           )}
           <button
             type="button"
-            onClick={() => void handleExportZip()}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
+            disabled={sendingRelay}
+            onClick={() => void handleSendThisTrip()}
+            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5"
           >
-            <PackageCheck className="w-3.5 h-3.5 text-amber-400" />
-            Export ZIP
+            <Send className="w-3.5 h-3.5" />
+            {sendingRelay ? 'Sending...' : 'Send to Computer'}
           </button>
-          <button
-            type="button"
-            onClick={() =>
-              void downloadTripSummaryPdf({session, points, mediaList, speedUnit})
-            }
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
-          >
-            <FileText className="w-3.5 h-3.5 text-amber-600" />
-            PDF
-          </button>
-          <button
-            type="button"
-            onClick={handleExportGpxWithPrivacy}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-            GPX
-          </button>
-          <button
-            type="button"
-            onClick={handleExportTcx}
-            title="Strava & Garmin compatible TCX export (respects Privacy Zones)"
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-orange-300 bg-orange-50 text-orange-900 text-xs font-semibold hover:bg-orange-100 inline-flex items-center gap-1.5"
-          >
-            <Activity className="w-3.5 h-3.5 text-orange-600" />
-            TCX
-          </button>
-          <button
-            type="button"
-            onClick={handleExportFit}
-            title="Garmin / Wahoo / Zwift / Strava binary .FIT export (respects Privacy Zones)"
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-900 text-xs font-semibold hover:bg-indigo-100 inline-flex items-center gap-1.5"
-          >
-            <Download className="w-3.5 h-3.5 text-indigo-600" />
-            FIT
-          </button>
-          <button
-            type="button"
-            disabled={storyCardBusy}
-            onClick={() => void handleExportStoryCard()}
-            title="Download or share a 1080×1350 PNG route summary poster"
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-60"
-          >
-            <LayoutTemplate className="w-3.5 h-3.5 text-amber-400" />
-            {storyCardBusy ? 'Rendering...' : 'Story Card'}
-          </button>
-          <button
-            type="button"
-            onClick={handleExportJson}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
-          >
-            <FileJson className="w-3.5 h-3.5 text-sky-600" />
-            JSON
-          </button>
+
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setExportMenuOpen((v) => !v)}
+              className="min-h-[40px] px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5 text-amber-400" />
+              Export
+              <ChevronDown className="w-3.5 h-3.5 opacity-80" />
+            </button>
+
+            {exportMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-30 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleExportZip();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <PackageCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                  Export ZIP Archive
+                </button>
+                <button
+                  type="button"
+                  disabled={storyCardBusy}
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void handleExportStoryCard();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 flex items-center gap-2.5"
+                >
+                  <LayoutTemplate className="w-4 h-4 text-amber-500 shrink-0" />
+                  {storyCardBusy ? 'Rendering Story Card...' : 'Story Card (PNG Poster)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    void downloadTripSummaryPdf({session, points, mediaList, speedUnit});
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <FileText className="w-4 h-4 text-amber-600 shrink-0" />
+                  PDF Summary Report
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportGpxWithPrivacy();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                  GPX (Privacy-Trimmed)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportTcx();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <Activity className="w-4 h-4 text-orange-600 shrink-0" />
+                  TCX (Strava / Garmin)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportFit();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <Download className="w-4 h-4 text-indigo-600 shrink-0" />
+                  FIT (Binary Garmin / Wahoo)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportJson();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                >
+                  <FileJson className="w-4 h-4 text-sky-600 shrink-0" />
+                  JSON Raw Data
+                </button>
+                {points.length >= 2 && (
+                  <>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExportMenuOpen(false);
+                        setCropStartPct(0);
+                        setCropEndPct(100);
+                        setShowCrop((v) => !v);
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left font-semibold text-rose-700 hover:bg-rose-50 flex items-center gap-2.5"
+                    >
+                      <Scissors className="w-4 h-4 text-rose-600 shrink-0" />
+                      {showCrop ? 'Close Route Cropper' : 'Crop Route Start / End'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

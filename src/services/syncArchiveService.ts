@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import {recordBackupTimestamp} from './backupStatus';
 import {parseFitBufferToTrackingSession} from './fitParser';
 import {idbCache} from './indexedDb';
 import {resolveApiUrl} from './nativeBridge';
@@ -221,6 +222,10 @@ export async function exportSessionsToZipArchive(
       fileCount: manifestFiles.length,
     };
     await idbCache.saveSyncJob(job);
+  }
+
+  if (exportedIds.length > 0) {
+    recordBackupTimestamp('zip', exportedIds.length);
   }
 
   return {
@@ -831,6 +836,7 @@ export async function sendSessionsToTransferRelay(
       throw new Error(doneBody.error || 'Failed finalizing transfer archive.');
     }
     options?.onProgress?.(100);
+    recordBackupTimestamp('relay', sessionIds.length);
     return {
       code: doneBody.code,
       expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
@@ -861,6 +867,7 @@ export async function sendSessionsToTransferRelay(
     );
   }
   options?.onProgress?.(100);
+  recordBackupTimestamp('relay', sessionIds.length);
 
   return {
     code: payload.code,

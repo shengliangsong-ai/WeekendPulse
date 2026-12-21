@@ -4,12 +4,15 @@ import {
   Bike,
   ChevronDown,
   ChevronUp,
+  Compass,
   Flame,
   Layers,
   Plus,
+  RotateCcw,
   Target,
   Trash2,
   Trophy,
+  Wrench,
 } from 'lucide-react';
 import {useEffect, useMemo, useState} from 'react';
 import {
@@ -45,20 +48,23 @@ import {
   type SegmentEffort,
 } from '../services/stravaAnalytics';
 import type {
+  GearComponent,
   GearItem,
   LocalSegment,
   SpeedUnit,
   TrackingSession,
   TrainingGoals,
 } from '../types/tracking';
+import {RouteSketcher} from './RouteSketcher';
 
 interface TrainingInsightsPanelProps {
   sessions: TrackingSession[];
   speedUnit: SpeedUnit;
   onSelectSession: (id: string) => void;
+  onFollowCourse?: () => void;
 }
 
-type InsightsTab = 'goals' | 'prs' | 'segments' | 'gear' | 'heatmap';
+type InsightsTab = 'goals' | 'prs' | 'segments' | 'gear' | 'heatmap' | 'route';
 
 function PersonalRouteHeatmap({
   sessions,
@@ -188,6 +194,7 @@ export function TrainingInsightsPanel({
   sessions,
   speedUnit,
   onSelectSession,
+  onFollowCourse,
 }: TrainingInsightsPanelProps) {
   const [expanded, setExpanded] = useState(true);
   const [tab, setTab] = useState<InsightsTab>('goals');
@@ -197,6 +204,9 @@ export function TrainingInsightsPanel({
   const [newGearName, setNewGearName] = useState('');
   const [newGearKind, setNewGearKind] = useState<GearItem['kind']>('bike');
   const [newGearMaxKm, setNewGearMaxKm] = useState('');
+  const [addingCompGearId, setAddingCompGearId] = useState<string | null>(null);
+  const [newCompName, setNewCompName] = useState('');
+  const [newCompMax, setNewCompMax] = useState('');
   const [segments, setSegments] = useState<LocalSegment[]>(() => loadLocalSegments());
   const [segmentEfforts, setSegmentEfforts] = useState<Record<string, SegmentEffort[]>>({});
   const [matchingSegments, setMatchingSegments] = useState(false);
@@ -366,6 +376,60 @@ export function TrainingInsightsPanel({
     saveGearList(next);
   };
 
+  const handleAddGearComponent = (gearId: string, currentTotalM: number) => {
+    const name = newCompName.trim();
+    if (!name) return;
+    const maxVal = Number(newCompMax);
+    const maxDistanceM =
+      Number.isFinite(maxVal) && maxVal > 0
+        ? speedUnit === 'mph'
+          ? maxVal * 1609.344
+          : maxVal * 1000
+        : undefined;
+    const comp: GearComponent = {
+      id: `comp_${Date.now()}`,
+      name: name.slice(0, 32),
+      installedAtDistanceM: Math.round(currentTotalM),
+      ...(maxDistanceM ? {maxDistanceM: Math.round(maxDistanceM)} : {}),
+      installedAt: Date.now(),
+    };
+    const next = gearList.map((g) =>
+      g.id === gearId ? {...g, components: [...(g.components ?? []), comp]} : g
+    );
+    setGearList(next);
+    saveGearList(next);
+    setNewCompName('');
+    setNewCompMax('');
+    setAddingCompGearId(null);
+  };
+
+  const handleResetGearComponent = (gearId: string, compId: string, currentTotalM: number) => {
+    const next = gearList.map((g) =>
+      g.id === gearId
+        ? {
+            ...g,
+            components: (g.components ?? []).map((c) =>
+              c.id === compId
+                ? {...c, installedAtDistanceM: Math.round(currentTotalM), installedAt: Date.now()}
+                : c
+            ),
+          }
+        : g
+    );
+    setGearList(next);
+    saveGearList(next);
+  };
+
+  const handleDeleteGearComponent = (gearId: string, compId: string) => {
+    const next = gearList.map((g) =>
+      g.id === gearId
+        ? {...g, components: (g.components ?? []).filter((c) => c.id !== compId)}
+        : g
+    );
+    setGearList(next);
+    saveGearList(next);
+  };
+
   const goalDistM = goals.weeklyDistanceKm * 1000;
   const distPct = Math.min(100, Math.round((rollups.thisWeek.distanceM / Math.max(1, goalDistM)) * 100));
   const actPct = Math.min(100, Math.round((rollups.thisWeek.count / Math.max(1, goals.weeklyActivities)) * 100));
@@ -429,7 +493,8 @@ export function TrainingInsightsPanel({
                 {id: 'prs', label: 'PRs & Records', icon: Trophy},
                 {id: 'segments', label: `Segments (${segments.length})`, icon: Award},
                 {id: 'gear', label: `Gear (${gearList.length})`, icon: Bike},
-                {id: 'heatmap', label: 'Personal Heatmap', icon: Layers},
+                {id: 'heatmap', label: 'Heatmap', icon: Layers},
+                {id: 'route', label: 'Route Sketcher', icon: Compass},
               ] as Array<{id: InsightsTab; label: string; icon: typeof Target}>
             ).map((item) => {
               const Icon = item.icon;
@@ -1025,6 +1090,124 @@ export function TrainingInsightsPanel({
                             />
                           </div>
                         )}
+
+                        {/* Replaceable Components & Service Log */}
+                        <div className="pt-1.5 border-t border-slate-200/70 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-slate-600 inline-flex items-center gap-1">
+                              <Wrench className="w-3 h-3 text-slate-400" />
+                              Components ({g.components?.length ?? 0})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAddingCompGearId((cur) => (cur === g.id ? null : g.id));
+                                setNewCompName('');
+                                setNewCompMax('');
+                              }}
+                              className="text-amber-700 font-semibold hover:underline"
+                            >
+                              {addingCompGearId === g.id ? 'Cancel' : '+ Add part'}
+                            </button>
+                          </div>
+
+                          {addingCompGearId === g.id && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                maxLength={32}
+                                value={newCompName}
+                                onChange={(e) => setNewCompName(e.target.value)}
+                                placeholder="Part (Chain, Rear Tire, Insoles)"
+                                className="flex-1 min-w-[140px] px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px]"
+                              />
+                              <input
+                                type="number"
+                                min={0}
+                                value={newCompMax}
+                                onChange={(e) => setNewCompMax(e.target.value)}
+                                placeholder={`Limit (${distUnit})`}
+                                className="w-24 px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-mono"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleAddGearComponent(g.id, totalM)}
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-semibold"
+                              >
+                                Save
+                              </button>
+                            </div>
+                          )}
+
+                          {(g.components ?? []).length > 0 && (
+                            <div className="space-y-1.5">
+                              {(g.components ?? []).map((comp) => {
+                                const usedM = Math.max(0, totalM - comp.installedAtDistanceM);
+                                const cPct = comp.maxDistanceM
+                                  ? Math.min(100, Math.round((usedM / comp.maxDistanceM) * 100))
+                                  : null;
+                                const cOver = cPct != null && cPct >= 90;
+                                return (
+                                  <div
+                                    key={comp.id}
+                                    className="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5 space-y-1 text-[11px]"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-semibold text-slate-800 truncate">
+                                        {comp.name}
+                                      </span>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span
+                                          className={`font-mono font-bold ${
+                                            cOver ? 'text-rose-600' : 'text-slate-700'
+                                          }`}
+                                        >
+                                          {formatDistance(usedM, speedUnit)} {distUnit}
+                                          {comp.maxDistanceM
+                                            ? ` / ${formatDistance(comp.maxDistanceM, speedUnit)}`
+                                            : ''}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleResetGearComponent(g.id, comp.id, totalM)
+                                          }
+                                          title="Mark replaced and reset mileage"
+                                          className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold hover:bg-emerald-100 inline-flex items-center gap-0.5"
+                                        >
+                                          <RotateCcw className="w-2.5 h-2.5" />
+                                          Reset
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteGearComponent(g.id, comp.id)}
+                                          aria-label={`Remove ${comp.name}`}
+                                          className="p-0.5 rounded text-slate-400 hover:text-rose-600"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {cPct != null && (
+                                      <div className="h-1 rounded-full bg-slate-100 overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full ${
+                                            cOver
+                                              ? 'bg-rose-500'
+                                              : cPct >= 70
+                                                ? 'bg-amber-500'
+                                                : 'bg-sky-500'
+                                          }`}
+                                          style={{width: `${cPct}%`}}
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1132,6 +1315,15 @@ export function TrainingInsightsPanel({
 
           {/* === PERSONAL ROUTE HEATMAP === */}
           {tab === 'heatmap' && <PersonalRouteHeatmap sessions={sessions} />}
+
+          {/* === OFFLINE ROUTE SKETCHER === */}
+          {tab === 'route' && (
+            <RouteSketcher
+              sessions={sessions}
+              speedUnit={speedUnit}
+              onFollowCourse={onFollowCourse}
+            />
+          )}
         </div>
       )}
     </section>

@@ -63,6 +63,14 @@ export interface TrackingSession {
   schemaVersion: 3;
 }
 
+export interface GearComponent {
+  id: string;
+  name: string;
+  installedAtDistanceM: number; // parent gear total distanceM when installed/reset
+  maxDistanceM?: number; // optional replacement alert threshold
+  installedAt: number;
+}
+
 export interface GearItem {
   id: string;
   name: string;
@@ -71,6 +79,7 @@ export interface GearItem {
   initialDistanceM?: number;
   maxDistanceM?: number; // optional service/replacement alert threshold
   retired?: boolean;
+  components?: GearComponent[];
   createdAt: number;
 }
 

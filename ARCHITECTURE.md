@@ -117,13 +117,16 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 | `mapAssets` | IndexedDB (`BayPelotonDB`) | Offline GeoJSON vector packs & elevation DEM tiles |
 | `syncJobs` | IndexedDB (`BayPelotonDB`) | ZIP import/export history with SHA-256 checksums |
 | `preferences` | IndexedDB (`BayPelotonDB`) | Units (`mph`/`kmh`), auto-pause, Wake Lock, online fallback toggles |
-| `weekend_pulse_gear_v1` | `localStorage` | Gear items (`GearItem[]`: bikes/shoes, wear thresholds) |
+| `weekend_pulse_gear_v1` | `localStorage` | Gear items (`GearItem[]`: bikes/shoes, wear thresholds, replaceable `components[]` mileage logs) |
 | `weekend_pulse_goals_v1` | `localStorage` | Weekly goals, max heart rate & rider/bike weight (`TrainingGoals`) |
 | `weekend_pulse_privacy_zones_v1` | `localStorage` | Export trim circles (`PrivacyZoneConfig[]`) |
 | `weekend_pulse_segments_v1` | `localStorage` | Saved private cross-trip segments (`LocalSegment[]`) |
 | `weekend_pulse_default_sport_v1` | `localStorage` | Remembered pre-ride sport selection on `TrackScreen` |
 | `weekend_pulse_voice_cues_v1` | `localStorage` | Opt-in Web Speech API voice split announcement toggle on `TrackScreen` |
-| `weekend_pulse_active_course_v1` | `localStorage` | Saved followable course (`ActiveCourse`) for live Ghost Pacer on `TrackScreen` |
+| `weekend_pulse_active_course_v1` | `localStorage` | Saved followable course (`ActiveCourse` from past trips or **Offline Route Sketcher**) for live Ghost Pacer on `TrackScreen` |
+| `weekend_pulse_last_backup_v1` | `localStorage` | Last ZIP or Transfer Relay backup timestamp & reminder state (`14-day` overdue nudge) |
+
+> **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), grouped **`Import / Export ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
 
 ---
 

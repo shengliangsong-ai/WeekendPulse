@@ -309,6 +309,44 @@ export const idbCache = {
     });
   },
 
+  // Atomic merge of two sessions: updates primary session, rewrites GPS points & media, removes secondary shell
+  mergeSessionsAtomic: async (params: {
+    primarySession: TrackingSession;
+    secondarySessionId: string;
+    mergedPoints: GpsPointRecord[];
+    reassignedMedia: MediaRecord[];
+  }): Promise<void> => {
+    const [primaryOldPts, secondaryOldPts] = await Promise.all([
+      idbCache.getGpsPointsForSession(params.primarySession.id),
+      idbCache.getGpsPointsForSession(params.secondarySessionId),
+    ]);
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        ['trackingSessions', 'gpsPoints', 'media', 'videos'],
+        'readwrite'
+      );
+      const sessionStore = tx.objectStore('trackingSessions');
+      const gpsStore = tx.objectStore('gpsPoints');
+      const mediaStore = tx.objectStore('media');
+
+      sessionStore.put(params.primarySession);
+      sessionStore.delete(params.secondarySessionId);
+      tx.objectStore('videos').delete(params.secondarySessionId);
+
+      for (const oldPt of primaryOldPts) gpsStore.delete(oldPt.id);
+      for (const oldPt of secondaryOldPts) gpsStore.delete(oldPt.id);
+      for (const pt of params.mergedPoints) gpsStore.put(pt);
+
+      for (const m of params.reassignedMedia) {
+        mediaStore.put(m);
+      }
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+
   // === v3 Offline Map Assets ===
   saveMapAsset: (asset: MapAssetRecord) => putOne('mapAssets', asset),
   getAllMapAssets: () => getAll<MapAssetRecord>('mapAssets'),

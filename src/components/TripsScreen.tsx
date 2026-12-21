@@ -1,10 +1,12 @@
 import {
   CheckSquare,
+  ChevronDown,
   Copy,
   Download,
   FileSpreadsheet,
   FileUp,
   Film,
+  GitMerge,
   LayoutTemplate,
   MapPin,
   Package,
@@ -12,6 +14,8 @@ import {
   QrCode,
   Search,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Trash2,
   Trophy,
@@ -40,7 +44,13 @@ import {
   sendSessionsToTransferRelay,
 } from '../services/syncArchiveService';
 import {
+  getBackupReminderState,
+  loadLastBackupInfo,
+  type LastBackupInfo,
+} from '../services/backupStatus';
+import {
   ACTIVITY_TYPES,
+  buildMergedSessionAndPoints,
   buildTripsCsv,
   computeAllTimeRecords,
   downloadTextFile,
@@ -126,9 +136,42 @@ export function TripsScreen({
     sessionIds: string[];
   } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [ioMenuOpen, setIoMenuOpen] = useState(false);
+  const [confirmMerge, setConfirmMerge] = useState(false);
+  const [merging, setMerging] = useState(false);
+  const [lastBackup, setLastBackup] = useState<LastBackupInfo | null>(() => loadLastBackupInfo());
+  const ioMenuRef = useRef<HTMLDivElement | null>(null);
 
   const importZipRef = useRef<HTMLInputElement | null>(null);
   const importGpxRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onUpdated = () => setLastBackup(loadLastBackupInfo());
+    window.addEventListener('wp-backup-updated', onUpdated);
+    return () => window.removeEventListener('wp-backup-updated', onUpdated);
+  }, []);
+
+  useEffect(() => {
+    if (!ioMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (ioMenuRef.current && !ioMenuRef.current.contains(e.target as Node)) {
+        setIoMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIoMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [ioMenuOpen]);
+
+  useEffect(() => {
+    if (checkedIds.size !== 2 && confirmMerge) setConfirmMerge(false);
+  }, [checkedIds.size, confirmMerge]);
 
   const loadTrips = useCallback(async () => {
     setLoading(true);
@@ -275,6 +318,47 @@ export function TripsScreen({
       setSyncError(err instanceof Error ? err.message : 'Track import failed.');
     } finally {
       setBusyZip(false);
+    }
+  };
+
+  const handleMergeSelected = async () => {
+    const ids = Array.from(checkedIds);
+    if (ids.length !== 2) return;
+    setMerging(true);
+    setSyncError(null);
+    try {
+      const [sA, sB, pA, pB, mA, mB] = await Promise.all([
+        idbCache.getTrackingSession(ids[0]),
+        idbCache.getTrackingSession(ids[1]),
+        idbCache.getGpsPointsForSession(ids[0]),
+        idbCache.getGpsPointsForSession(ids[1]),
+        idbCache.getMediaForSession(ids[0]),
+        idbCache.getMediaForSession(ids[1]),
+      ]);
+      if (!sA || !sB) throw new Error('Could not load both selected trips.');
+      const {primarySession, secondarySessionId, mergedPoints} =
+        buildMergedSessionAndPoints(sA, pA, sB, pB);
+      const reassignedMedia = [...mA, ...mB].map((m) => ({
+        ...m,
+        trackingId: primarySession.id,
+      }));
+      await idbCache.mergeSessionsAtomic({
+        primarySession,
+        secondarySessionId,
+        mergedPoints,
+        reassignedMedia,
+      });
+      setCheckedIds(new Set());
+      setConfirmMerge(false);
+      await loadTrips();
+      setSyncNotice(
+        `Merged 2 trips into "${primarySession.title}" (${mergedPoints.length} GPS points, ${reassignedMedia.length} media file(s)).`
+      );
+      window.setTimeout(() => setSyncNotice(null), 6000);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Failed to merge trips.');
+    } finally {
+      setMerging(false);
     }
   };
 
@@ -512,6 +596,36 @@ export function TripsScreen({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {checkedIds.size === 2 &&
+              (confirmMerge ? (
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 px-2.5 py-1.5">
+                  <button
+                    type="button"
+                    disabled={merging}
+                    onClick={() => void handleMergeSelected()}
+                    className="min-h-[30px] px-2.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {merging ? 'Merging...' : 'Confirm Merge'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmMerge(false)}
+                    className="min-h-[30px] px-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-indigo-100"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmMerge(true)}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-indigo-300 bg-indigo-50 text-indigo-900 text-xs font-semibold hover:bg-indigo-100 inline-flex items-center gap-1.5"
+                >
+                  <GitMerge className="w-3.5 h-3.5 text-indigo-600" />
+                  Merge 2 Trips
+                </button>
+              ))}
+
             <button
               type="button"
               disabled={busyZip || sessions.length === 0}
@@ -528,35 +642,90 @@ export function TripsScreen({
 
             <button
               type="button"
-              disabled={busyZip}
-              onClick={() => setShowReceiveBox((v) => !v)}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
+              onClick={() => setShowManualForm((v) => !v)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-900 text-xs font-semibold hover:bg-emerald-100 inline-flex items-center gap-1.5"
             >
-              <QrCode className="w-3.5 h-3.5 text-amber-600" />
-              Receive from Phone
+              <Plus className="w-3.5 h-3.5 text-emerald-700" />
+              Log Activity
             </button>
 
-            <button
-              type="button"
-              disabled={busyZip || sessions.length === 0}
-              onClick={() => void handleExportZip()}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-45 inline-flex items-center gap-1.5"
-            >
-              <Download className="w-3.5 h-3.5 text-amber-400" />
-              {checkedIds.size > 0
-                ? `Export ${checkedIds.size} ZIP`
-                : 'Export ZIP'}
-            </button>
+            <div ref={ioMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={busyZip}
+                onClick={() => setIoMenuOpen((v) => !v)}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-45 inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5 text-amber-400" />
+                Import / Export
+                <ChevronDown className="w-3.5 h-3.5 opacity-80" />
+              </button>
 
-            <button
-              type="button"
-              disabled={busyZip}
-              onClick={() => importZipRef.current?.click()}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
-            >
-              <FileUp className="w-3.5 h-3.5 text-emerald-600" />
-              Import ZIP
-            </button>
+              {ioMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-30 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      setShowReceiveBox((v) => !v);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <QrCode className="w-4 h-4 text-amber-600 shrink-0" />
+                    Receive from Phone (Code)
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    disabled={sessions.length === 0}
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      void handleExportZip();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
+                  >
+                    <Download className="w-4 h-4 text-slate-700 shrink-0" />
+                    {checkedIds.size > 0 ? `Export ${checkedIds.size} as ZIP` : 'Export All as ZIP'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filtered.length === 0}
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      handleExportTripsCsv();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-orange-600 shrink-0" />
+                    Export Trips CSV
+                  </button>
+                  <div className="my-1 border-t border-slate-100" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      importZipRef.current?.click();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <FileUp className="w-4 h-4 text-emerald-600 shrink-0" />
+                    Import Backup ZIP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      importGpxRef.current?.click();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
+                  >
+                    <FileUp className="w-4 h-4 text-sky-600 shrink-0" />
+                    Import GPX / TCX / FIT
+                  </button>
+                </div>
+              )}
+            </div>
+
             <input
               ref={importZipRef}
               type="file"
@@ -567,16 +736,6 @@ export function TripsScreen({
                 e.currentTarget.value = '';
               }}
             />
-
-            <button
-              type="button"
-              disabled={busyZip}
-              onClick={() => importGpxRef.current?.click()}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 inline-flex items-center gap-1.5"
-            >
-              <FileUp className="w-3.5 h-3.5 text-sky-600" />
-              Import GPX / TCX / FIT
-            </button>
             <input
               ref={importGpxRef}
               type="file"
@@ -587,27 +746,43 @@ export function TripsScreen({
                 e.currentTarget.value = '';
               }}
             />
-
-            <button
-              type="button"
-              disabled={filtered.length === 0}
-              onClick={handleExportTripsCsv}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 disabled:opacity-45 inline-flex items-center gap-1.5"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-orange-600" />
-              Export CSV
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowManualForm((v) => !v)}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-900 text-xs font-semibold hover:bg-emerald-100 inline-flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5 text-emerald-700" />
-              Log Activity
-            </button>
           </div>
         </div>
+
+        {/* Backup Status / Reminder Strip */}
+        {sessions.length > 0 && (() => {
+          const backup = getBackupReminderState(lastBackup, sessions.length);
+          return (
+            <div
+              className={`mt-3 rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                backup.overdue
+                  ? 'border-amber-200 bg-amber-50/80 text-amber-950'
+                  : 'border-slate-200/80 bg-slate-50 text-slate-600'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                {backup.overdue ? (
+                  <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                )}
+                {backup.label}
+              </span>
+              <button
+                type="button"
+                disabled={busyZip}
+                onClick={() => void handleExportZip()}
+                className={`min-h-[28px] px-2.5 rounded-lg font-semibold transition-colors disabled:opacity-50 ${
+                  backup.overdue
+                    ? 'bg-amber-600 text-white hover:bg-amber-700'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {backup.overdue ? 'Backup ZIP' : 'Export ZIP'}
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Manual Activity Entry (Indoor / No-GPS Workouts) */}
         {showManualForm && (
@@ -976,6 +1151,7 @@ export function TripsScreen({
             setInitialSectionFocus(null);
             onSelectSession(id);
           }}
+          onFollowCourse={onFollowCourse}
         />
       )}
 

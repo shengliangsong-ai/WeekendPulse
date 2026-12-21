@@ -2452,6 +2452,237 @@ export function computeSessionMilestones(
   return milestones;
 }
 
+// === Wave 8: Merge Two Activities & Sketched Route Course Builder ===
+
+export function buildMergedSessionAndPoints(
+  sessionA: TrackingSession,
+  pointsA: GpsPointRecord[],
+  sessionB: TrackingSession,
+  pointsB: GpsPointRecord[]
+): {
+  primarySession: TrackingSession;
+  secondarySessionId: string;
+  mergedPoints: GpsPointRecord[];
+} {
+  // Always keep the earlier session as primary so chronological order feels natural
+  const [first, firstPts, second, secondPts] =
+    sessionA.startTime <= sessionB.startTime
+      ? [sessionA, pointsA, sessionB, pointsB]
+      : [sessionB, pointsB, sessionA, pointsA];
+
+  const primaryId = first.id;
+
+  // Merge GPS points chronologically & dedupe identical timestamps
+  const rawCombined = [...firstPts, ...secondPts].sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: GpsPointRecord[] = [];
+  for (const pt of rawCombined) {
+    if (deduped.length > 0 && deduped[deduped.length - 1].timestamp === pt.timestamp) {
+      continue;
+    }
+    deduped.push({
+      ...pt,
+      trackingId: primaryId,
+    });
+  }
+
+  let totalDistanceM = 0;
+  let elevGainM = 0;
+  let elevLossM = 0;
+  let maxSpeedMps = Math.max(first.maximumSpeedMps || 0, second.maximumSpeedMps || 0);
+  let hrSum = 0;
+  let hrCount = 0;
+  let maxHr = 0;
+  let pwrSum = 0;
+  let pwrCount = 0;
+  let maxPwr = 0;
+  let cadSum = 0;
+  let cadCount = 0;
+
+  if (deduped.length >= 2) {
+    for (let i = 0; i < deduped.length; i++) {
+      const p = deduped[i];
+      if (p.heartRateBpm != null && p.heartRateBpm > 30) {
+        hrSum += p.heartRateBpm;
+        hrCount += 1;
+        if (p.heartRateBpm > maxHr) maxHr = p.heartRateBpm;
+      }
+      if (p.powerWatts != null && p.powerWatts >= 0) {
+        pwrSum += p.powerWatts;
+        pwrCount += 1;
+        if (p.powerWatts > maxPwr) maxPwr = p.powerWatts;
+      }
+      if (p.cadenceRpm != null && p.cadenceRpm > 0) {
+        cadSum += p.cadenceRpm;
+        cadCount += 1;
+      }
+      if (i > 0) {
+        const prev = deduped[i - 1];
+        const dt = (p.timestamp - prev.timestamp) / 1000;
+        const d = haversineMeters(prev.latitude, prev.longitude, p.latitude, p.longitude);
+        // Only count realistic step jumps (ignore huge pause/gap jumps between sessions)
+        if (dt > 0 && dt <= 600 && d / dt <= 55) {
+          totalDistanceM += d;
+          const v = d / dt;
+          if (v > maxSpeedMps && v < 40) maxSpeedMps = v;
+        }
+        if (prev.altitude != null && p.altitude != null) {
+          const de = p.altitude - prev.altitude;
+          if (Math.abs(de) <= 80 && de >= 1.5) elevGainM += de;
+          else if (Math.abs(de) <= 80 && de <= -1.5) elevLossM += Math.abs(de);
+        }
+      }
+    }
+  } else {
+    totalDistanceM = (first.totalDistanceM || 0) + (second.totalDistanceM || 0);
+    elevGainM = (first.elevationGainM || 0) + (second.elevationGainM || 0);
+    elevLossM = (first.elevationLossM || 0) + (second.elevationLossM || 0);
+  }
+
+  const totalDurationSec = Math.max(
+    1,
+    Math.round((first.totalDurationSec || 0) + (second.totalDurationSec || 0))
+  );
+  const movingDurationSec =
+    deduped.length >= 2
+      ? computeMovingDurationSec(deduped, totalDurationSec)
+      : Math.max(
+          1,
+          Math.round(
+            (first.movingDurationSec ?? first.totalDurationSec ?? 0) +
+              (second.movingDurationSec ?? second.totalDurationSec ?? 0)
+          )
+        );
+  const averageSpeedMps =
+    movingDurationSec > 0 ? totalDistanceM / movingDurationSec : totalDistanceM / totalDurationSec;
+
+  const combinedNotes = [first.notes?.trim(), second.notes?.trim()].filter(Boolean).join('\n\n');
+  const combinedLaps = [
+    ...(first.lapMarkers ?? []),
+    ...(second.lapMarkers ?? []),
+  ].sort((a, b) => a.timestamp - b.timestamp);
+
+  const startTime =
+    deduped.length > 0 ? Math.min(first.startTime, deduped[0].timestamp) : first.startTime;
+  const endTime =
+    deduped.length > 0
+      ? Math.max(second.endTime ?? second.lastUpdated, deduped[deduped.length - 1].timestamp)
+      : Math.max(first.endTime ?? first.lastUpdated, second.endTime ?? second.lastUpdated);
+
+  const caloriesEst =
+    first.caloriesEst != null || second.caloriesEst != null
+      ? (first.caloriesEst ?? 0) + (second.caloriesEst ?? 0)
+      : estimateCalories(
+          {
+            ...first,
+            totalDistanceM,
+            totalDurationSec,
+            elevationGainM: elevGainM,
+          },
+          72
+        );
+
+  const mergedTitle =
+    first.title === second.title ? first.title : `${first.title} + ${second.title}`.slice(0, 90);
+
+  const primarySession: TrackingSession = {
+    ...first,
+    title: mergedTitle,
+    status: 'COMPLETED',
+    startTime,
+    endTime,
+    lastUpdated: Date.now(),
+    totalDurationSec,
+    movingDurationSec,
+    totalDistanceM: Math.round(totalDistanceM),
+    averageSpeedMps: Number(averageSpeedMps.toFixed(2)),
+    maximumSpeedMps: Number(maxSpeedMps.toFixed(2)),
+    elevationGainM: Math.round(elevGainM),
+    elevationLossM: Math.round(elevLossM),
+    startCoordinates:
+      deduped.length > 0
+        ? {latitude: deduped[0].latitude, longitude: deduped[0].longitude}
+        : first.startCoordinates,
+    endCoordinates:
+      deduped.length > 0
+        ? {
+            latitude: deduped[deduped.length - 1].latitude,
+            longitude: deduped[deduped.length - 1].longitude,
+          }
+        : second.endCoordinates ?? first.endCoordinates,
+    ...(second.endAddress ? {endAddress: second.endAddress} : {}),
+    ...(combinedNotes ? {notes: combinedNotes} : {}),
+    ...(combinedLaps.length > 0 ? {lapMarkers: combinedLaps} : {}),
+    ...(caloriesEst > 0 ? {caloriesEst: Math.round(caloriesEst)} : {}),
+    ...(hrCount > 0
+      ? {
+          avgHeartRateBpm: Math.round(hrSum / hrCount),
+          maxHeartRateBpm: maxHr,
+        }
+      : first.avgHeartRateBpm != null || second.avgHeartRateBpm != null
+        ? {
+            avgHeartRateBpm: Math.round(
+              ((first.avgHeartRateBpm ?? second.avgHeartRateBpm ?? 0) +
+                (second.avgHeartRateBpm ?? first.avgHeartRateBpm ?? 0)) /
+                2
+            ),
+            maxHeartRateBpm: Math.max(first.maxHeartRateBpm ?? 0, second.maxHeartRateBpm ?? 0),
+          }
+        : {}),
+    ...(pwrCount > 0
+      ? {
+          avgPowerWatts: Math.round(pwrSum / pwrCount),
+          maxPowerWatts: maxPwr,
+        }
+      : {}),
+    ...(cadCount > 0 ? {avgCadenceRpm: Math.round(cadSum / cadCount)} : {}),
+    schemaVersion: 3,
+  };
+
+  return {
+    primarySession,
+    secondarySessionId: second.id,
+    mergedPoints: deduped,
+  };
+}
+
+export function buildCourseFromWaypoints(
+  name: string,
+  waypoints: Array<{lat: number; lng: number}>,
+  targetSpeedMps = 5.5
+): import('../types/tracking').ActiveCourse | null {
+  if (waypoints.length < 2) return null;
+  let cumDist = 0;
+  const speed = Math.max(0.8, targetSpeedMps);
+  const points: import('../types/tracking').CoursePoint[] = waypoints.map((wp, idx) => {
+    if (idx > 0) {
+      cumDist += haversineMeters(
+        waypoints[idx - 1].lat,
+        waypoints[idx - 1].lng,
+        wp.lat,
+        wp.lng
+      );
+    }
+    return {
+      lat: Number(wp.lat.toFixed(6)),
+      lng: Number(wp.lng.toFixed(6)),
+      distM: Math.round(cumDist),
+      elapsedSec: Math.round(cumDist / speed),
+      elevM: null,
+    };
+  });
+
+  return {
+    id: `sketched-${Date.now()}`,
+    sourceSessionId: 'sketched',
+    name: name.trim().slice(0, 60) || 'Planned Route',
+    reversed: false,
+    distanceM: Math.round(cumDist),
+    durationSec: Math.max(1, Math.round(cumDist / speed)),
+    elevGainM: 0,
+    points,
+  };
+}
+
 
 
 

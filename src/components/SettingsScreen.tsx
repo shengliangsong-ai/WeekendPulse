@@ -19,6 +19,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {
+  getBackupReminderState,
+  loadLastBackupInfo,
+} from '../services/backupStatus';
 import {copyTextToClipboard} from '../services/clipboard';
 import {
   runElevationDiagnostic,
@@ -896,6 +900,22 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
               ))}
           </div>
         )}
+
+        {(() => {
+          const backup = getBackupReminderState(loadLastBackupInfo(), tripStorage.length);
+          return (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-center gap-2 ${
+                backup.overdue
+                  ? 'border-amber-200 bg-amber-50 text-amber-950'
+                  : 'border-slate-200 bg-slate-50 text-slate-600'
+              }`}
+            >
+              <Shield className={`w-3.5 h-3.5 shrink-0 ${backup.overdue ? 'text-amber-600' : 'text-emerald-600'}`} />
+              <span>{backup.label}</span>
+            </div>
+          );
+        })()}
 
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <button
