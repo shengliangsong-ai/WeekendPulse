@@ -153,6 +153,8 @@ class TrackingSessionController {
   private cadenceDeviceName: string | null = null;
   private nativeGeoStop: (() => Promise<void>) | null = null;
   private gpsProvider: 'native-background' | 'web-geolocation' = 'web-geolocation';
+  private simTimerId: number | null = null;
+  private simIndex = 0;
 
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -389,6 +391,109 @@ class TrackingSessionController {
       void this.acquireWakeLock();
     }
     this.emit();
+  }
+
+  async startSimulatedSession(
+    options?: {
+      title?: string;
+      activityType?: ActivityType;
+      gearId?: string;
+      coursePoints?: Array<{lat: number; lng: number; elevM?: number | null}>;
+    }
+  ): Promise<void> {
+    this.errorMessage = null;
+    this.maxDurationBanner = null;
+    this.recoverableSession = null;
+    this.interruptedSession = null;
+    this.stopGpsWatcher();
+
+    const now = Date.now();
+    const id = `trip-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const routePts =
+      options?.coursePoints && options.coursePoints.length >= 2
+        ? options.coursePoints
+        : [
+            {lat: 37.827, lng: -122.499, elevM: 48},
+            {lat: 37.8285, lng: -122.496, elevM: 64},
+            {lat: 37.8305, lng: -122.4925, elevM: 88},
+            {lat: 37.832, lng: -122.4885, elevM: 112},
+            {lat: 37.8312, lng: -122.484, elevM: 95},
+            {lat: 37.8295, lng: -122.48, elevM: 68},
+            {lat: 37.8268, lng: -122.478, elevM: 36},
+            {lat: 37.8255, lng: -122.482, elevM: 22},
+            {lat: 37.8248, lng: -122.488, elevM: 18},
+            {lat: 37.8258, lng: -122.494, elevM: 30},
+            {lat: 37.827, lng: -122.499, elevM: 48},
+          ];
+
+    const session: TrackingSession = {
+      id,
+      title: options?.title?.trim() || `Simulated ${options?.activityType === 'run' ? 'Run' : 'Ride'}`,
+      ...(options?.activityType ? {activityType: options.activityType} : {}),
+      ...(options?.gearId ? {gearId: options.gearId} : {}),
+      status: 'RECORDING',
+      startTime: now,
+      pausedTotalMs: 0,
+      lastUpdated: now,
+      totalDurationSec: 0,
+      totalDistanceM: 0,
+      averageSpeedMps: 0,
+      maximumSpeedMps: 0,
+      elevationGainM: 0,
+      elevationLossM: 0,
+      currentElevationM: routePts[0].elevM ?? null,
+      elevationSource: routePts[0].elevM != null ? 'cached-profile' : 'unavailable',
+      startCoordinates: null,
+      endCoordinates: null,
+      schemaVersion: 3,
+    };
+
+    this.session = session;
+    this.points = [];
+    this.currentSpeedMps = 0;
+    this.gpsAccuracyM = 5;
+    this.gpsStatus = 'locked';
+    this.lastFixAtMs = now;
+    this.lastMovingAtMs = now;
+    this.isAutoPaused = false;
+    this.status = 'RECORDING';
+    this.simIndex = 0;
+
+    await idbCache.saveTrackingSession(session);
+    this.startTicker();
+    this.emit();
+
+    const emitStep = () => {
+      if (this.status !== 'RECORDING' || !this.session) return;
+      const idx = this.simIndex % routePts.length;
+      const cur = routePts[idx];
+      const next = routePts[(idx + 1) % routePts.length];
+      const dLat = next.lat - cur.lat;
+      const dLng = next.lng - cur.lng;
+      const heading = ((Math.atan2(dLng, dLat) * 180) / Math.PI + 360) % 360;
+      const speedMps = options?.activityType === 'run' ? 3.2 : 6.8;
+      this.heartRateBpm = 128 + Math.round(Math.sin(this.simIndex * 0.45) * 14);
+      this.simIndex += 1;
+
+      const syntheticPos = {
+        timestamp: Date.now(),
+        coords: {
+          latitude: cur.lat,
+          longitude: cur.lng,
+          altitude: cur.elevM ?? 45 + Math.sin(this.simIndex * 0.5) * 20,
+          accuracy: 5,
+          altitudeAccuracy: 6,
+          speed: speedMps,
+          heading,
+        },
+        toJSON: () => ({}),
+      } as GeolocationPosition;
+
+      void this.handlePositionFix(syntheticPos);
+    };
+
+    emitStep();
+    this.simTimerId = window.setInterval(emitStep, 2000);
   }
 
   async pauseSession(): Promise<void> {
@@ -727,6 +832,10 @@ class TrackingSessionController {
   }
 
   private stopGpsWatcher() {
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+    }
     if (this.nativeGeoStop) {
       const stopFn = this.nativeGeoStop;
       this.nativeGeoStop = null;

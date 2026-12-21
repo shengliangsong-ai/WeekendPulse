@@ -85,3 +85,129 @@ The web build stays zero-dependency in browsers. Once your `ios/` folder exists 
 - When `VITE_API_BASE_URL` is set, all `/api/*`, `/ws/*`, and generated QR/invite share URLs automatically target that HTTPS/WSS origin instead of `capacitor://localhost`.
 - `server.ts` already allows CORS on `/api/*` for native Capacitor origins (`capacitor://localhost`, `ionic://localhost`, and `https://localhost`).
 - Purely offline features (GPS tracking, IndexedDB history, GPX/TCX/FIT import/export, Splits/Zones/Power analytics, video rendering, PDF/HTML export) work completely offline with zero server needed.
+
+---
+
+## 5. Offline Multi-Hop Mesh Radio Plugin (`MeshRelay`) — Zero LTE/5G
+
+Standard mobile web browsers cannot access Wi-Fi Direct or Bluetooth LE mesh relays without internet. `src/services/nativeBridge.ts` defines `NativeMeshRelayPluginLike` (`getNativeMeshRelayPlugin()`) and `src/services/meshChainSafety.ts` provides `MeshRelayRouter` (TTL forwarding, packet deduplication, room isolation).
+
+Register a Capacitor plugin named **`MeshRelay`** in your native shell to enable phone-to-phone chains (`p1 ↔ p2 ↔ … ↔ p20`) with zero cell signal:
+
+### iOS (Swift — Apple Multipeer Connectivity)
+```swift
+import Foundation
+import Capacitor
+import MultipeerConnectivity
+
+@objc(MeshRelayPlugin)
+public class MeshRelayPlugin: CAPPlugin, MCSessionDelegate, MCNearbyServiceAdvertiserDelegate, MCNearbyServiceBrowserDelegate {
+    private let serviceType = "wp-mesh" // <= 15 chars, lowercase/hyphen only
+    private var myPeerId: MCPeerID?
+    private var session: MCSession?
+    private var advertiser: MCNearbyServiceAdvertiser?
+    private var browser: MCNearbyServiceBrowser?
+    private var activeRoomId: String = ""
+
+    @objc func startMesh(_ call: CAPPluginCall) {
+        let roomId = call.getString("roomId") ?? ""
+        let peerId = call.getString("peerId") ?? UUID().uuidString
+        let displayName = call.getString("displayName") ?? "Hiker"
+        activeRoomId = roomId
+        let id = MCPeerID(displayName: "\(peerId.prefix(12)):\(displayName.prefix(16))")
+        myPeerId = id
+        let sess = MCSession(peer: id, securityIdentity: nil, encryptionPreference: .required)
+        sess.delegate = self
+        session = sess
+        let adv = MCNearbyServiceAdvertiser(peer: id, discoveryInfo: ["room": roomId], serviceType: serviceType)
+        adv.delegate = self
+        adv.startAdvertisingPeer()
+        advertiser = adv
+        let br = MCNearbyServiceBrowser(peer: id, serviceType: serviceType)
+        br.delegate = self
+        br.startBrowsingForPeers()
+        browser = br
+        call.resolve()
+    }
+
+    @objc func stopMesh(_ call: CAPPluginCall) {
+        advertiser?.stopAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        session?.disconnect()
+        advertiser = nil; browser = nil; session = nil
+        call.resolve()
+    }
+
+    @objc func broadcastPacket(_ call: CAPPluginCall) {
+        guard let sess = session, !sess.connectedPeers.isEmpty,
+              let json = call.getString("payloadJson"),
+              let data = json.data(using: .utf8) else { call.resolve(); return }
+        try? sess.send(data, toPeers: sess.connectedPeers, with: .reliable)
+        call.resolve()
+    }
+
+    public func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
+        if info?["room"] == activeRoomId, let sess = session {
+            browser.invitePeer(peerID, to: sess, withContext: nil, timeout: 15)
+        }
+    }
+    public func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
+        invitationHandler(true, session)
+    }
+    public func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        if let json = String(data: data, encoding: .utf8) {
+            notifyListeners("packet", data: ["roomId": activeRoomId, "payloadJson": json])
+        }
+    }
+    public func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
+        notifyListeners("peersChanged", data: ["roomId": activeRoomId, "nearbyPeerIds": session.connectedPeers.map { $0.displayName }])
+    }
+    public func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
+    public func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
+    public func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
+    public func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
+}
+```
+*(Add `NSLocalNetworkUsageDescription` and `NSBonjourServices` = `_wp-mesh._tcp` & `_wp-mesh._udp` to `Info.plist`.)*
+
+### Android (Kotlin — Google Nearby Connections `P2P_CLUSTER`)
+```kotlin
+// Gradle: implementation("com.google.android.gms:play-services-nearby:19.3.0")
+@CapacitorPlugin(name = "MeshRelay")
+class MeshRelayPlugin : Plugin() {
+    private val strategy = Strategy.P2P_CLUSTER
+    private val connectedEndpoints = mutableSetOf<String>()
+    private var activeRoomId = ""
+
+    @PluginMethod fun startMesh(call: PluginCall) {
+        activeRoomId = call.getString("roomId") ?: ""
+        val name = call.getString("displayName") ?: "Hiker"
+        val serviceId = "com.weekendpulse.mesh.$activeRoomId"
+        val client = Nearby.getConnectionsClient(context)
+        client.startAdvertising(name, serviceId, connCallback, AdvertisingOptions.Builder().setStrategy(strategy).build())
+        client.startDiscovery(serviceId, discCallback, DiscoveryOptions.Builder().setStrategy(strategy).build())
+        call.resolve()
+    }
+
+    @PluginMethod fun stopMesh(call: PluginCall) {
+        Nearby.getConnectionsClient(context).stopAllEndpoints()
+        connectedEndpoints.clear()
+        call.resolve()
+    }
+
+    @PluginMethod fun broadcastPacket(call: PluginCall) {
+        val json = call.getString("payloadJson") ?: return call.resolve()
+        if (connectedEndpoints.isNotEmpty()) {
+            Nearby.getConnectionsClient(context).sendPayload(
+                connectedEndpoints.toList(),
+                Payload.fromBytes(json.toByteArray(Charsets.UTF_8))
+            )
+        }
+        call.resolve()
+    }
+    // In connCallback / discCallback: auto-accept connections within same roomId and
+    // emit notifyListeners("packet", ...) when PayloadCallback.onPayloadReceived fires.
+}
+```
+
+> **Range reality:** Phone Wi-Fi Direct / BLE hops typically cover ~30–100 m in forest or canyon terrain. For 1–10+ km mountain spacing, pair phones with external **LoRa / Meshtastic** radios.

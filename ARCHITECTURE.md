@@ -4,89 +4,111 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 
 ---
 
-## 1. High-Level Architecture Diagram
+## 1. High-Level Architecture Diagram (Mermaid)
 
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│                        Browser / Home Screen PWA                           │
-│                                                                            │
-│  UI Screens (React 19 + Tailwind v4)                                       │
-│   ├─ TrackScreen         (Live GPS, BLE HR/PWR/CAD, Course, Laps, Dim)     │
-│   ├─ TripsScreen         (History, Log Activity, GPX/TCX/FIT, Insights)    │
-│   ├─ TripSummaryView     (Map, Charts, Auto-Laps, Turn GPX, Z1-Z7, Video)  │
-│   ├─ TripShowcaseView    (Editorial Template, PDF & Standalone HTML)       │
-│   ├─ MediaGalleryScreen  (Photos/Clips Search, Captions, Lightbox)         │
-│   ├─ LiveRoomScreen      (PTT Walkie-Talkie + Queue, Chat, 4-Cam WebRTC)   │
-│   ├─ SafetyModeScreen    (Discreet Photo Album Pad / Parent Monitor)       │
-│   └─ SettingsScreen      (Units, BLE HR/PWR/CAD, Runtime Diag, Privacy)    │
-│                                                                            │
-│  Client Services (Pure TypeScript, Zero Mandatory Cloud)                   │
-│   ├─ nativeBridge.ts                       (Capacitor API/WS/BG-GPS/BLE)   │
-│   ├─ sessionManager.ts + gpsFilter.ts      (Tracking, Laps & smoothing)    │
-│   ├─ wearableBluetooth.ts                  (BLE HR, Power & Cadence)       │
-│   ├─ fitParser.ts                          (Zero-dep binary .FIT decoder)  │
-│   ├─ stravaAnalytics.ts                    (Splits, Auto/Manual Laps, Climbs+VAM, GAP, Z1-Z7 Zones, Real/Est Power NP/IF/TSS, CTL/ATL/TSB, Turn-Cue Course GPX, Sport Breakdown, PR Matrix) │
-│   ├─ videoGenerator.ts + youtubeAuth.ts    (Canvas/MediaRecorder + OAuth)  │
-│   ├─ syncArchiveService.ts                 (SHA-256 ZIP, GPX/TCX/FIT)      │
-│   ├─ offlineMapPackService.ts              (Local GeoJSON vector + DEM)    │
-│   ├─ elevationService.ts + geocodingService.ts (Local-first + fallback)    │
-│   ├─ liveRoomClient.ts                     (WS PCM audio + WebRTC mesh)    │
-│   └─ safetyClient.ts                       (WS breadcrumbs + 15s audio)    │
-│                                                                            │
-│  On-Device Persistence                                                     │
-│   ├─ IndexedDB (BayPelotonDB) : sessions, gpsPoints, media, videos,        │
-│   │                             mapAssets, syncJobs, preferences           │
-│   └─ localStorage             : gear, goals/weight, privacyZones,          │
-│                                 segments, defaultSport, voiceCues, course  │
-└───────────────────┬───────────────────────────────┬────────────────────────┘
-                    │ HTTPS (Optional / On-Demand)  │ WSS (Optional / Live)
-                    ▼                               ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│                   server.ts (Express + ws, Single Process)                 │
-│                                                                            │
-│  REST Endpoints (Stateless / Short-TTL Disk)                               │
-│   ├─ GET  /api/health                  (Version & build check)             │
-│   ├─ GET  /api/elevation               (Cached Google Elevation proxy)     │
-│   └─ POST/GET /api/sync-relay*         (Chunked ZIP relay, 30m TTL, ≤250MB)│
-│        └─ data/sync-relay/             (Auto-pruned temp disk slots)       │
-│                                                                            │
-│  WebSocket Hubs (Ephemeral In-Memory State, No Database)                   │
-│   ├─ /ws/live-room  (Max 40 rooms, 100 peers/room, 4 cam streams, PTT)     │
-│   └─ /ws/safety     (2h TTL, 5m/20s breadcrumb dedupe, 12 audio clips)     │
-└────────────────────────────────────┬───────────────────────────────────────┘
-                                     │ Optional Direct Browser Calls
-                                     ▼
-        ┌────────────────────────────────────────────────────────┐
-        │ External Services (Optional & User-Initiated Only)     │
-        │  ├─ Google Elevation API (via /api/elevation proxy)    │
-        │  ├─ Google/YouTube OAuth (in-memory token only)        │
-        │  └─ WebRTC Google STUN (P2P video signaling only)      │
-        └────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+  subgraph Client["Browser / Installable PWA / Capacitor iOS & Android"]
+    direction TB
+    subgraph UI["UI Screens (React 19 + Tailwind v4)"]
+      Track["TrackScreen<br/>GPS · Simulator · BLE HR/PWR/CAD · Laps · Course"]
+      Trips["TripsScreen<br/>History · Merge · Import/Export · Backup Reminder"]
+      Summary["TripSummaryView<br/>Map · Charts · Wellness & BP · Video · Export Menu"]
+      Showcase["TripShowcaseView<br/>Editorial Template · PDF · HTML"]
+      Insights["TrainingInsightsPanel<br/>Goals · PRs · Gear Parts · Route Sketcher · Crew Hub"]
+      Live["LiveRoomScreen + ChainSafetyPanel<br/>Multi-Room Teams · Chain Safety · PTT · 4-Cam"]
+      Safety["SafetyModeScreen<br/>Discreet Photo Cover · Parent Monitor"]
+      Settings["SettingsScreen<br/>Units · BLE · Privacy Zones · Runtime Diag"]
+    end
+
+    subgraph Svc["Client Services (Pure TypeScript)"]
+      Bridge["nativeBridge.ts<br/>Capacitor API / WS / BG-GPS / BLE / MeshRelay"]
+      Session["sessionManager.ts + gpsFilter.ts<br/>Tracking · Simulator · Smoothing"]
+      Analytics["stravaAnalytics.ts<br/>Splits · Laps · GAP · Climbs · Z1-Z7 · Power · CTL/ATL/TSB"]
+      Formats["fitParser.ts + fitEncoder.ts<br/>syncArchiveService.ts (ZIP/GPX/TCX/FIT)"]
+      Media["videoGenerator.ts + storyCardExport.ts<br/>youtubeAuth.ts (In-Memory OAuth)"]
+      Offline["offlineMapPackService.ts<br/>elevationService.ts + backupStatus.ts"]
+      Comms["liveRoomClient.ts + multiRoomPool.ts<br/>meshChainSafety.ts + safetyClient.ts"]
+    end
+
+    subgraph Store["On-Device Local-First Storage"]
+      IDB[("IndexedDB (BayPelotonDB)<br/>sessions · gpsPoints · media · videos<br/>mapAssets · syncJobs · preferences")]
+      LS[("localStorage<br/>gear + parts · goals · privacyZones · rooms<br/>segments · course · lastBackup · crew")]
+    end
+
+    UI --> Svc
+    Svc --> Store
+  end
+
+  subgraph Server["server.ts (Express + ws, Stateless / Ephemeral)"]
+    REST["REST Endpoints<br/>GET /api/health<br/>GET /api/elevation<br/>POST/GET /api/sync-relay* (30m TTL, ≤250MB)<br/>GET /api/team/feed (bay-peloton-feed-v1)<br/>POST /api/crew/sync & /clone-route"]
+    WSLive["/ws/live-room<br/>In-Memory · ≤40 rooms · PTT · 4-cam signaling"]
+    WSSafe["/ws/safety<br/>In-Memory · 2h TTL · Breadcrumbs · 15s audio"]
+    TempDisk[("data/sync-relay/<br/>Auto-pruned temp ZIPs")]
+    REST --> TempDisk
+  end
+
+  subgraph Ext["Optional External Services (User-Initiated Only)"]
+    GElev["Google Elevation API"]
+    YT["Google / YouTube Data API v3"]
+    STUN["WebRTC Google STUN"]
+    Peers["Teammate BayPeloton /<br/>Weekend Pulse Nodes"]
+  end
+
+  Svc -->|"HTTPS (On-Demand)"| REST
+  Comms -->|"WSS (Live)"| WSLive
+  Comms -->|"WSS (Safety)"| WSSafe
+  REST --> GElev
+  REST -->|"Validated Public URLs"| Peers
+  Media -.->|"Direct OAuth"| YT
+  Comms -.->|"P2P Signaling"| STUN
+```
+
+### Data Flow & Federation Sequence (Mermaid)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor Rider as Rider (Phone / PWA)
+  participant Track as Track / Simulator
+  participant IDB as IndexedDB (Local)
+  participant Relay as server.ts (/api/sync-relay)
+  participant Desk as Computer Browser
+  participant Crew as Teammate Node (/api/team/feed)
+
+  Rider->>Track: Record live GPS/BLE or Simulate Demo Route
+  Track->>IDB: Save session, gpsPoints, media blobs
+  Note over Rider,IDB: Analytics, Wellness/BP, PRs & Video render run 100% locally
+
+  Rider->>Relay: Send to Computer (chunked SHA-256 ZIP, 30m TTL)
+  Relay-->>Rider: 6-digit code + QR
+  Desk->>Relay: GET /api/sync-relay/:code
+  Relay-->>Desk: Verified ZIP bundle
+  Desk->>IDB: Import transactionally (record lastBackup)
+
+  Desk->>Relay: POST /api/crew/sync (public URL)
+  Relay->>Crew: GET /api/team/feed (validated public host)
+  Crew-->>Relay: bay-peloton-feed-v1 JSON + shared routes
+  Relay-->>Desk: Sanitized crew totals & cloneable routes
 ```
 
 ---
 
-## 2. Architecture Differences: Weekend Pulse vs. Strava
+## 2. Architecture Comparison: Weekend Pulse vs. BayPeloton vs. Strava
 
-| Architecture Layer | Weekend Pulse | Strava | Key Difference / Impact |
+| Architecture Layer | Weekend Pulse (This App) | BayPeloton (Reference Node) | Strava |
 | :--- | :--- | :--- | :--- |
-| **Core Model** | Local-first PWA + optional stateless relay | Cloud-first multi-tenant SaaS platform | Zero account or server DB required in Weekend Pulse |
-| **Client Runtime** | React 19 + Vite + Service Worker (installable PWA) | Native iOS/Android apps + server-backed Web app | PWA installs instantly anywhere; native apps own OS background GPS |
-| **Primary Database** | Browser **IndexedDB** (`BayPelotonDB`) + `localStorage` | Distributed cloud databases (relational + spatial + object store) | Data stays private on-device; Strava syncs automatically across devices |
-| **Server State & Ops** | Single Node/Express process (`server.ts`), in-memory WS, 30-min temp ZIP disk | Microservices, message queues, persistent cloud pipelines | Tiny hosting footprint & cost; WS state resets on restart |
-| **Device Sync / Transfer** | 6-digit **Transfer Relay** (QR + chunked ZIP, SHA-256 verified, 30m TTL) | Always-on cloud API sync (Garmin, Wahoo, Coros, Apple Watch) | Manual phone→computer handoff vs. automatic wearable ingestion |
-| **Auth & Security** | No mandatory login; optional YouTube OAuth kept **in memory only** | Mandatory user account, OAuth/session tokens, cloud RBAC | Minimal attack surface; no cross-device password/account recovery |
-| **Background GPS & OS Access** | `watchPosition` + Wake Lock + checkpoint recovery | Native CoreLocation / Android Foreground Service | iOS Safari pauses web GPS when screen locks; native apps record continuously |
-| **Sensors & Telemetry** | GPS (web + **native `BackgroundGeolocation` hook**), Barometer, **BLE / CoreBLE HR (`0x180D`), Power (`0x1818`), & Cadence (`0x1816`)**, **Voice Split Cues**, **Auto/Manual Laps**, **`.FIT` Power/Cadence (NP/IF/TSS)** | GPS, HR, power meters, cadence, footpods, ANT+/BLE | Web + Capacitor native plugin adapters ready for iOS CoreBluetooth & background GPS |
-| **Analytics Compute** | **100% client-side** (`stravaAnalytics.ts`: Splits, **Auto & Manual Laps**, **Interactive HR/Power/Cadence Charts**, **Turn-Cue Course GPX & Ghost Pacer**, **All-Time PR Matrix**, **12-wk Sport Volume**, **Streaks**, **GAP**, **Relative Effort**, **CTL/ATL/TSB**, **Coggan Power Zones Z1–Z7**, **Real/Est Power Curve + FTP**, **Matched Compare**, **Climbs + VAM**, **Local Segments**) | Cloud batch + stream processing (Global Segments, GAP, Relative Effort, Fitness/Freshness, Matched Runs/Rides) | Near-full solo parity with zero paywall; no global stranger leaderboards |
-| **Maps & Heatmaps** | Cached local GeoJSON vector packs + **local SVG Personal Heatmap** (zero API quota) | Global vector tiles (Mapbox) + aggregated billions-of-tracks heatmaps | Works offline for $0; no global community route discovery |
-| **Privacy Zones** | **Client-side start/end circle trim** applied at GPX/TCX export (raw DB intact) | Server-side privacy zones masking public maps & shared feeds | User retains un-trimmed archive locally; no public map leaks |
-| **Data Formats & Portability** | **GPX, TCX & binary `.FIT` import & export** (CRC-16), Turn-Cue Course GPX, Splits/Trips CSV, ZIP+SHA-256, JSON, PDF, **PNG Story Card**, standalone HTML | GPX, TCX, FIT, bulk account export archive | Full round-trip Garmin/Wahoo/Zwift/Strava `.FIT` compatibility with zero lock-in |
-| **Video & Media Pipeline** | **On-device Canvas + MediaRecorder** (100× fast-forward map + photos + audio) + direct YouTube upload | Cloud photo/video attachments on activity feed (no route video renderer) | Built-in recap video creation with zero server encoding bill |
-| **Real-Time Group Comms** | `/ws/live-room`: server-gated 16 kHz PCM **walkie-talkie PTT + FIFO queue**, chat, **4-cam P2P WebRTC** | None (async comments & kudos only) | Built for live coordinated rides/events |
-| **Safety Architecture** | `/ws/safety`: **discreet Photo Album cover**, eyes-free trigger, live trail, **rolling 15s audio clips** (2h TTL) | **Beacon**: cloud SMS link showing live GPS dot | Discreet cover + rolling audio vs. native closed-phone SMS delivery |
-| **Video Scaling** | P2P WebRTC mesh (4 broadcasters; ~2–10 viewers smoothly) | Cloud CDN media fan-out (millions of viewers) | Weekend Pulse needs an SFU (LiveKit/Mux/Cloudflare) for 100+ live viewers |
-| **Monetization & Cost** | Free & open-source; near-zero infra cost (no DB/CDN encoding) | Subscription paywall (`Strava Summit/Premium`) funding cloud scale | Zero paywall for solo tracking; cloud scale requires recurring revenue |
+| **Core Model** | Local-first PWA + stateless relay & WS server | Personal JSON-disk node + Owner Passcode lock | Cloud-first multi-tenant SaaS |
+| **Primary Database** | Browser **IndexedDB** (`BayPelotonDB`) + `localStorage` | Server `./data/*.json` files + browser IndexedDB cache | Distributed cloud DBs (relational + spatial + object) |
+| **Auth & Security** | Zero mandatory login; in-memory YouTube OAuth | Server `scrypt` + HMAC Bearer Owner Passcode | Mandatory cloud account + RBAC |
+| **Sports & Wellness** | **10 sports** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Ski`, `Golf`, `Boat`, `Drive`, `Other`), RPE, **Wellness (1–5)** & **BP** | 8 sports (`Cycling`, `Hiking`, `Golf`, `Driving`, `Boating`, `Skiing`, `Running`, `Other`), Wellness & BP | 30+ sports, RPE, no BP/wellness readiness check-in |
+| **Live Tracking & Demo** | Live GPS/BLE (HR, Power, Cadence), **Route Simulator**, Ghost Pacer, Voice Splits, Auto/Manual Laps, Capacitor hooks | Live GPS + Routes API + **Ride Simulator** + BLE HR | Native CoreLocation/Foreground Service + ANT+/BLE |
+| **Maps & Route Planning** | Offline GeoJSON vector packs, **Personal SVG Heatmap**, **Offline Route Sketcher** (Turn-Cue GPX) | Google Maps JS + Routes API Builder | Global vector tiles (Mapbox) + route builder |
+| **Crew Federation** | **Crew Hub** (`bay-peloton-feed-v1` sync + route cloning via safe proxy + `team-links.json`) | **Team Hub** (`/api/team/feed` + route cloning + RSVP + 100-member leaderboard) | Social clubs, feed, kudos, global segments |
+| **Analytics Compute** | Splits, Auto/Manual Laps, Climbs+VAM, GAP, Z1–Z7, Real/Est Power (`NP`/`IF`/`TSS`), `CTL`/`ATL`/`TSB`, Local Segments | Distance/elevation totals, elevation/HR charts, leaderboards | Cloud segments, GAP, Relative Effort, Fitness/Freshness |
+| **Data Portability** | **GPX, TCX & binary `.FIT` import/export**, Turn-Cue & Reverse GPX, Merge 2 Trips, CSV, ZIP+SHA-256, PDF, **PNG Story Card**, HTML | JSON backup/restore, GPX/route share links | GPX, TCX, FIT, bulk export |
+| **Video & Comms** | **100× Canvas/MediaRecorder** + YouTube OAuth + **PTT Walkie-Talkie / 4-cam WebRTC** + **Discreet Safety Mode** | Canvas flyover video + YouTube OAuth | Photo/video feed attachments + Beacon SMS |
+| **Monetization & Cost** | Free & open-source; near-zero infra | Free personal node ($0/weekend within Maps free cap) | Subscription paywall (`Premium`) |
 
 ---
 
@@ -125,8 +147,12 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 | `weekend_pulse_voice_cues_v1` | `localStorage` | Opt-in Web Speech API voice split announcement toggle on `TrackScreen` |
 | `weekend_pulse_active_course_v1` | `localStorage` | Saved followable course (`ActiveCourse` from past trips or **Offline Route Sketcher**) for live Ghost Pacer on `TrackScreen` |
 | `weekend_pulse_last_backup_v1` | `localStorage` | Last ZIP or Transfer Relay backup timestamp & reminder state (`14-day` overdue nudge) |
+| `weekend_pulse_joined_rooms_v1` | `localStorage` | Saved simultaneous Virtual Safe Team room memberships (max `5` rooms) |
+| `weekend_pulse_hop_range_m_v1` | `localStorage` | Selected peer-to-peer safe hop range (`50 m`, `100 m`, `200 m`, or `500 m`) |
 
 > **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), grouped **`Import / Export ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
+
+> **Chain Mesh Safety & Multi-Room Virtual Safe Teams:** `meshChainSafety.ts` computes connected peer-to-peer chains (`p1 ↔ p2 ↔ … ↔ p20`) from Haversine distances, flags bridge cut-edges (Tarjan's algorithm) and stretching links (`≥80%` range), and alerts isolated hikers with exact distance and compass bearing back to the nearest main-group member (haptic + optional voice alert). `multiRoomPool.ts` maintains up to `5` concurrent `/ws/live-room` WebSocket connections so users can join, leave, and switch across multiple Virtual Safe Team rooms simultaneously while keeping GPS sharing, unread badges, and separation alerts live in every room. `MeshRelayRouter` + `getNativeMeshRelayPlugin()` define the drop-in contract for zero-LTE native Capacitor builds (Apple Multipeer Connectivity / Google Nearby Connections).
 
 ---
 
@@ -134,6 +160,7 @@ Weekend Pulse is a **local-first, offline-capable PWA** paired with a **stateles
 
 | Area | Current Constraint | Upgrade Path if Needed |
 | :--- | :--- | :--- |
+| **Offline Phone-to-Phone Mesh (No LTE/5G)** | Web browsers cannot run Wi-Fi Direct or Bluetooth LE mesh relays without internet | Install native Capacitor iOS/Android shell implementing `MeshRelay` plugin (Apple Multipeer Connectivity / Google Nearby Connections `P2P_CLUSTER`, ~50–100 m hops; or external LoRa/Meshtastic radios for multi-km trails) |
 | **Locked-Screen GPS / Safety** | iOS Safari suspends web GPS & mic after screen lock; OS privacy dots cannot be hidden | Wrap in a native Capacitor/iOS/Android shell with background location & push notifications |
 | **Closed-App Safety Alerts** | Parent monitor tab must stay open or allow browser notifications | Add Web Push (VAPID) + SMS provider (e.g., Twilio) |
 | **Cross-Device Auto-Sync** | Manual 6-digit relay or ZIP file between devices | Add opt-in encrypted cloud backup (e.g., Firestore/Drive) |

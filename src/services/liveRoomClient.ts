@@ -195,6 +195,8 @@ class LiveRoomClient {
   private lastLocationSentAt = 0;
   private lastStatsSentAt = 0;
   private lastStatsStatus: LiveTrackingState | null = null;
+  private geoWatchId: number | null = null;
+  private locationListeners = new Set<(lat: number, lng: number, accuracyM?: number | null) => void>();
 
   private snapshot: LiveRoomStateSnapshot = {
     connectionStatus: 'disconnected',
@@ -242,6 +244,19 @@ class LiveRoomClient {
 
   getSnapshot(): LiveRoomStateSnapshot {
     return this.snapshot;
+  }
+
+  getClientId(): string {
+    return this.clientId;
+  }
+
+  subscribeLocation(
+    listener: (lat: number, lng: number, accuracyM?: number | null) => void
+  ): () => void {
+    this.locationListeners.add(listener);
+    return () => {
+      this.locationListeners.delete(listener);
+    };
   }
 
   getVideoSnapshot() {
@@ -470,6 +485,7 @@ class LiveRoomClient {
       this.reconnectTimer = null;
     }
     this.stopMicCapture();
+    this.stopLocationWatch();
     this.stopLocalVideoInternal(false);
     this.closeAllVideoConnections();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -907,16 +923,24 @@ class LiveRoomClient {
     this.emit();
     if (!enabled) {
       this.lastLocationSentAt = 0;
+      this.stopLocationWatch();
       if (this.snapshot.connectionStatus === 'connected') {
         this.send({type: 'location:clear'});
       }
       return;
     }
+    this.startLocationWatch();
+  }
+
+  private startLocationWatch(): void {
     if (
-      typeof navigator !== 'undefined' &&
-      navigator.geolocation &&
-      typeof navigator.geolocation.getCurrentPosition === 'function'
+      typeof navigator === 'undefined' ||
+      !navigator.geolocation ||
+      this.geoWatchId !== null
     ) {
+      return;
+    }
+    if (typeof navigator.geolocation.getCurrentPosition === 'function') {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
           if (
@@ -942,6 +966,42 @@ class LiveRoomClient {
         {enableHighAccuracy: true, timeout: 10_000, maximumAge: 10_000}
       );
     }
+    if (typeof navigator.geolocation.watchPosition === 'function') {
+      try {
+        this.geoWatchId = navigator.geolocation.watchPosition(
+          (pos) => {
+            if (
+              !this.snapshot.shareLocationEnabled ||
+              this.snapshot.connectionStatus !== 'connected'
+            ) {
+              return;
+            }
+            this.syncLocation(
+              pos.coords.latitude,
+              pos.coords.longitude,
+              pos.coords.accuracy
+            );
+          },
+          () => {
+            // Keep silent on transient watch misses; manual toggle surfaces permission denials
+          },
+          {enableHighAccuracy: true, timeout: 15_000, maximumAge: 8_000}
+        );
+      } catch {
+        this.geoWatchId = null;
+      }
+    }
+  }
+
+  private stopLocationWatch(): void {
+    if (this.geoWatchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(this.geoWatchId);
+      } catch {
+        // Ignore clearWatch errors
+      }
+      this.geoWatchId = null;
+    }
   }
 
   syncLocation(lat: number, lng: number, accuracyM?: number | null): void {
@@ -960,6 +1020,9 @@ class LiveRoomClient {
       lng,
       ...(accuracyM != null && Number.isFinite(accuracyM) ? {accuracyM} : {}),
     });
+    for (const listener of this.locationListeners) {
+      listener(lat, lng, accuracyM);
+    }
   }
 
   setGroupLabel(rawLabel: string): void {

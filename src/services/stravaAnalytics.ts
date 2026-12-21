@@ -28,6 +28,10 @@ export const ACTIVITY_TYPES: ActivityTypeMeta[] = [
   {id: 'hike', label: 'Hike', shortLabel: 'Hike', isPaceSport: true, metBase: 6.0},
   {id: 'walk', label: 'Walk', shortLabel: 'Walk', isPaceSport: true, metBase: 3.5},
   {id: 'ebike', label: 'E-Bike', shortLabel: 'E-Bike', isPaceSport: false, metBase: 4.5},
+  {id: 'ski', label: 'Ski / Snow', shortLabel: 'Ski', isPaceSport: false, metBase: 7.0},
+  {id: 'golf', label: 'Golf', shortLabel: 'Golf', isPaceSport: false, metBase: 3.8},
+  {id: 'boat', label: 'Boating / Paddle', shortLabel: 'Boat', isPaceSport: false, metBase: 4.0},
+  {id: 'drive', label: 'Scenic Drive', shortLabel: 'Drive', isPaceSport: false, metBase: 1.5},
   {id: 'other', label: 'Other Sport', shortLabel: 'Other', isPaceSport: false, metBase: 5.5},
 ];
 
@@ -42,6 +46,10 @@ export function inferActivityType(session: TrackingSession): ActivityType {
   if (title.includes('hike') || title.includes('trail')) return 'hike';
   if (title.includes('walk') || title.includes('stroll')) return 'walk';
   if (title.includes('e-bike') || title.includes('ebike')) return 'ebike';
+  if (title.includes('ski') || title.includes('snow')) return 'ski';
+  if (title.includes('golf')) return 'golf';
+  if (title.includes('boat') || title.includes('kayak') || title.includes('paddle') || title.includes('sail')) return 'boat';
+  if (title.includes('drive') || title.includes('road trip')) return 'drive';
   if (title.includes('ride') || title.includes('bike') || title.includes('cycl')) return 'ride';
   if (session.averageSpeedMps > 0 && session.averageSpeedMps < 1.8) return 'walk';
   if (session.averageSpeedMps >= 1.8 && session.averageSpeedMps < 4.2) return 'run';
@@ -2090,6 +2098,10 @@ const SPORT_COLOR_MAP: Record<ActivityType, string> = {
   hike: 'bg-teal-600',
   walk: 'bg-sky-500',
   ebike: 'bg-orange-500',
+  ski: 'bg-indigo-500',
+  golf: 'bg-lime-600',
+  boat: 'bg-cyan-500',
+  drive: 'bg-violet-500',
   other: 'bg-slate-400',
 };
 
@@ -2680,6 +2692,38 @@ export function buildCourseFromWaypoints(
     durationSec: Math.max(1, Math.round(cumDist / speed)),
     elevGainM: 0,
     points,
+  };
+}
+
+export function computeWellnessSummary(sessions: TrackingSession[]): {
+  count: number;
+  avgStressReset: number;
+  avgJoyScore: number;
+  avgMondayReadiness: number;
+  latestBp: {systolic: number; diastolic: number; title: string} | null;
+} {
+  let count = 0;
+  let stressSum = 0;
+  let joySum = 0;
+  let readySum = 0;
+  let latestBp: {systolic: number; diastolic: number; title: string} | null = null;
+  for (const s of sessions) {
+    if (s.wellness) {
+      count += 1;
+      stressSum += s.wellness.stressReset;
+      joySum += s.wellness.joyScore;
+      readySum += s.wellness.mondayReadiness;
+    }
+    if (!latestBp && s.systolicMmHg && s.diastolicMmHg) {
+      latestBp = {systolic: s.systolicMmHg, diastolic: s.diastolicMmHg, title: s.title};
+    }
+  }
+  return {
+    count,
+    avgStressReset: count > 0 ? Number((stressSum / count).toFixed(1)) : 0,
+    avgJoyScore: count > 0 ? Number((joySum / count).toFixed(1)) : 0,
+    avgMondayReadiness: count > 0 ? Number((readySum / count).toFixed(1)) : 0,
+    latestBp,
   };
 }
 

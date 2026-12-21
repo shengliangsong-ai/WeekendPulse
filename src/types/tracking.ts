@@ -7,7 +7,17 @@ export type TrackingStatus =
 
 export type SpeedUnit = 'mph' | 'kmh';
 
-export type ActivityType = 'ride' | 'run' | 'walk' | 'hike' | 'ebike' | 'other';
+export type ActivityType =
+  | 'ride'
+  | 'run'
+  | 'walk'
+  | 'hike'
+  | 'ebike'
+  | 'golf'
+  | 'drive'
+  | 'boat'
+  | 'ski'
+  | 'other';
 
 export type ElevationSource =
   | 'gps-altitude'
@@ -60,7 +70,37 @@ export interface TrackingSession {
   maxPowerWatts?: number;
   normalizedPowerWatts?: number;
   lapMarkers?: Array<{timestamp: number; label?: string}>;
+  wellness?: WellnessCheckIn;
+  systolicMmHg?: number;
+  diastolicMmHg?: number;
   schemaVersion: 3;
+}
+
+export interface WellnessCheckIn {
+  stressReset: number; // 1–5
+  joyScore: number; // 1–5
+  mondayReadiness: number; // 1–5
+}
+
+export interface CrewRoutePreview {
+  id: string;
+  name: string;
+  activityType?: string;
+  region?: string;
+  distanceMi?: number;
+  elevationGainFt?: number;
+}
+
+export interface CrewMemberLink {
+  id: string;
+  name: string;
+  url: string;
+  addedAt: number;
+  lastSyncedAt?: number;
+  totalDistanceMi?: number;
+  totalElevationFt?: number;
+  totalCompletedEvents?: number;
+  routes?: CrewRoutePreview[];
 }
 
 export interface GearComponent {

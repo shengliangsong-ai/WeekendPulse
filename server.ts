@@ -1,8 +1,10 @@
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {createServer as createViteServer} from 'vite';
@@ -618,6 +620,238 @@ async function startServer() {
       `attachment; filename="weekend-pulse-sync-${code}.zip"`
     );
     res.sendFile(zipPath);
+  });
+
+  // === BayPeloton / Weekend Pulse Crew Federation (Read-Only + Safe Outbound Proxy) ===
+  function isPrivateOrReservedIp(ip: string): boolean {
+    if (net.isIPv4(ip)) {
+      const parts = ip.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (net.isIPv6(ip)) {
+      const norm = ip.toLowerCase();
+      if (norm === '::1' || norm === '::' || norm.startsWith('fc') || norm.startsWith('fd')) {
+        return true;
+      }
+      if (
+        norm.startsWith('fe80:') ||
+        norm.startsWith('::ffff:') ||
+        norm.startsWith('64:ff9b:')
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function validatePublicCrewUrl(rawUrl: string): Promise<URL> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      throw new Error('Enter a valid https:// website URL.');
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Only http:// and https:// URLs are supported.');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      throw new Error('Local or private network URLs are not allowed.');
+    }
+    if (net.isIP(host)) {
+      if (isPrivateOrReservedIp(host)) {
+        throw new Error('Private or reserved IP addresses are not allowed.');
+      }
+    } else {
+      const addrs = await dns.lookup(host, {all: true, verbatim: true}).catch(() => []);
+      if (addrs.length === 0) {
+        throw new Error('Could not resolve teammate hostname.');
+      }
+      for (const entry of addrs) {
+        if (isPrivateOrReservedIp(entry.address)) {
+          throw new Error('Teammate URL resolves to a private network address.');
+        }
+      }
+    }
+    parsed.hash = '';
+    parsed.search = '';
+    return parsed;
+  }
+
+  app.get('/api/team/feed', (_req, res) => {
+    res.json({
+      schema: 'bay-peloton-feed-v1',
+      owner: {
+        name: 'Weekend Pulse Node',
+        tagline: 'Local-first offline GPS, analytics, video & crew comms',
+      },
+      summary: {
+        totalDistanceMi: 0,
+        totalElevationFt: 0,
+        totalCompletedEvents: 0,
+        totalRiders: 1,
+      },
+      recentEvents: [],
+      routes: [],
+      appVersion: APP_VERSION,
+      generatedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/crew/sync', express.json({limit: '16kb'}), async (req, res) => {
+    const rawUrl = String((req.body as {url?: unknown})?.url ?? '');
+    try {
+      const base = await validatePublicCrewUrl(rawUrl);
+      const feedUrl = new URL('/api/team/feed', base.origin);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const upstream = await fetch(feedUrl.toString(), {
+          signal: ctrl.signal,
+          redirect: 'manual',
+          headers: {Accept: 'application/json'},
+        });
+        if (!upstream.ok) {
+          res.status(502).json({error: `Teammate site responded with HTTP ${upstream.status}.`});
+          return;
+        }
+        const text = await upstream.text();
+        if (text.length > 512 * 1024) {
+          res.status(502).json({error: 'Teammate feed response is too large.'});
+          return;
+        }
+        const data = JSON.parse(text) as {
+          schema?: string;
+          owner?: {name?: string};
+          summary?: {
+            totalDistanceMi?: number;
+            totalElevationFt?: number;
+            totalCompletedEvents?: number;
+          };
+          routes?: Array<{
+            id?: string;
+            name?: string;
+            activityType?: string;
+            region?: string;
+            distanceMi?: number;
+            elevationGainFt?: number;
+          }>;
+        };
+        if (data.schema !== 'bay-peloton-feed-v1') {
+          res.status(502).json({error: 'Endpoint is not a compatible BayPeloton / Weekend Pulse feed.'});
+          return;
+        }
+        const routes = Array.isArray(data.routes)
+          ? data.routes
+              .filter((r) => r && typeof r.id === 'string' && typeof r.name === 'string')
+              .slice(0, 12)
+              .map((r) => ({
+                id: String(r.id).slice(0, 80),
+                name: String(r.name).slice(0, 80),
+                activityType: typeof r.activityType === 'string' ? r.activityType.slice(0, 24) : undefined,
+                region: typeof r.region === 'string' ? r.region.slice(0, 40) : undefined,
+                distanceMi: typeof r.distanceMi === 'number' && Number.isFinite(r.distanceMi) ? r.distanceMi : undefined,
+                elevationGainFt: typeof r.elevationGainFt === 'number' && Number.isFinite(r.elevationGainFt) ? r.elevationGainFt : undefined,
+              }))
+          : [];
+        res.json({
+          ownerName: typeof data.owner?.name === 'string' ? data.owner.name.slice(0, 60) : base.hostname,
+          origin: base.origin,
+          totalDistanceMi: Number(data.summary?.totalDistanceMi ?? 0) || 0,
+          totalElevationFt: Math.round(Number(data.summary?.totalElevationFt ?? 0) || 0),
+          totalCompletedEvents: Math.round(Number(data.summary?.totalCompletedEvents ?? 0) || 0),
+          routes,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Unable to sync teammate URL.'});
+    }
+  });
+
+  app.post('/api/crew/clone-route', express.json({limit: '16kb'}), async (req, res) => {
+    const body = req.body as {url?: unknown; routeId?: unknown};
+    const rawUrl = String(body?.url ?? '');
+    const routeId = String(body?.routeId ?? '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(routeId)) {
+      res.status(400).json({error: 'Invalid route ID.'});
+      return;
+    }
+    try {
+      const base = await validatePublicCrewUrl(rawUrl);
+      const routeUrl = new URL(`/api/routes/${encodeURIComponent(routeId)}`, base.origin);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const upstream = await fetch(routeUrl.toString(), {
+          signal: ctrl.signal,
+          redirect: 'manual',
+          headers: {Accept: 'application/json'},
+        });
+        if (!upstream.ok) {
+          res.status(502).json({error: `Could not fetch route (HTTP ${upstream.status}).`});
+          return;
+        }
+        const text = await upstream.text();
+        if (text.length > 1024 * 1024) {
+          res.status(502).json({error: 'Route payload exceeds 1 MB limit.'});
+          return;
+        }
+        const data = JSON.parse(text) as {
+          id?: string;
+          name?: string;
+          distanceMi?: number;
+          elevationGainFt?: number;
+          estimatedDurationMin?: number;
+          path?: Array<{lat?: number; lng?: number}>;
+          elevationProfile?: Array<{lat?: number; lng?: number; elevationFt?: number; distanceMi?: number}>;
+        };
+        const rawPath = Array.isArray(data.elevationProfile) && data.elevationProfile.length >= 2
+          ? data.elevationProfile.map((p) => ({
+              lat: Number(p.lat),
+              lng: Number(p.lng),
+              elevM: typeof p.elevationFt === 'number' && Number.isFinite(p.elevationFt)
+                ? Number((p.elevationFt * 0.3048).toFixed(1))
+                : null,
+            }))
+          : Array.isArray(data.path)
+            ? data.path.map((p) => ({
+                lat: Number(p.lat),
+                lng: Number(p.lng),
+                elevM: null,
+              }))
+            : [];
+        const cleanPath = rawPath
+          .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180)
+          .slice(0, 600);
+        if (cleanPath.length < 2) {
+          res.status(502).json({error: 'Teammate route did not include valid GPS coordinates.'});
+          return;
+        }
+        res.json({
+          id: routeId,
+          name: typeof data.name === 'string' ? data.name.slice(0, 80) : 'Crew Route',
+          distanceMi: Number(data.distanceMi ?? 0) || 0,
+          elevationGainFt: Math.round(Number(data.elevationGainFt ?? 0) || 0),
+          estimatedDurationMin: Math.round(Number(data.estimatedDurationMin ?? 60) || 60),
+          points: cleanPath,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      res.status(400).json({error: err instanceof Error ? err.message : 'Unable to clone route.'});
+    }
   });
 
   const httpServer = http.createServer(app);

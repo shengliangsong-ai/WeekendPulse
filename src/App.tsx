@@ -26,6 +26,10 @@ import {formatElapsedClock} from './services/gpsFilter';
 import {idbCache} from './services/indexedDb';
 import {liveRoomClient} from './services/liveRoomClient';
 import {
+  multiRoomPool,
+  type CompanionRoomStatus,
+} from './services/multiRoomPool';
+import {
   APP_VERSION,
   reloadToLatestVersion,
   subscribePwaUpdate,
@@ -113,6 +117,9 @@ export default function App() {
   );
   const [liveRoomSnap, setLiveRoomSnap] = useState<LiveRoomStateSnapshot>(() =>
     liveRoomClient.getSnapshot()
+  );
+  const [joinedRooms, setJoinedRooms] = useState<CompanionRoomStatus[]>(() =>
+    multiRoomPool.getStatuses()
   );
   const [safetySnap, setSafetySnap] = useState<SafetyClientSnapshot>(() =>
     safetyClient.getSnapshot()
@@ -208,12 +215,50 @@ export default function App() {
   };
 
   useEffect(() => {
+    const unsubPool = multiRoomPool.subscribe(setJoinedRooms);
+    const unsubLoc = liveRoomClient.subscribeLocation((lat, lng, accuracyM) => {
+      multiRoomPool.broadcastLocation(lat, lng, accuracyM);
+    });
+    return () => {
+      unsubPool();
+      unsubLoc();
+    };
+  }, []);
+
+  useEffect(() => {
+    multiRoomPool.syncActiveRoom({
+      activeRoomId: liveRoomSnap.roomId,
+      displayName: liveRoomSnap.displayName,
+      shareLocationEnabled: liveRoomSnap.shareLocationEnabled,
+    });
+    setJoinedRooms(multiRoomPool.getStatuses());
+  }, [
+    liveRoomSnap.roomId,
+    liveRoomSnap.displayName,
+    liveRoomSnap.shareLocationEnabled,
+    liveRoomSnap.peers,
+  ]);
+
+  useEffect(() => {
+    if (joinedRooms.length === 0) return;
+    const id = window.setInterval(() => {
+      setJoinedRooms(multiRoomPool.getStatuses());
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [joinedRooms.length]);
+
+  useEffect(() => {
     if (
       liveRoomSnap.shareLocationEnabled &&
       liveRoomSnap.connectionStatus === 'connected' &&
       snapshot.lastPoint
     ) {
       liveRoomClient.syncLocation(
+        snapshot.lastPoint.latitude,
+        snapshot.lastPoint.longitude,
+        snapshot.gpsAccuracyM
+      );
+      multiRoomPool.broadcastLocation(
         snapshot.lastPoint.latitude,
         snapshot.lastPoint.longitude,
         snapshot.gpsAccuracyM
@@ -539,37 +584,51 @@ export default function App() {
               : -1;
             const countdownActive = Boolean(ev && countdownMs > -3000);
             const countdownSec = Math.max(0, Math.ceil(countdownMs / 1000));
+            const separatedRoom = joinedRooms.find((r) => r.selfIsolated) ?? null;
+            const activeRoomMeta = joinedRooms.find((r) => r.roomId === liveRoomSnap.roomId);
             return (
-              <div className="w-full border-t border-slate-200 bg-slate-900 text-white px-4 py-1.5 text-xs flex items-center justify-between gap-3">
+              <div
+                className={`w-full border-t text-white px-4 py-1.5 text-xs flex items-center justify-between gap-3 ${
+                  separatedRoom
+                    ? 'border-rose-700 bg-rose-600'
+                    : 'border-slate-200 bg-slate-900'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => setActiveTab('live')}
-                  className="flex items-center gap-2 min-w-0 hover:text-amber-300 transition-colors"
+                  className="flex items-center gap-2 min-w-0 hover:text-amber-200 transition-colors"
                 >
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      countdownActive
-                        ? 'bg-amber-400 animate-ping'
-                        : speaker
-                          ? 'bg-rose-500 animate-pulse'
-                          : 'bg-emerald-400'
+                      separatedRoom
+                        ? 'bg-white animate-ping'
+                        : countdownActive
+                          ? 'bg-amber-400 animate-ping'
+                          : speaker
+                            ? 'bg-rose-500 animate-pulse'
+                            : 'bg-emerald-400'
                     }`}
                   />
                   <span className="font-mono font-bold text-amber-300 shrink-0">
-                    {liveRoomSnap.roomId}
+                    {separatedRoom
+                      ? separatedRoom.label || separatedRoom.roomId
+                      : activeRoomMeta?.label || liveRoomSnap.roomId}
                   </span>
-                  <span className="truncate text-slate-200">
-                    {countdownActive
-                      ? countdownMs > 0
-                        ? `Starting in ${countdownSec}…`
-                        : 'GO! Event started'
-                      : iAmTalking
-                        ? 'You are talking'
-                        : speaker
-                          ? `${speaker.name} is talking`
-                          : 'Channel open'}
+                  <span className="truncate text-slate-100">
+                    {separatedRoom
+                      ? separatedRoom.alertSummary || 'Out of team range — walk back'
+                      : countdownActive
+                        ? countdownMs > 0
+                          ? `Starting in ${countdownSec}…`
+                          : 'GO! Event started'
+                        : iAmTalking
+                          ? 'You are talking'
+                          : speaker
+                            ? `${speaker.name} is talking`
+                            : 'Channel open'}
                   </span>
-                  {liveRoomSnap.unreadCount > 0 && (
+                  {liveRoomSnap.unreadCount > 0 && !separatedRoom && (
                     <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono shrink-0">
                       {liveRoomSnap.unreadCount} new
                     </span>

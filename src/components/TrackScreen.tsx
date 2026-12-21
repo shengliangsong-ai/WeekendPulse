@@ -832,6 +832,37 @@ export function TrackScreen({
             )}
           </button>
 
+          {!hasActiveOrPaused && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={async () => {
+                setActionBusy(true);
+                try {
+                  triggerHaptic('light');
+                  await trackingSessionController.startSimulatedSession({
+                    title: optionalTitle.trim() || undefined,
+                    activityType: selectedSport,
+                    gearId: selectedGearId || undefined,
+                    coursePoints: activeCourse?.points,
+                  });
+                  setOptionalTitle('');
+                  setShowTitleInput(false);
+                } finally {
+                  setActionBusy(false);
+                }
+              }}
+              className="w-full min-h-[38px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+            >
+              <Compass className="w-3.5 h-3.5 text-sky-600" />
+              <span>
+                {activeCourse
+                  ? `Simulate Active Course (${activeCourse.name})`
+                  : 'Simulate Demo Route (Test GPS, Charts & Video)'}
+              </span>
+            </button>
+          )}
+
           {hasActiveOrPaused && (
             <div className="grid grid-cols-3 gap-2.5">
               <button

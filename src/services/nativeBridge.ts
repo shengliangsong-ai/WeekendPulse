@@ -100,6 +100,7 @@ export interface NativeCapabilitiesSummary {
   apiBaseUrl: string | null;
   hasBackgroundGeolocationPlugin: boolean;
   hasBluetoothLePlugin: boolean;
+  hasMeshRelayPlugin: boolean;
 }
 
 export function getNativeCapabilities(): NativeCapabilitiesSummary {
@@ -110,6 +111,7 @@ export function getNativeCapabilities(): NativeCapabilitiesSummary {
     apiBaseUrl: base || null,
     hasBackgroundGeolocationPlugin: isNativePluginAvailable('BackgroundGeolocation'),
     hasBluetoothLePlugin: isNativePluginAvailable('BluetoothLe'),
+    hasMeshRelayPlugin: isNativePluginAvailable('MeshRelay'),
   };
 }
 
@@ -154,6 +156,27 @@ export interface NativeBluetoothLePluginLike {
   stopNotifications: (options: {deviceId: string; service: string; characteristic: string}) => Promise<void>;
 }
 
+export interface NativeMeshRelayPluginLike {
+  /**
+   * Starts native peer-to-peer advertising/discovery scoped to a room/team ID.
+   * iOS implementation wraps Apple Multipeer Connectivity; Android wraps Google Nearby Connections (P2P_CLUSTER).
+   */
+  startMesh: (options: {roomId: string; peerId: string; displayName: string}) => Promise<void>;
+  stopMesh: (options: {roomId: string}) => Promise<void>;
+  /**
+   * Broadcasts a compact serialized packet to directly connected nearby peers (for TTL multi-hop forwarding).
+   */
+  broadcastPacket: (options: {roomId: string; payloadJson: string}) => Promise<void>;
+  addListener?: (
+    eventName: 'packet' | 'peersChanged',
+    listener: (data: {
+      roomId: string;
+      payloadJson?: string;
+      nearbyPeerIds?: string[];
+    }) => void
+  ) => Promise<{remove: () => Promise<void>}>;
+}
+
 function getCapacitorPlugin<T>(name: string): T | null {
   if (!isNativePluginAvailable(name)) return null;
   const plugins = (Capacitor as unknown as {Plugins?: Record<string, unknown>}).Plugins;
@@ -163,6 +186,10 @@ function getCapacitorPlugin<T>(name: string): T | null {
 
 export function getNativeBluetoothLePlugin(): NativeBluetoothLePluginLike | null {
   return getCapacitorPlugin<NativeBluetoothLePluginLike>('BluetoothLe');
+}
+
+export function getNativeMeshRelayPlugin(): NativeMeshRelayPluginLike | null {
+  return getCapacitorPlugin<NativeMeshRelayPluginLike>('MeshRelay');
 }
 
 /**

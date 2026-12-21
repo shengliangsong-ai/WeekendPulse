@@ -12,6 +12,7 @@ import {
   Target,
   Trash2,
   Trophy,
+  Users,
   Wrench,
 } from 'lucide-react';
 import {useEffect, useMemo, useState} from 'react';
@@ -32,6 +33,7 @@ import {
   computeExtendedTrainingStats,
   computeFitnessFreshness,
   computePeriodRollups,
+  computeWellnessSummary,
   formatCompactDuration,
   formatSpeedAsPace,
   getActivityMeta,
@@ -55,6 +57,7 @@ import type {
   TrackingSession,
   TrainingGoals,
 } from '../types/tracking';
+import {CrewHubPanel} from './CrewHubPanel';
 import {RouteSketcher} from './RouteSketcher';
 
 interface TrainingInsightsPanelProps {
@@ -64,7 +67,7 @@ interface TrainingInsightsPanelProps {
   onFollowCourse?: () => void;
 }
 
-type InsightsTab = 'goals' | 'prs' | 'segments' | 'gear' | 'heatmap' | 'route';
+type InsightsTab = 'goals' | 'prs' | 'segments' | 'gear' | 'heatmap' | 'route' | 'crew';
 
 function PersonalRouteHeatmap({
   sessions,
@@ -226,6 +229,7 @@ export function TrainingInsightsPanel({
   );
   const sportBreakdown = useMemo(() => compute12WeekSportBreakdown(sessions), [sessions]);
   const records = useMemo(() => computeAllTimeRecords(sessions), [sessions]);
+  const wellnessSummary = useMemo(() => computeWellnessSummary(sessions), [sessions]);
 
   useEffect(() => {
     if (tab !== 'prs') return;
@@ -495,6 +499,7 @@ export function TrainingInsightsPanel({
                 {id: 'gear', label: `Gear (${gearList.length})`, icon: Bike},
                 {id: 'heatmap', label: 'Heatmap', icon: Layers},
                 {id: 'route', label: 'Route Sketcher', icon: Compass},
+                {id: 'crew', label: 'Crew Hub', icon: Users},
               ] as Array<{id: InsightsTab; label: string; icon: typeof Target}>
             ).map((item) => {
               const Icon = item.icon;
@@ -609,6 +614,21 @@ export function TrainingInsightsPanel({
                         {formatDistance(extStats.biggestWeekDistanceM, speedUnit)} {distUnit}
                       </strong>
                       {extStats.biggestWeekLabel ? ` (${extStats.biggestWeekLabel})` : ''}
+                    </span>
+                  )}
+                  {(wellnessSummary.count > 0 || wellnessSummary.latestBp) && (
+                    <span>
+                      Wellness:{' '}
+                      {wellnessSummary.count > 0 && (
+                        <strong className="font-mono text-emerald-700">
+                          Reset {wellnessSummary.avgStressReset} · Joy {wellnessSummary.avgJoyScore} · Ready {wellnessSummary.avgMondayReadiness}/5
+                        </strong>
+                      )}
+                      {wellnessSummary.latestBp && (
+                        <strong className="font-mono text-sky-700 ml-2">
+                          BP {wellnessSummary.latestBp.systolic}/{wellnessSummary.latestBp.diastolic}
+                        </strong>
+                      )}
                     </span>
                   )}
                 </div>
@@ -1319,6 +1339,15 @@ export function TrainingInsightsPanel({
           {/* === OFFLINE ROUTE SKETCHER === */}
           {tab === 'route' && (
             <RouteSketcher
+              sessions={sessions}
+              speedUnit={speedUnit}
+              onFollowCourse={onFollowCourse}
+            />
+          )}
+
+          {/* === CREW HUB / BAYPELOTON FEDERATION === */}
+          {tab === 'crew' && (
+            <CrewHubPanel
               sessions={sessions}
               speedUnit={speedUnit}
               onFollowCourse={onFollowCourse}
