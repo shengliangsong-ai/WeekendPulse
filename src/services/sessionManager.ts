@@ -153,6 +153,7 @@ class TrackingSessionController {
   private cadenceDeviceName: string | null = null;
   private nativeGeoStop: (() => Promise<void>) | null = null;
   private gpsProvider: 'native-background' | 'web-geolocation' = 'web-geolocation';
+  private lastWatchRestartAtMs = 0;
   private simTimerId: number | null = null;
   private simIndex = 0;
 
@@ -257,6 +258,10 @@ class TrackingSessionController {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pageshow', this.handlePageResume);
+      window.addEventListener('focus', this.handlePageResume);
+    }
 
     this.emit();
   }
@@ -267,9 +272,17 @@ class TrackingSessionController {
     keepScreenAwake: boolean;
     autoPause?: boolean;
   }) {
+    const prevKeepAwake = this.keepScreenAwake;
     this.allowOnlineGoogleElevation = opts.allowOnlineGoogleElevation;
     this.allowOnlineReverseGeocode = opts.allowOnlineReverseGeocode;
     this.keepScreenAwake = opts.keepScreenAwake;
+    if (this.status === 'RECORDING' && prevKeepAwake !== opts.keepScreenAwake) {
+      if (opts.keepScreenAwake) {
+        void this.acquireWakeLock();
+      } else {
+        void this.releaseWakeLock();
+      }
+    }
     if (opts.autoPause !== undefined) {
       this.autoPause = opts.autoPause;
       if (!opts.autoPause && this.isAutoPaused && this.session) {
@@ -289,6 +302,30 @@ class TrackingSessionController {
     }
   }
 
+  private handlePageResume = () => {
+    if (this.status !== 'RECORDING') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this.resumeGpsAndWakeLock(false);
+  };
+
+  private resumeGpsAndWakeLock(fromHidden: boolean) {
+    // Re-check 3h timeout on resume from OS suspension
+    void this.enforceCeilingAndSyncClock();
+    if (this.keepScreenAwake && !this.wakeLockSentinel) {
+      void this.acquireWakeLock();
+    }
+    // Restart web geolocation watcher if OS dropped/stalled it while suspended
+    this.restartWebGpsWatcherIfStale(fromHidden);
+    // Request fresh immediate fix after screen wake
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => void this.handlePositionFix(pos),
+        () => {},
+        {enableHighAccuracy: true, maximumAge: 2000, timeout: 10000}
+      );
+    }
+  }
+
   private handleVisibilityChange = () => {
     if (this.status !== 'RECORDING') {
       this.hiddenSinceMs = null;
@@ -301,8 +338,9 @@ class TrackingSessionController {
       this.hiddenSinceMs = now;
       this.fixesDuringHidden = 0;
     } else if (document.visibilityState === 'visible') {
+      let hiddenMs = 0;
       if (this.hiddenSinceMs !== null) {
-        const hiddenMs = now - this.hiddenSinceMs;
+        hiddenMs = now - this.hiddenSinceMs;
         if (hiddenMs > 25_000 && this.fixesDuringHidden === 0) {
           const mins = Math.floor(hiddenMs / 60_000);
           const secs = Math.floor((hiddenMs % 60_000) / 1000);
@@ -312,19 +350,7 @@ class TrackingSessionController {
         this.hiddenSinceMs = null;
         this.fixesDuringHidden = 0;
       }
-      // Re-check 3h timeout on resume from OS suspension
-      void this.enforceCeilingAndSyncClock();
-      if (this.keepScreenAwake && !this.wakeLockSentinel) {
-        void this.acquireWakeLock();
-      }
-      // Request fresh immediate fix after screen wake
-      if (typeof navigator !== 'undefined' && navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => void this.handlePositionFix(pos),
-          () => {},
-          {enableHighAccuracy: true, maximumAge: 4000, timeout: 8000}
-        );
-      }
+      this.resumeGpsAndWakeLock(hiddenMs > 10_000);
     }
     this.emit();
   };
@@ -768,7 +794,33 @@ class TrackingSessionController {
       await this.completeCurrentSession(true);
       return;
     }
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.restartWebGpsWatcherIfStale(false);
+    }
     this.emit();
+  }
+
+  private restartWebGpsWatcherIfStale(forceOnResume: boolean) {
+    if (this.status !== 'RECORDING' || this.gpsProvider !== 'web-geolocation') return;
+    if (this.nativeGeoStop || this.simTimerId !== null) return;
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
+
+    const now = Date.now();
+    const fixAgeMs = this.lastFixAtMs !== null ? now - this.lastFixAtMs : Infinity;
+    const sinceRestartMs = now - this.lastWatchRestartAtMs;
+    const watcherMissing = this.watchId === null;
+    const shouldRestart =
+      watcherMissing ||
+      (forceOnResume && fixAgeMs > 12_000 && sinceRestartMs > 5_000) ||
+      (!forceOnResume && fixAgeMs > 25_000 && sinceRestartMs > 25_000);
+
+    if (!shouldRestart) return;
+
+    if (this.watchId !== null) {
+      navigator.geolocation.clearWatch(this.watchId);
+      this.watchId = null;
+    }
+    this.startWebGpsWatcher();
   }
 
   private startGpsWatcher() {
@@ -783,6 +835,14 @@ class TrackingSessionController {
           this.gpsStatus = 'denied';
           this.errorMessage =
             message || 'Location permission denied. Enable Always Location access in iOS Settings.';
+        } else if (code === 'unavailable' && this.status === 'RECORDING') {
+          // Fall back cleanly to standard web geolocation if native watcher cannot run
+          if (this.nativeGeoStop) {
+            const stopFn = this.nativeGeoStop;
+            this.nativeGeoStop = null;
+            void stopFn();
+          }
+          this.startWebGpsWatcher();
         } else {
           this.gpsStatus = 'weak';
         }
@@ -813,6 +873,11 @@ class TrackingSessionController {
       this.gpsStatus = 'unsupported';
       return;
     }
+    if (this.watchId !== null) {
+      navigator.geolocation.clearWatch(this.watchId);
+      this.watchId = null;
+    }
+    this.lastWatchRestartAtMs = Date.now();
     this.watchId = navigator.geolocation.watchPosition(
       (pos) => {
         void this.handlePositionFix(pos);
@@ -827,7 +892,7 @@ class TrackingSessionController {
         }
         this.emit();
       },
-      {enableHighAccuracy: true, maximumAge: 3000, timeout: 12000}
+      {enableHighAccuracy: true, maximumAge: 1000, timeout: 15000}
     );
   }
 

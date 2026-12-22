@@ -66,7 +66,9 @@ export class InTripCameraController {
   }
 
   isStreamActive(): boolean {
-    return Boolean(this.stream && this.stream.getTracks().some((t) => t.readyState === 'live'));
+    return Boolean(
+      this.stream && this.stream.getVideoTracks().some((t) => t.readyState === 'live')
+    );
   }
 
   isRecordingVideo(): boolean {

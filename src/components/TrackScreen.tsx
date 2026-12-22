@@ -9,6 +9,7 @@ import {
   Flag,
   Flashlight,
   FolderPlus,
+  Lock,
   MapPin,
   Maximize2,
   Mic,
@@ -20,6 +21,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Square,
+  Sun,
   SwitchCamera,
   Trash2,
   Video,
@@ -122,6 +124,15 @@ export function TrackScreen({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchEnabled, setTorchEnabled] = useState(false);
   const [dimMode, setDimMode] = useState(false);
+  const [dimUltraDark, setDimUltraDark] = useState(false);
+  const [dimWakeLockActive, setDimWakeLockActive] = useState(false);
+  const [dimWakeLockSupported, setDimWakeLockSupported] = useState(true);
+  const [dimWakeSlider, setDimWakeSlider] = useState(0);
+  const dimWakeLockRef = useRef<{
+    release: () => Promise<void>;
+    addEventListener?: (t: string, cb: () => void) => void;
+  } | null>(null);
+  const lastDimTapAtRef = useRef(0);
   const [zoomCaps, setZoomCaps] = useState<CameraZoomCapabilities>({
     min: 1,
     max: 4,
@@ -135,6 +146,9 @@ export function TrackScreen({
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
+  const [cameraPreviewLost, setCameraPreviewLost] = useState(false);
+  const [cameraRecovering, setCameraRecovering] = useState(false);
+  const [showZoomSlider, setShowZoomSlider] = useState(false);
   const [sessionMedia, setSessionMedia] = useState<MediaRecord[]>([]);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
@@ -144,6 +158,12 @@ export function TrackScreen({
   const mediaUrlCacheRef = useRef<Record<string, string>>({});
   const pinchRef = useRef<{startDist: number; startZoom: number} | null>(null);
   const zoomUpdateQueueRef = useRef<number | null>(null);
+  const cameraReopenInFlightRef = useRef(false);
+  const cameraRetryCountRef = useRef(0);
+  const previewWakeLockRef = useRef<{
+    release: () => Promise<void>;
+    addEventListener?: (t: string, cb: () => void) => void;
+  } | null>(null);
 
   const activeSession = snapshot.session;
   const isRecording = snapshot.status === 'RECORDING';
@@ -255,19 +275,250 @@ export function TrackScreen({
     return () => window.clearInterval(id);
   }, [isRecordingClip]);
 
-  // Bind active camera stream deterministically after React mounts <video> (fixes iOS 1st-open rAF race)
+  // Keep camera preview alive: bind stream, auto-resume paused <video>, and auto-reopen ended video tracks
   useEffect(() => {
-    const video = videoPreviewRef.current;
-    if (!cameraOpen || !cameraStream || !video) return;
-
-    video.muted = true;
-    video.playsInline = true;
-    video.setAttribute('playsinline', 'true');
-    if (video.srcObject !== cameraStream) {
-      video.srcObject = cameraStream;
+    if (!cameraOpen) {
+      setCameraPreviewLost(false);
+      setCameraRecovering(false);
+      setShowZoomSlider(false);
+      cameraRetryCountRef.current = 0;
+      return;
     }
-    void video.play().catch(() => {});
-  }, [cameraOpen, cameraStream]);
+
+    const video = videoPreviewRef.current;
+    const ensurePlay = () => {
+      const el = videoPreviewRef.current;
+      if (!el || !cameraStream) return;
+      el.muted = true;
+      el.playsInline = true;
+      el.setAttribute('playsinline', 'true');
+      if (el.srcObject !== cameraStream) {
+        el.srcObject = cameraStream;
+      }
+      if (el.paused || el.ended) {
+        void el.play().catch(() => {});
+      }
+    };
+
+    const reopenStream = async (manual: boolean) => {
+      if (cameraReopenInFlightRef.current || cameraController.isRecordingVideo()) return;
+      if (!manual && cameraRetryCountRef.current >= 3) {
+        setCameraPreviewLost(true);
+        return;
+      }
+      if (manual) {
+        cameraRetryCountRef.current = 0;
+      } else {
+        cameraRetryCountRef.current += 1;
+      }
+      cameraReopenInFlightRef.current = true;
+      setCameraRecovering(true);
+      setCameraError(null);
+      try {
+        const fresh = await cameraController.openCamera(audioEnabled, cameraFacing);
+        setCameraStream(fresh);
+        setCameraFacing(cameraController.getFacingMode());
+        setTorchSupported(cameraController.isTorchSupported());
+        setTorchEnabled(cameraController.getTorchEnabled());
+        setZoomCaps(cameraController.getZoomCapabilities());
+        setCameraPreviewLost(false);
+        cameraRetryCountRef.current = 0;
+      } catch {
+        setCameraPreviewLost(true);
+      } finally {
+        cameraReopenInFlightRef.current = false;
+        setCameraRecovering(false);
+      }
+    };
+
+    const checkPreviewHealth = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const track = cameraStream?.getVideoTracks()[0];
+      if (!track || track.readyState !== 'live') {
+        void reopenStream(false);
+        return;
+      }
+      setCameraPreviewLost(false);
+      ensurePlay();
+    };
+
+    ensurePlay();
+
+    const videoTrack = cameraStream?.getVideoTracks()[0] ?? null;
+    const onTrackEnded = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void reopenStream(false);
+    };
+    const onTrackUnmute = () => {
+      setCameraPreviewLost(false);
+      ensurePlay();
+    };
+    const onVideoPause = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      window.setTimeout(checkPreviewHealth, 150);
+    };
+    const onVideoStalled = () => {
+      window.setTimeout(checkPreviewHealth, 400);
+    };
+
+    videoTrack?.addEventListener('ended', onTrackEnded);
+    videoTrack?.addEventListener('unmute', onTrackUnmute);
+    video?.addEventListener('pause', onVideoPause);
+    video?.addEventListener('stalled', onVideoStalled);
+    video?.addEventListener('emptied', onVideoStalled);
+
+    const onResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        checkPreviewHealth();
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('pageshow', onResume);
+
+    const healthInterval = window.setInterval(checkPreviewHealth, 3000);
+
+    return () => {
+      videoTrack?.removeEventListener('ended', onTrackEnded);
+      videoTrack?.removeEventListener('unmute', onTrackUnmute);
+      video?.removeEventListener('pause', onVideoPause);
+      video?.removeEventListener('stalled', onVideoStalled);
+      video?.removeEventListener('emptied', onVideoStalled);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('pageshow', onResume);
+      window.clearInterval(healthInterval);
+    };
+  }, [cameraOpen, cameraStream, audioEnabled, cameraFacing]);
+
+  // Keep screen awake while camera preview is open so iOS doesn't dim/lock and kill preview before recording
+  useEffect(() => {
+    if (!cameraOpen) return;
+    let cancelled = false;
+    type NavWake = Navigator & {
+      wakeLock?: {
+        request: (t: 'screen') => Promise<{
+          release: () => Promise<void>;
+          addEventListener?: (t: string, cb: () => void) => void;
+        }>;
+      };
+    };
+    const requestLock = async () => {
+      const nav = typeof navigator !== 'undefined' ? (navigator as NavWake) : null;
+      if (!nav?.wakeLock || previewWakeLockRef.current) return;
+      try {
+        const sentinel = await nav.wakeLock.request('screen');
+        if (cancelled) {
+          await sentinel.release();
+          return;
+        }
+        previewWakeLockRef.current = sentinel;
+        sentinel.addEventListener?.('release', () => {
+          if (previewWakeLockRef.current === sentinel) {
+            previewWakeLockRef.current = null;
+          }
+        });
+      } catch {
+        // Ignore wake lock rejection on unsupported browsers
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void requestLock();
+      }
+    };
+    void requestLock();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+      const sentinel = previewWakeLockRef.current;
+      previewWakeLockRef.current = null;
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [cameraOpen]);
+
+  // Keep screen awake independently while Dim Mode is active (even if global keepScreenAwake is off)
+  useEffect(() => {
+    if (!dimMode || !hasActiveOrPaused) {
+      setDimWakeLockActive(false);
+      setDimWakeSlider(0);
+      return;
+    }
+
+    let cancelled = false;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    type NavWake = Navigator & {
+      wakeLock?: {
+        request: (t: 'screen') => Promise<{
+          release: () => Promise<void>;
+          addEventListener?: (t: string, cb: () => void) => void;
+        }>;
+      };
+    };
+
+    const requestDimWakeLock = async () => {
+      const nav = typeof navigator !== 'undefined' ? (navigator as NavWake) : null;
+      if (!nav?.wakeLock) {
+        setDimWakeLockSupported(false);
+        setDimWakeLockActive(false);
+        return;
+      }
+      setDimWakeLockSupported(true);
+      if (dimWakeLockRef.current) {
+        setDimWakeLockActive(true);
+        return;
+      }
+      try {
+        const sentinel = await nav.wakeLock.request('screen');
+        if (cancelled) {
+          await sentinel.release();
+          return;
+        }
+        dimWakeLockRef.current = sentinel;
+        setDimWakeLockActive(true);
+        sentinel.addEventListener?.('release', () => {
+          if (dimWakeLockRef.current === sentinel) {
+            dimWakeLockRef.current = null;
+            if (!cancelled) setDimWakeLockActive(false);
+          }
+        });
+      } catch {
+        if (!cancelled) setDimWakeLockActive(false);
+      }
+    };
+
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void requestDimWakeLock();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDimMode(false);
+      }
+    };
+
+    void requestDimWakeLock();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pageshow', onVis);
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      cancelled = true;
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pageshow', onVis);
+      window.removeEventListener('keydown', onKeyDown);
+      const sentinel = dimWakeLockRef.current;
+      dimWakeLockRef.current = null;
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [dimMode, hasActiveOrPaused]);
 
   // Lock page scrolling while full-screen camera modal is active and support Escape to minimize
   useEffect(() => {
@@ -415,6 +666,8 @@ export function TrackScreen({
   const handleOpenCamera = async (): Promise<boolean> => {
     setCameraError(null);
     setCameraNotice(null);
+    setCameraPreviewLost(false);
+    cameraRetryCountRef.current = 0;
     try {
       const stream = await cameraController.openCamera(audioEnabled);
       setCameraStream(stream);
@@ -441,6 +694,9 @@ export function TrackScreen({
     setCameraStream(null);
     setCameraOpen(false);
     setCameraFullscreen(false);
+    setCameraPreviewLost(false);
+    setCameraRecovering(false);
+    setShowZoomSlider(false);
     setTorchSupported(false);
     setTorchEnabled(false);
     setZoomCaps({min: 1, max: 4, step: 0.1, current: 1, mode: 'digital'});
@@ -896,6 +1152,21 @@ export function TrackScreen({
                 <Square className="w-4 h-4 fill-current" />
                 <span>STOP TRACKING</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light');
+                  setDimWakeSlider(0);
+                  setDimMode(true);
+                }}
+                className="col-span-3 min-h-[46px] rounded-2xl border border-slate-800 bg-slate-950 hover:bg-slate-900 text-slate-100 px-4 py-2.5 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+              >
+                <Moon className="w-4 h-4 text-amber-300" />
+                <span>Pocket Dim Mode</span>
+                <span className="text-[11px] font-normal text-slate-400">
+                  · OLED black &amp; keeps GPS awake
+                </span>
+              </button>
             </div>
           )}
 
@@ -1192,16 +1463,6 @@ export function TrackScreen({
             {snapshot.wakeLockActive && (
               <span className="text-emerald-700 font-semibold">Screen Awake</span>
             )}
-            {hasActiveOrPaused && (
-              <button
-                type="button"
-                onClick={() => setDimMode(true)}
-                className="font-sans font-semibold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 px-2.5 py-1 rounded-lg inline-flex items-center gap-1"
-              >
-                <Moon className="w-3.5 h-3.5" />
-                Dim Mode
-              </button>
-            )}
           </div>
         )}
       </section>
@@ -1281,13 +1542,17 @@ export function TrackScreen({
                     <div
                       className={
                         cameraFullscreen
-                          ? 'fixed inset-0 z-50 h-[100dvh] w-screen bg-black flex flex-col select-none'
+                          ? 'fixed inset-0 z-50 h-[100dvh] w-screen bg-black overflow-hidden select-none'
                           : 'relative mt-3 overflow-hidden rounded-xl bg-black aspect-video select-none'
                       }
                     >
-                      {/* Viewfinder stage with pinch-to-zoom */}
+                      {/* Full-bleed viewfinder stage with pinch-to-zoom */}
                       <div
-                        className="relative flex-1 w-full overflow-hidden bg-black touch-none"
+                        className={
+                          cameraFullscreen
+                            ? 'absolute inset-0 w-full h-full overflow-hidden bg-black touch-none'
+                            : 'relative w-full h-full overflow-hidden bg-black touch-none'
+                        }
                         onTouchStart={handleViewfinderTouchStart}
                         onTouchMove={handleViewfinderTouchMove}
                         onTouchEnd={handleViewfinderTouchEnd}
@@ -1301,6 +1566,11 @@ export function TrackScreen({
                           onLoadedMetadata={(e) => {
                             void e.currentTarget.play().catch(() => {});
                           }}
+                          onCanPlay={(e) => {
+                            if (e.currentTarget.paused) {
+                              void e.currentTarget.play().catch(() => {});
+                            }
+                          }}
                           style={
                             digitalScale > 1 || cameraFacing === 'user'
                               ? {
@@ -1310,6 +1580,26 @@ export function TrackScreen({
                           }
                           className="w-full h-full object-cover origin-center transition-transform duration-75"
                         />
+
+                        {/* Recovery overlay if OS paused/ended the camera stream */}
+                        {(cameraPreviewLost || cameraRecovering) && (
+                          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/80 px-6 text-center text-white">
+                            <p className="text-sm font-semibold">
+                              {cameraRecovering
+                                ? 'Reconnecting camera preview…'
+                                : 'Camera preview paused'}
+                            </p>
+                            {!cameraRecovering && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenCamera()}
+                                className="min-h-[42px] px-5 rounded-full bg-white text-slate-950 text-sm font-semibold shadow hover:bg-slate-100"
+                              >
+                                Tap to Resume
+                              </button>
+                            )}
+                          </div>
+                        )}
 
                         {/* Brief shutter flash overlay */}
                         {shutterFlash && (
@@ -1484,23 +1774,62 @@ export function TrackScreen({
                         )}
                       </div>
 
-                      {/* Full-screen bottom control dock (zoom presets + slider + shutter/video buttons) */}
+                      {/* Full-screen floating translucent controls (maximizes viewfinder area) */}
                       {cameraFullscreen && (
-                        <div className="bg-black/95 px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-4">
-                          {/* Zoom preset buttons & continuous slider */}
-                          <div className="max-w-md mx-auto space-y-2">
-                            <div className="flex items-center justify-center gap-1.5">
+                        <div className="absolute bottom-0 inset-x-0 z-10 px-5 pt-10 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/75 via-black/35 to-transparent space-y-2">
+                          {/* Compact floating zoom presets + optional expandable slider */}
+                          <div className="max-w-sm mx-auto flex flex-col items-center gap-1.5">
+                            {showZoomSlider && (
+                              <div className="w-full flex items-center gap-2 rounded-full bg-black/55 backdrop-blur-sm border border-white/15 px-3 py-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSetZoom(zoomCaps.current - zoomStep)}
+                                  disabled={zoomCaps.current <= zoomCaps.min + 0.01}
+                                  className="h-7 w-7 rounded-full text-white inline-flex items-center justify-center hover:bg-white/20 disabled:opacity-35 shrink-0"
+                                  aria-label="Zoom out"
+                                >
+                                  <ZoomOut className="w-3.5 h-3.5" />
+                                </button>
+                                <input
+                                  type="range"
+                                  min={zoomCaps.min}
+                                  max={zoomCaps.max}
+                                  step={zoomCaps.step}
+                                  value={zoomCaps.current}
+                                  onChange={(e) => void handleSetZoom(Number(e.target.value))}
+                                  aria-label="Camera zoom level"
+                                  className="flex-1 accent-amber-400 h-1.5 cursor-pointer"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSetZoom(zoomCaps.current + zoomStep)}
+                                  disabled={zoomCaps.current >= zoomCaps.max - 0.01}
+                                  className="h-7 w-7 rounded-full text-white inline-flex items-center justify-center hover:bg-white/20 disabled:opacity-35 shrink-0"
+                                  aria-label="Zoom in"
+                                >
+                                  <ZoomIn className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+
+                            <div className="inline-flex items-center gap-1 rounded-full bg-black/50 backdrop-blur-sm border border-white/15 px-1.5 py-1">
                               {zoomPresets.map((preset) => {
                                 const active = Math.abs(zoomCaps.current - preset) < 0.08;
                                 return (
                                   <button
                                     key={preset}
                                     type="button"
-                                    onClick={() => void handleSetZoom(preset)}
-                                    className={`min-w-[42px] h-8 rounded-full px-2.5 text-xs font-bold font-mono tabular-nums transition-colors ${
+                                    onClick={() => {
+                                      if (active) {
+                                        setShowZoomSlider((prev) => !prev);
+                                      } else {
+                                        void handleSetZoom(preset);
+                                      }
+                                    }}
+                                    className={`min-w-[34px] h-6 rounded-full px-2 text-[11px] font-bold font-mono tabular-nums transition-colors ${
                                       active
                                         ? 'bg-amber-400 text-slate-950'
-                                        : 'bg-white/15 text-white hover:bg-white/25'
+                                        : 'text-white/90 hover:bg-white/20'
                                     }`}
                                   >
                                     {preset}×
@@ -1508,43 +1837,12 @@ export function TrackScreen({
                                 );
                               })}
                             </div>
-
-                            <div className="flex items-center gap-3">
-                              <button
-                                type="button"
-                                onClick={() => void handleSetZoom(zoomCaps.current - zoomStep)}
-                                disabled={zoomCaps.current <= zoomCaps.min + 0.01}
-                                className="h-9 w-9 rounded-full bg-white/15 text-white inline-flex items-center justify-center hover:bg-white/25 disabled:opacity-35 shrink-0"
-                                aria-label="Zoom out"
-                              >
-                                <ZoomOut className="w-4 h-4" />
-                              </button>
-                              <input
-                                type="range"
-                                min={zoomCaps.min}
-                                max={zoomCaps.max}
-                                step={zoomCaps.step}
-                                value={zoomCaps.current}
-                                onChange={(e) => void handleSetZoom(Number(e.target.value))}
-                                aria-label="Camera zoom level"
-                                className="flex-1 accent-amber-400 h-2 cursor-pointer"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => void handleSetZoom(zoomCaps.current + zoomStep)}
-                                disabled={zoomCaps.current >= zoomCaps.max - 0.01}
-                                className="h-9 w-9 rounded-full bg-white/15 text-white inline-flex items-center justify-center hover:bg-white/25 disabled:opacity-35 shrink-0"
-                                aria-label="Zoom in"
-                              >
-                                <ZoomIn className="w-4 h-4" />
-                              </button>
-                            </div>
                           </div>
 
-                          {/* Shutter / Video / Latest media row */}
-                          <div className="max-w-md mx-auto grid grid-cols-3 items-center gap-4">
+                          {/* Single sleek bottom row: Latest thumbnail · Photo shutter · Video toggle */}
+                          <div className="max-w-sm mx-auto flex items-center justify-between gap-4 px-2">
                             {/* Latest captured media thumbnail */}
-                            <div className="flex justify-start">
+                            <div className="w-12 flex justify-start">
                               {latestMedia && latestMediaUrl ? (
                                 <button
                                   type="button"
@@ -1555,7 +1853,7 @@ export function TrackScreen({
                                     }
                                   }}
                                   disabled={isRecordingClip}
-                                  className="relative h-14 w-14 rounded-xl overflow-hidden border-2 border-white/60 bg-slate-800 disabled:opacity-50"
+                                  className="relative h-11 w-11 rounded-lg overflow-hidden border border-white/70 bg-slate-800 disabled:opacity-50"
                                   aria-label="Preview latest captured media"
                                 >
                                   {latestMedia.mediaType === 'video' ? (
@@ -1573,53 +1871,46 @@ export function TrackScreen({
                                       className="w-full h-full object-cover"
                                     />
                                   )}
-                                  <span className="absolute -top-1 -right-1 rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 leading-none">
+                                  <span className="absolute -top-0.5 -right-0.5 rounded-full bg-amber-400 px-1 py-0.5 text-[9px] font-bold text-slate-950 leading-none">
                                     {sessionMedia.length}
                                   </span>
                                 </button>
                               ) : (
-                                <div className="h-14 w-14 rounded-xl border border-white/20 bg-white/5 flex items-center justify-center text-[10px] font-semibold text-white/50">
-                                  0 files
-                                </div>
+                                <div className="h-11 w-11 rounded-lg border border-white/25 bg-black/35" />
                               )}
                             </div>
 
-                            {/* Primary circular Photo Shutter button */}
-                            <div className="flex flex-col items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => void handleTakePhoto()}
-                                className="h-[72px] w-[72px] rounded-full border-4 border-white p-1 bg-transparent active:scale-95 transition-transform"
-                                aria-label="Take photo"
-                              >
-                                <span className="block w-full h-full rounded-full bg-white" />
-                              </button>
-                              <span className="text-[11px] font-semibold text-white/80">
-                                Photo
-                              </span>
-                            </div>
+                            {/* Compact circular Photo Shutter button */}
+                            <button
+                              type="button"
+                              onClick={() => void handleTakePhoto()}
+                              className="h-14 w-14 rounded-full border-[3px] border-white p-1 bg-transparent active:scale-95 transition-transform shadow-lg"
+                              aria-label="Take photo"
+                            >
+                              <span className="block w-full h-full rounded-full bg-white" />
+                            </button>
 
-                            {/* Video Record / Stop button */}
-                            <div className="flex flex-col items-center gap-1">
+                            {/* Compact Video Record / Stop button */}
+                            <div className="w-12 flex flex-col items-center">
                               <button
                                 type="button"
                                 onClick={() => void handleToggleVideoRecord()}
-                                className={`h-14 w-14 rounded-full border-2 border-white flex items-center justify-center active:scale-95 transition-all ${
-                                  isRecordingClip ? 'bg-rose-600/20' : 'bg-white/10'
+                                className={`h-11 w-11 rounded-full border-2 border-white flex items-center justify-center active:scale-95 transition-all shadow-lg ${
+                                  isRecordingClip ? 'bg-rose-600/35' : 'bg-black/35'
                                 }`}
                                 aria-label={isRecordingClip ? 'Stop video' : 'Record video'}
                               >
                                 {isRecordingClip ? (
-                                  <span className="h-5 w-5 rounded-sm bg-rose-500" />
+                                  <span className="h-4 w-4 rounded-sm bg-rose-500" />
                                 ) : (
-                                  <span className="h-6 w-6 rounded-full bg-rose-500" />
+                                  <span className="h-5 w-5 rounded-full bg-rose-500" />
                                 )}
                               </button>
-                              <span className="text-[11px] font-semibold text-white/80 font-mono">
-                                {isRecordingClip
-                                  ? formatElapsedClock(clipElapsedSec).slice(3)
-                                  : 'Video'}
-                              </span>
+                              {isRecordingClip && (
+                                <span className="mt-0.5 text-[10px] font-bold text-rose-300 font-mono leading-none tabular-nums">
+                                  {formatElapsedClock(clipElapsedSec).slice(3)}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1906,73 +2197,181 @@ export function TrackScreen({
       })()}
 
       {/* Pocket / Bike-Mount Low-Power Dim Mode Overlay */}
-      {dimMode && hasActiveOrPaused && (
-        <div
-          className="fixed inset-0 z-50 bg-black text-slate-300 flex flex-col items-center justify-between px-6 py-[max(2rem,env(safe-area-inset-top))] select-none"
-          role="dialog"
-          aria-label="Low-power tracking screen"
-        >
-          <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-slate-500">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isRecording ? 'bg-rose-600/80 animate-pulse' : 'bg-amber-600/80'
+      {dimMode && hasActiveOrPaused && (() => {
+        // Gentle OLED pixel shift every 60s to prevent burn-in on long trips
+        const driftBucket = Math.floor(snapshot.elapsedSec / 60) % 4;
+        const driftClass =
+          driftBucket === 1
+            ? 'translate-x-2 -translate-y-2'
+            : driftBucket === 2
+              ? '-translate-x-2 translate-y-2'
+              : driftBucket === 3
+                ? 'translate-x-1 translate-y-3'
+                : 'translate-x-0 translate-y-0';
+        const dimMeta = getActivityMeta(activeSession?.activityType ?? selectedSport);
+        const gpsColor =
+          snapshot.gpsStatus === 'locked'
+            ? 'text-emerald-400'
+            : snapshot.gpsStatus === 'stale' || snapshot.gpsStatus === 'denied'
+              ? 'text-rose-400'
+              : 'text-amber-400';
+        const gpsText =
+          snapshot.gpsStatus === 'locked'
+            ? `GPS ±${snapshot.gpsAccuracyM ?? '?'}m${snapshot.lastFixAgeSec !== null ? ` · ${snapshot.lastFixAgeSec}s` : ''}`
+            : snapshot.gpsStatus === 'stale'
+              ? `GPS stale${snapshot.lastFixAgeSec !== null ? ` (${snapshot.lastFixAgeSec}s)` : ''}`
+              : snapshot.gpsStatus === 'denied'
+                ? 'GPS denied'
+                : snapshot.gpsStatus === 'weak'
+                  ? `Weak GPS${snapshot.gpsAccuracyM ? ` ±${snapshot.gpsAccuracyM}m` : ''}`
+                  : 'Waiting for GPS…';
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black text-slate-300 flex flex-col items-center justify-between px-6 py-[max(1.5rem,env(safe-area-inset-top))] select-none touch-none"
+            role="dialog"
+            aria-label="Pocket Dim Mode low-power tracking screen"
+            onClick={() => {
+              const now = Date.now();
+              if (now - lastDimTapAtRef.current < 320) {
+                setDimUltraDark((prev) => !prev);
+                lastDimTapAtRef.current = 0;
+              } else {
+                lastDimTapAtRef.current = now;
+              }
+            }}
+          >
+            {/* Top Status & Brightness Toggle */}
+            <div className="w-full max-w-sm flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-widest text-slate-500">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isRecording ? 'bg-rose-500 animate-pulse' : 'bg-amber-500'
+                  }`}
+                />
+                {isRecording ? 'Recording' : 'Paused'}
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDimUltraDark((prev) => !prev);
+                }}
+                className="min-h-[34px] px-3 rounded-full border border-slate-800 bg-slate-950/90 text-[11px] font-semibold text-slate-400 hover:text-slate-200 inline-flex items-center gap-1.5"
+              >
+                {dimUltraDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {dimUltraDark ? 'Normal Dim' : 'Ultra Dim'}
+              </button>
+            </div>
+
+            {/* Burn-in safe shifting telemetry readout */}
+            <div
+              className={`text-center space-y-5 transition-all duration-700 ${driftClass} ${
+                dimUltraDark ? 'opacity-30' : 'opacity-90'
               }`}
-            />
-            {isRecording ? 'Recording · Low Power' : 'Paused · Low Power'}
-          </div>
-
-          <div className="text-center space-y-5">
-            <div className="text-6xl sm:text-7xl font-mono font-light tabular-nums text-slate-200 tracking-tight">
-              {formatElapsedClock(snapshot.elapsedSec)}
-            </div>
-            <div className="flex items-center justify-center gap-8 text-center font-mono tabular-nums">
-              <div>
-                <div className="text-2xl sm:text-3xl text-slate-300">
-                  {formatDistance(snapshot.totalDistanceM, speedUnit)}
-                </div>
-                <div className="text-[11px] uppercase tracking-wider text-slate-500">
-                  {distanceUnitLabel(speedUnit)}
-                </div>
-              </div>
-              <div>
-                <div className="text-2xl sm:text-3xl text-slate-300">
-                  {formatSpeed(snapshot.currentSpeedMps, speedUnit)}
-                </div>
-                <div className="text-[11px] uppercase tracking-wider text-slate-500">
-                  {speedUnitLabel(speedUnit)}
-                </div>
-              </div>
-              <div>
-                <div className="text-2xl sm:text-3xl text-slate-300">
-                  {snapshot.pointsCount}
-                </div>
-                <div className="text-[11px] uppercase tracking-wider text-slate-500">
-                  GPS pts
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-3 w-full max-w-xs text-center pb-[max(1rem,env(safe-area-inset-bottom))]">
-            <button
-              type="button"
-              onClick={() => setDimMode(false)}
-              className="w-full min-h-[52px] rounded-2xl border border-slate-700 bg-slate-900 text-slate-200 text-sm font-semibold hover:bg-slate-800"
             >
-              Wake Screen
-            </button>
-            <p className="text-[11px] text-slate-600">
-              Keeps GPS &amp; wake lock active with dark OLED-friendly pixels.
-            </p>
+              <div className="text-6xl sm:text-7xl font-mono font-light tabular-nums text-slate-200 tracking-tight">
+                {formatElapsedClock(snapshot.elapsedSec)}
+              </div>
+              <div className="flex items-center justify-center gap-7 sm:gap-9 text-center font-mono tabular-nums">
+                <div>
+                  <div className="text-2xl sm:text-3xl text-slate-200">
+                    {formatDistance(snapshot.totalDistanceM, speedUnit)}
+                  </div>
+                  <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                    {distanceUnitLabel(speedUnit)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-2xl sm:text-3xl text-slate-200">
+                    {dimMeta.isPaceSport
+                      ? formatSpeedAsPace(snapshot.currentSpeedMps, speedUnit)
+                      : formatSpeed(snapshot.currentSpeedMps, speedUnit)}
+                  </div>
+                  <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                    {dimMeta.isPaceSport ? 'pace' : speedUnitLabel(speedUnit)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-2xl sm:text-3xl text-slate-200">
+                    {snapshot.pointsCount}
+                  </div>
+                  <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                    GPS pts
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11px] font-mono">
+                <span className={gpsColor}>{gpsText}</span>
+                <span className="text-slate-700">·</span>
+                <span
+                  className={
+                    dimWakeLockActive || snapshot.wakeLockActive
+                      ? 'text-emerald-400'
+                      : 'text-amber-400'
+                  }
+                >
+                  {snapshot.gpsProvider === 'native-background'
+                    ? 'Native BG GPS'
+                    : dimWakeLockActive || snapshot.wakeLockActive
+                      ? 'Wake Lock On'
+                      : dimWakeLockSupported
+                        ? 'Wake Lock Off'
+                        : 'Set Auto-Lock: Never'}
+                </span>
+              </div>
+            </div>
+
+            {/* Pocket-safe Slide to Wake control + honest instructions */}
+            <div
+              className="w-full max-w-xs space-y-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="relative rounded-full border border-slate-800 bg-slate-950 p-1.5 flex items-center">
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-400 tracking-wide">
+                  <Lock className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Slide to wake screen</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={dimWakeSlider}
+                  aria-label="Slide to wake screen"
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setDimWakeSlider(val);
+                    if (val >= 85) {
+                      triggerHaptic('light');
+                      setDimMode(false);
+                      setDimWakeSlider(0);
+                    }
+                  }}
+                  onPointerUp={() => {
+                    if (dimWakeSlider < 85) setDimWakeSlider(0);
+                  }}
+                  onTouchEnd={() => {
+                    if (dimWakeSlider < 85) setDimWakeSlider(0);
+                  }}
+                  className="relative z-10 w-full h-11 appearance-none bg-transparent cursor-pointer accent-slate-200 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:h-10 [&::-webkit-slider-thumb]:w-10 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-slate-200 [&::-webkit-slider-thumb]:shadow [&::-moz-range-thumb]:h-10 [&::-moz-range-thumb]:w-10 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-slate-200 [&::-moz-range-thumb]:border-0"
+                />
+              </div>
+              <p className="text-center text-[11px] text-slate-600 leading-snug">
+                Do not press the hardware Lock button—browsers pause GPS when locked. Double-tap anywhere to toggle Ultra Dim.
+              </p>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Concise Screen-Awake Note */}
       <footer className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-500 flex items-center gap-2">
         <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
         <span>
-          Keep the app open while recording—iOS pauses browser GPS when the screen locks.
+          Mobile browsers pause GPS when locked or backgrounded—use Pocket Dim Mode above to save battery in the web app, or the native iPhone build (IOS_BUILD.md) for locked-screen background GPS.
         </span>
       </footer>
     </div>
