@@ -1,5 +1,9 @@
 import {
   AlertTriangle,
+  Battery,
+  BatteryCharging,
+  Bell,
+  BellOff,
   Camera,
   CheckCircle2,
   Clock,
@@ -33,6 +37,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -128,11 +133,38 @@ export function TrackScreen({
   const [dimWakeLockActive, setDimWakeLockActive] = useState(false);
   const [dimWakeLockSupported, setDimWakeLockSupported] = useState(true);
   const [dimWakeSlider, setDimWakeSlider] = useState(0);
+  const [autoDimSec, setAutoDimSec] = useState<0 | 30 | 60>(() => {
+    try {
+      const saved = window.localStorage.getItem('weekend_pulse_auto_dim_sec_v1');
+      if (saved === '30') return 30;
+      if (saved === '60') return 60;
+    } catch {
+      // ignore
+    }
+    return 0;
+  });
+  const [dimGpsAlertEnabled, setDimGpsAlertEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('weekend_pulse_dim_gps_alert_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [dimBattery, setDimBattery] = useState<{level: number; charging: boolean} | null>(null);
+  const [dimHoldAction, setDimHoldAction] = useState<'lap' | 'togglePause' | null>(null);
+  const [dimHoldProgress, setDimHoldProgress] = useState(0);
+  const [dimStatusToast, setDimStatusToast] = useState<string | null>(null);
   const dimWakeLockRef = useRef<{
     release: () => Promise<void>;
     addEventListener?: (t: string, cb: () => void) => void;
   } | null>(null);
   const lastDimTapAtRef = useRef(0);
+  const dimHoldTimerRef = useRef<number | null>(null);
+  const dimHoldStartRef = useRef(0);
+  const lastGpsAlertAtRef = useRef(0);
+  const wasGpsStaleRef = useRef(false);
+  const dimToastTimerRef = useRef<number | null>(null);
   const [zoomCaps, setZoomCaps] = useState<CameraZoomCapabilities>({
     min: 1,
     max: 4,
@@ -519,6 +551,243 @@ export function TrackScreen({
       }
     };
   }, [dimMode, hasActiveOrPaused]);
+
+  // Paint html/body, overscroll area, and browser theme-color pure black during Dim Mode or fullscreen camera
+  useEffect(() => {
+    const blackActive = (dimMode && hasActiveOrPaused) || (cameraOpen && cameraFullscreen);
+    if (!blackActive) return;
+
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlBg = html.style.backgroundColor;
+    const prevBodyBg = body.style.backgroundColor;
+    const prevHtmlOverscroll = html.style.overscrollBehavior;
+    const prevBodyOverscroll = body.style.overscrollBehavior;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    const prevTheme = themeMeta?.getAttribute('content') ?? null;
+    const statusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    const prevStatus = statusMeta?.getAttribute('content') ?? null;
+
+    html.style.backgroundColor = '#000000';
+    body.style.backgroundColor = '#000000';
+    html.style.overscrollBehavior = 'none';
+    body.style.overscrollBehavior = 'none';
+    themeMeta?.setAttribute('content', '#000000');
+    statusMeta?.setAttribute('content', 'black');
+
+    return () => {
+      html.style.backgroundColor = prevHtmlBg;
+      body.style.backgroundColor = prevBodyBg;
+      html.style.overscrollBehavior = prevHtmlOverscroll;
+      body.style.overscrollBehavior = prevBodyOverscroll;
+      if (themeMeta && prevTheme !== null) {
+        themeMeta.setAttribute('content', prevTheme);
+      }
+      if (statusMeta && prevStatus !== null) {
+        statusMeta.setAttribute('content', prevStatus);
+      }
+    };
+  }, [dimMode, hasActiveOrPaused, cameraOpen, cameraFullscreen]);
+
+  // Auto-enter Pocket Dim Mode after inactivity while recording (when camera & preview modals are closed)
+  useEffect(() => {
+    if (autoDimSec === 0 || !isRecording || dimMode || cameraOpen || previewMediaId) return;
+    let timerId: number | null = null;
+
+    const resetIdleTimer = () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          setDimWakeSlider(0);
+          setDimMode(true);
+        }
+      }, autoDimSec * 1000);
+    };
+
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'touchstart', 'keydown', 'scroll'];
+    for (const ev of events) {
+      window.addEventListener(ev, resetIdleTimer, {passive: true});
+    }
+    resetIdleTimer();
+
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      for (const ev of events) {
+        window.removeEventListener(ev, resetIdleTimer);
+      }
+    };
+  }, [autoDimSec, isRecording, dimMode, cameraOpen, previewMediaId]);
+
+  // Read device battery status while Pocket Dim Mode is open (where browser supports Battery Status API)
+  useEffect(() => {
+    if (!dimMode) {
+      setDimBattery(null);
+      return;
+    }
+    type BatteryManagerLike = {
+      level: number;
+      charging: boolean;
+      addEventListener: (ev: 'levelchange' | 'chargingchange', cb: () => void) => void;
+      removeEventListener: (ev: 'levelchange' | 'chargingchange', cb: () => void) => void;
+    };
+    type NavBattery = Navigator & {getBattery?: () => Promise<BatteryManagerLike>};
+    const nav = typeof navigator !== 'undefined' ? (navigator as NavBattery) : null;
+    if (!nav?.getBattery) {
+      setDimBattery(null);
+      return;
+    }
+
+    let cancelled = false;
+    let batteryObj: BatteryManagerLike | null = null;
+    const syncBattery = () => {
+      if (!cancelled && batteryObj) {
+        setDimBattery({
+          level: Math.round(batteryObj.level * 100),
+          charging: batteryObj.charging,
+        });
+      }
+    };
+
+    void nav
+      .getBattery()
+      .then((bat) => {
+        if (cancelled) return;
+        batteryObj = bat;
+        syncBattery();
+        bat.addEventListener('levelchange', syncBattery);
+        bat.addEventListener('chargingchange', syncBattery);
+      })
+      .catch(() => {
+        if (!cancelled) setDimBattery(null);
+      });
+
+    return () => {
+      cancelled = true;
+      if (batteryObj) {
+        batteryObj.removeEventListener('levelchange', syncBattery);
+        batteryObj.removeEventListener('chargingchange', syncBattery);
+      }
+    };
+  }, [dimMode]);
+
+  // Play a soft chime + haptic alert in Pocket Dim Mode if GPS goes stale while recording
+  useEffect(() => {
+    const isStaleNow = snapshot.gpsStatus === 'stale';
+    if (!isStaleNow) {
+      wasGpsStaleRef.current = false;
+      return;
+    }
+    if (!dimMode || !isRecording || !dimGpsAlertEnabled) return;
+
+    const now = Date.now();
+    const enteringStale = !wasGpsStaleRef.current;
+    wasGpsStaleRef.current = true;
+    if (!enteringStale && now - lastGpsAlertAtRef.current < 90_000) return;
+    lastGpsAlertAtRef.current = now;
+
+    triggerHaptic('medium');
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const t0 = ctx.currentTime;
+        const beep = (start: number, freq: number) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, start);
+          gain.gain.setValueAtTime(0.0001, start);
+          gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(start);
+          osc.stop(start + 0.26);
+        };
+        beep(t0, 660);
+        beep(t0 + 0.28, 494);
+        window.setTimeout(() => {
+          void ctx.close().catch(() => {});
+        }, 800);
+      }
+    } catch {
+      // Ignore Web Audio blocks
+    }
+    if (voiceCuesEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        const u = new SpeechSynthesisUtterance('GPS signal paused.');
+        u.rate = 1.02;
+        window.speechSynthesis.speak(u);
+      } catch {
+        // Ignore speech errors
+      }
+    }
+  }, [dimMode, isRecording, dimGpsAlertEnabled, snapshot.gpsStatus, voiceCuesEnabled]);
+
+  // Cleanup any active Dim Mode press-and-hold timer on unmount
+  useEffect(() => {
+    return () => {
+      if (dimHoldTimerRef.current !== null) {
+        window.clearInterval(dimHoldTimerRef.current);
+        dimHoldTimerRef.current = null;
+      }
+      if (dimToastTimerRef.current !== null) {
+        window.clearTimeout(dimToastTimerRef.current);
+        dimToastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showDimToast = (msg: string) => {
+    setDimStatusToast(msg);
+    if (dimToastTimerRef.current !== null) window.clearTimeout(dimToastTimerRef.current);
+    dimToastTimerRef.current = window.setTimeout(() => setDimStatusToast(null), 2200);
+  };
+
+  const cancelDimHold = () => {
+    if (dimHoldTimerRef.current !== null) {
+      window.clearInterval(dimHoldTimerRef.current);
+      dimHoldTimerRef.current = null;
+    }
+    setDimHoldAction(null);
+    setDimHoldProgress(0);
+  };
+
+  const startDimHold = (action: 'lap' | 'togglePause') => {
+    cancelDimHold();
+    const HOLD_MS = 600;
+    setDimHoldAction(action);
+    dimHoldStartRef.current = Date.now();
+    dimHoldTimerRef.current = window.setInterval(() => {
+      const elapsed = Date.now() - dimHoldStartRef.current;
+      const pct = Math.min(100, Math.round((elapsed / HOLD_MS) * 100));
+      setDimHoldProgress(pct);
+      if (elapsed >= HOLD_MS) {
+        cancelDimHold();
+        triggerHaptic('medium');
+        if (action === 'lap') {
+          void trackingSessionController.addLapMarker().then((num) => {
+            if (num > 0) {
+              setLapFlash(num);
+              window.setTimeout(() => setLapFlash(null), 2200);
+              showDimToast(`Lap ${num} marked`);
+              if (voiceCuesEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                const u = new SpeechSynthesisUtterance(
+                  `Lap ${num} marked at ${formatElapsedClock(snapshot.elapsedSec)}.`
+                );
+                window.speechSynthesis.speak(u);
+              }
+            }
+          });
+        } else {
+          showDimToast(isRecording ? 'Tracking paused' : 'Tracking resumed');
+          void handlePrimaryAction();
+        }
+      }
+    }, 35);
+  };
 
   // Lock page scrolling while full-screen camera modal is active and support Escape to minimize
   useEffect(() => {
@@ -1152,21 +1421,41 @@ export function TrackScreen({
                 <Square className="w-4 h-4 fill-current" />
                 <span>STOP TRACKING</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light');
-                  setDimWakeSlider(0);
-                  setDimMode(true);
-                }}
-                className="col-span-3 min-h-[46px] rounded-2xl border border-slate-800 bg-slate-950 hover:bg-slate-900 text-slate-100 px-4 py-2.5 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
-              >
-                <Moon className="w-4 h-4 text-amber-300" />
-                <span>Pocket Dim Mode</span>
-                <span className="text-[11px] font-normal text-slate-400">
-                  · OLED black &amp; keeps GPS awake
-                </span>
-              </button>
+              <div className="col-span-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setDimWakeSlider(0);
+                    setDimMode(true);
+                  }}
+                  className="flex-1 min-h-[46px] rounded-2xl border border-slate-800 bg-slate-950 hover:bg-slate-900 text-slate-100 px-3.5 py-2.5 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Moon className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span className="truncate">Pocket Dim Mode</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: 0 | 30 | 60 =
+                      autoDimSec === 0 ? 30 : autoDimSec === 30 ? 60 : 0;
+                    setAutoDimSec(next);
+                    try {
+                      window.localStorage.setItem('weekend_pulse_auto_dim_sec_v1', String(next));
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className={`min-h-[46px] px-3 rounded-2xl border text-xs font-semibold shrink-0 transition-colors ${
+                    autoDimSec > 0
+                      ? 'border-amber-400 bg-amber-50 text-amber-900'
+                      : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                  title="Auto-enter Pocket Dim Mode after inactivity while recording"
+                >
+                  {autoDimSec === 0 ? 'Auto: Off' : `Auto: ${autoDimSec}s`}
+                </button>
+              </div>
             </div>
           )}
 
@@ -1542,7 +1831,7 @@ export function TrackScreen({
                     <div
                       className={
                         cameraFullscreen
-                          ? 'fixed inset-0 z-50 h-[100dvh] w-screen bg-black overflow-hidden select-none'
+                          ? 'fixed inset-0 m-0 z-[9999] h-[100dvh] w-screen bg-black overflow-hidden overscroll-none select-none'
                           : 'relative mt-3 overflow-hidden rounded-xl bg-black aspect-video select-none'
                       }
                     >
@@ -2226,9 +2515,9 @@ export function TrackScreen({
                   ? `Weak GPS${snapshot.gpsAccuracyM ? ` ±${snapshot.gpsAccuracyM}m` : ''}`
                   : 'Waiting for GPS…';
 
-        return (
+        return createPortal(
           <div
-            className="fixed inset-0 z-50 bg-black text-slate-300 flex flex-col items-center justify-between px-6 py-[max(1.5rem,env(safe-area-inset-top))] select-none touch-none"
+            className="fixed inset-0 m-0 z-[9999] bg-black text-slate-300 flex flex-col items-center justify-between px-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] overflow-hidden overscroll-none select-none touch-none"
             role="dialog"
             aria-label="Pocket Dim Mode low-power tracking screen"
             onClick={() => {
@@ -2241,28 +2530,79 @@ export function TrackScreen({
               }
             }}
           >
-            {/* Top Status & Brightness Toggle */}
-            <div className="w-full max-w-sm flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-widest text-slate-500">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    isRecording ? 'bg-rose-500 animate-pulse' : 'bg-amber-500'
-                  }`}
-                />
-                {isRecording ? 'Recording' : 'Paused'}
+            {/* Top Status, Battery, GPS Alert & Brightness Toggle */}
+            <div className="w-full max-w-sm flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 text-[11px] font-mono uppercase tracking-wider text-slate-500 min-w-0">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      isRecording ? 'bg-rose-500 animate-pulse' : 'bg-amber-500'
+                    }`}
+                  />
+                  {isRecording ? 'REC' : 'PAUSED'}
+                </span>
+                {dimBattery && (
+                  <span
+                    className={`inline-flex items-center gap-1 ${
+                      dimBattery.charging
+                        ? 'text-emerald-400'
+                        : dimBattery.level <= 10
+                          ? 'text-rose-400'
+                          : dimBattery.level <= 20
+                            ? 'text-amber-400'
+                            : 'text-slate-400'
+                    }`}
+                  >
+                    {dimBattery.charging ? (
+                      <BatteryCharging className="w-3.5 h-3.5" />
+                    ) : (
+                      <Battery className="w-3.5 h-3.5" />
+                    )}
+                    {dimBattery.level}%
+                  </span>
+                )}
               </div>
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setDimUltraDark((prev) => !prev);
-                }}
-                className="min-h-[34px] px-3 rounded-full border border-slate-800 bg-slate-950/90 text-[11px] font-semibold text-slate-400 hover:text-slate-200 inline-flex items-center gap-1.5"
-              >
-                {dimUltraDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                {dimUltraDark ? 'Normal Dim' : 'Ultra Dim'}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const next = !dimGpsAlertEnabled;
+                    setDimGpsAlertEnabled(next);
+                    try {
+                      window.localStorage.setItem('weekend_pulse_dim_gps_alert_v1', next ? '1' : '0');
+                    } catch {
+                      // ignore
+                    }
+                    showDimToast(next ? 'GPS loss alert on' : 'GPS loss alert muted');
+                  }}
+                  aria-label={dimGpsAlertEnabled ? 'Mute GPS loss alert' : 'Enable GPS loss alert'}
+                  className={`min-h-[34px] min-w-[34px] px-2 rounded-full border text-[11px] font-semibold inline-flex items-center justify-center ${
+                    dimGpsAlertEnabled
+                      ? 'border-amber-500/50 bg-amber-950/50 text-amber-300'
+                      : 'border-slate-800 bg-slate-950/90 text-slate-500'
+                  }`}
+                >
+                  {dimGpsAlertEnabled ? (
+                    <Bell className="w-3.5 h-3.5" />
+                  ) : (
+                    <BellOff className="w-3.5 h-3.5" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDimUltraDark((prev) => !prev);
+                  }}
+                  className="min-h-[34px] px-3 rounded-full border border-slate-800 bg-slate-950/90 text-[11px] font-semibold text-slate-400 hover:text-slate-200 inline-flex items-center gap-1.5"
+                >
+                  {dimUltraDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                  {dimUltraDark ? 'Normal' : 'Ultra'}
+                </button>
+              </div>
             </div>
 
             {/* Burn-in safe shifting telemetry readout */}
@@ -2322,13 +2662,65 @@ export function TrackScreen({
                         : 'Set Auto-Lock: Never'}
                 </span>
               </div>
+              {dimStatusToast && (
+                <div className="inline-block rounded-full border border-slate-700 bg-slate-900/90 px-3 py-1 text-[11px] font-semibold text-slate-200">
+                  {dimStatusToast}
+                </div>
+              )}
             </div>
 
-            {/* Pocket-safe Slide to Wake control + honest instructions */}
+            {/* Pocket-safe hold actions + Slide to Wake control */}
             <div
-              className="w-full max-w-xs space-y-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+              className="w-full max-w-xs space-y-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
               onClick={(e) => e.stopPropagation()}
             >
+              {/* Hold-to-trigger Lap and Pause/Resume (600ms guard against pocket brushes) */}
+              <div className={`grid grid-cols-2 gap-2.5 ${dimUltraDark ? 'opacity-45' : 'opacity-90'}`}>
+                <button
+                  type="button"
+                  onPointerDown={() => startDimHold('lap')}
+                  onPointerUp={cancelDimHold}
+                  onPointerLeave={cancelDimHold}
+                  onPointerCancel={cancelDimHold}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-xs font-semibold text-slate-300 inline-flex items-center justify-center gap-1.5 active:scale-[0.98]"
+                >
+                  {dimHoldAction === 'lap' && (
+                    <span
+                      className="absolute inset-y-0 left-0 bg-amber-500/35 transition-[width] duration-75"
+                      style={{width: `${dimHoldProgress}%`}}
+                    />
+                  )}
+                  <Flag className="relative z-10 w-3.5 h-3.5 text-amber-400" />
+                  <span className="relative z-10">Hold: Lap</span>
+                </button>
+
+                <button
+                  type="button"
+                  onPointerDown={() => startDimHold('togglePause')}
+                  onPointerUp={cancelDimHold}
+                  onPointerLeave={cancelDimHold}
+                  onPointerCancel={cancelDimHold}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-xs font-semibold text-slate-300 inline-flex items-center justify-center gap-1.5 active:scale-[0.98]"
+                >
+                  {dimHoldAction === 'togglePause' && (
+                    <span
+                      className="absolute inset-y-0 left-0 bg-emerald-500/35 transition-[width] duration-75"
+                      style={{width: `${dimHoldProgress}%`}}
+                    />
+                  )}
+                  {isRecording ? (
+                    <Pause className="relative z-10 w-3.5 h-3.5 text-amber-400" />
+                  ) : (
+                    <Play className="relative z-10 w-3.5 h-3.5 text-emerald-400" />
+                  )}
+                  <span className="relative z-10">
+                    {isRecording ? 'Hold: Pause' : 'Hold: Resume'}
+                  </span>
+                </button>
+              </div>
+
               <div className="relative rounded-full border border-slate-800 bg-slate-950 p-1.5 flex items-center">
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-400 tracking-wide">
                   <Lock className="w-3.5 h-3.5 text-slate-500" />
@@ -2363,7 +2755,8 @@ export function TrackScreen({
                 Do not press the hardware Lock button—browsers pause GPS when locked. Double-tap anywhere to toggle Ultra Dim.
               </p>
             </div>
-          </div>
+          </div>,
+          document.body
         );
       })()}
 
