@@ -42,6 +42,7 @@ import {
 } from '../services/pwaUpdate';
 import {getNativeCapabilities} from '../services/nativeBridge';
 import {trackingSessionController} from '../services/sessionManager';
+import {triggerBlobDownload} from '../services/shareHelper';
 import {
   loadPrivacyZones,
   savePrivacyZones,
@@ -106,6 +107,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [pzRadius, setPzRadius] = useState(500);
   const [pzLocating, setPzLocating] = useState(false);
   const customMapInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsImportRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSystemState = useCallback(async () => {
     const [assets, q, sessions, mediaByTrip, videoSizes] = await Promise.all([
@@ -166,6 +168,102 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       window.setTimeout(() => setNotice(null), 5000);
     } finally {
       setPersistingBusy(false);
+    }
+  };
+
+  const handleExportSettingsJson = () => {
+    const readJsonKey = (key: string): unknown => {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    };
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      preferences: prefs,
+      goals: readJsonKey('weekend_pulse_goals_v1'),
+      gear: readJsonKey('weekend_pulse_gear_v1'),
+      privacyZones: readJsonKey('weekend_pulse_privacy_zones_v1'),
+      segments: readJsonKey('weekend_pulse_segments_v1'),
+    };
+    const stamp = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    triggerBlobDownload(blob, `weekend-pulse-settings-${stamp}.json`);
+    setNotice('Exported settings & configuration backup (JSON).');
+    window.setTimeout(() => setNotice(null), 3500);
+  };
+
+  const handleImportSettingsJson = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid settings backup format.');
+      }
+      const restored: string[] = [];
+
+      if (
+        parsed.preferences &&
+        typeof parsed.preferences === 'object' &&
+        !Array.isArray(parsed.preferences)
+      ) {
+        const nextPrefs: UserPreferences = {
+          ...prefs,
+          ...(parsed.preferences as Partial<UserPreferences>),
+        };
+        await idbCache.savePreferences(nextPrefs);
+        trackingSessionController.updatePreferences({
+          allowOnlineGoogleElevation: nextPrefs.enableOptionalGoogleElevation,
+          allowOnlineReverseGeocode: nextPrefs.enableOptionalReverseGeocode,
+          keepScreenAwake: nextPrefs.keepScreenAwake,
+          autoPause: nextPrefs.autoPause,
+          maxDurationHours: nextPrefs.maxDurationHours ?? 3,
+        });
+        onUpdatePrefs(nextPrefs);
+        restored.push('preferences');
+      }
+
+      if (parsed.goals && typeof parsed.goals === 'object') {
+        localStorage.setItem('weekend_pulse_goals_v1', JSON.stringify(parsed.goals));
+        restored.push('goals');
+      }
+      if (Array.isArray(parsed.gear)) {
+        localStorage.setItem('weekend_pulse_gear_v1', JSON.stringify(parsed.gear));
+        restored.push('gear');
+      }
+      if (Array.isArray(parsed.privacyZones)) {
+        localStorage.setItem(
+          'weekend_pulse_privacy_zones_v1',
+          JSON.stringify(parsed.privacyZones)
+        );
+        setPrivacyZones(loadPrivacyZones());
+        restored.push('privacy zones');
+      }
+      if (Array.isArray(parsed.segments)) {
+        localStorage.setItem(
+          'weekend_pulse_segments_v1',
+          JSON.stringify(parsed.segments)
+        );
+        restored.push('segments');
+      }
+
+      if (restored.length === 0) {
+        setNotice('No recognized settings found in that JSON file.');
+      } else {
+        setNotice(`Restored: ${restored.join(', ')}.`);
+      }
+    } catch {
+      setNotice('Could not import settings JSON — please choose a valid backup file.');
+    } finally {
+      if (settingsImportRef.current) {
+        settingsImportRef.current.value = '';
+      }
+      window.setTimeout(() => setNotice(null), 4500);
     }
   };
 
@@ -997,6 +1095,35 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
             <Database className="w-3.5 h-3.5" />
             Backup All Data (ZIP)
           </button>
+
+          <button
+            type="button"
+            onClick={handleExportSettingsJson}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export Settings
+          </button>
+
+          <button
+            type="button"
+            onClick={() => settingsImportRef.current?.click()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            Import Settings
+          </button>
+
+          <input
+            ref={settingsImportRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleImportSettingsJson(file);
+            }}
+          />
 
           {confirmClearAll ? (
             <div className="flex items-center gap-2">

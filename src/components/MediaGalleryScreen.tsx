@@ -33,6 +33,7 @@ export function MediaGalleryScreen() {
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [tripFilter, setTripFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'photo' | 'video'>('all');
+  const [gpsFilter, setGpsFilter] = useState<'all' | 'with' | 'without'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'largest'>('newest');
   const [importNotice, setImportNotice] = useState<{kind: 'ok' | 'err'; text: string} | null>(null);
@@ -132,6 +133,9 @@ export function MediaGalleryScreen() {
       .filter((m) => {
         if (tripFilter !== 'all' && m.trackingId !== tripFilter) return false;
         if (typeFilter !== 'all' && m.mediaType !== typeFilter) return false;
+        const hasGps = m.latitude !== null && m.longitude !== null;
+        if (gpsFilter === 'with' && !hasGps) return false;
+        if (gpsFilter === 'without' && hasGps) return false;
         if (q) {
           const tripTitle = (sessionMap.get(m.trackingId) ?? '').toLowerCase();
           const caption = (m.caption ?? '').toLowerCase();
@@ -144,7 +148,7 @@ export function MediaGalleryScreen() {
         if (sortBy === 'largest') return b.blob.size - a.blob.size;
         return b.timestamp - a.timestamp;
       });
-  }, [media, tripFilter, typeFilter, searchQuery, sortBy, sessionMap]);
+  }, [media, tripFilter, typeFilter, gpsFilter, searchQuery, sortBy, sessionMap]);
 
   const filteredTotalBytes = useMemo(
     () => filtered.reduce((sum, m) => sum + m.blob.size, 0),
@@ -315,6 +319,25 @@ export function MediaGalleryScreen() {
     setEditingCaption(false);
   };
 
+  const handleMoveToTrip = async (targetTripId: string) => {
+    if (!activePreview || targetTripId === activePreview.trackingId) return;
+    const updated: MediaRecord = {
+      ...activePreview,
+      trackingId: targetTripId,
+    };
+    await idbCache.saveMediaRecord(updated);
+    setMedia((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    const targetTitle = sessionMap.get(targetTripId) || 'selected trip';
+    if (tripFilter !== 'all' && tripFilter !== targetTripId) {
+      setActivePreview(null);
+      setEditingCaption(false);
+    } else {
+      setActivePreview(updated);
+    }
+    setImportNotice({kind: 'ok', text: `Moved to "${targetTitle}".`});
+    window.setTimeout(() => setImportNotice(null), 3000);
+  };
+
   const handleImportExternal = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const targetSessionId =
@@ -464,6 +487,17 @@ export function MediaGalleryScreen() {
           </select>
 
           <select
+            aria-label="Filter by GPS location"
+            value={gpsFilter}
+            onChange={(e) => setGpsFilter(e.target.value as 'all' | 'with' | 'without')}
+            className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-slate-800"
+          >
+            <option value="all">GPS: All</option>
+            <option value="with">Has GPS</option>
+            <option value="without">No GPS</option>
+          </select>
+
+          <select
             aria-label="Sort media"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as 'newest' | 'oldest' | 'largest')}
@@ -575,6 +609,7 @@ export function MediaGalleryScreen() {
                 setSearchQuery('');
                 setTripFilter('all');
                 setTypeFilter('all');
+                setGpsFilter('all');
               }}
               className="min-h-[36px] px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800"
             >
@@ -735,12 +770,34 @@ export function MediaGalleryScreen() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setActivePreview(null);
+              setEditingCaption(false);
+            }
+          }}
         >
           <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-900 truncate">
-                  {sessionMap.get(activePreview.trackingId) || 'Trip Media'}
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-sm font-semibold text-slate-900 truncate">
+                    {sessionMap.get(activePreview.trackingId) || 'Trip Media'}
+                  </div>
+                  {sessions.length > 1 && (
+                    <select
+                      aria-label="Move media to trip"
+                      value={activePreview.trackingId}
+                      onChange={(e) => void handleMoveToTrip(e.target.value)}
+                      className="max-w-[200px] min-h-[28px] rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700 hover:border-slate-300 focus:border-emerald-500 focus:outline-none"
+                    >
+                      {sessions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          Move to: {s.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 <div className="text-xs font-mono text-slate-500">
                   {new Date(activePreview.timestamp).toLocaleString()} ·{' '}
