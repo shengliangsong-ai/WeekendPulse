@@ -78,6 +78,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [confirmClearTripId, setConfirmClearTripId] = useState<string | null>(null);
   const [diag, setDiag] = useState<ElevationDiagnosticReport | null>(null);
   const [runningDiag, setRunningDiag] = useState(false);
+  const [persistingBusy, setPersistingBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [hrDevice, setHrDevice] = useState<string | null>(
@@ -142,6 +143,31 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     });
     return unsub;
   }, [refreshSystemState]);
+
+  const handleRequestPersistentStorage = async () => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.storage ||
+      typeof navigator.storage.persist !== 'function'
+    ) {
+      setNotice('This browser manages offline storage automatically.');
+      window.setTimeout(() => setNotice(null), 4000);
+      return;
+    }
+    setPersistingBusy(true);
+    try {
+      const granted = await navigator.storage.persist();
+      await refreshSystemState();
+      setNotice(
+        granted
+          ? 'Persistent storage enabled — your offline trips and media are protected.'
+          : 'Browser kept standard storage mode. Install as an app or keep backing up with ZIP.'
+      );
+      window.setTimeout(() => setNotice(null), 5000);
+    } finally {
+      setPersistingBusy(false);
+    }
+  };
 
   const updatePrefField = async <K extends keyof UserPreferences>(
     key: K,
@@ -860,7 +886,23 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
                   ? `${(quota.quotaBytes / (1024 * 1024)).toFixed(0)} MB`
                   : 'Browser-managed'}
               </span>
-              <span>{quota.persisted ? 'Persistent Storage Granted' : 'Standard Origin Quota'}</span>
+              <span className="inline-flex items-center gap-2">
+                <span>
+                  {quota.persisted ? 'Persistent Storage Granted' : 'Standard Origin Quota'}
+                </span>
+                {!quota.persisted &&
+                  typeof navigator !== 'undefined' &&
+                  Boolean(navigator.storage?.persist) && (
+                    <button
+                      type="button"
+                      disabled={persistingBusy}
+                      onClick={() => void handleRequestPersistentStorage()}
+                      className="font-sans px-2 py-0.5 rounded-md border border-sky-300 bg-sky-50 text-sky-900 font-semibold hover:bg-sky-100 disabled:opacity-50"
+                    >
+                      {persistingBusy ? 'Requesting...' : 'Protect Data'}
+                    </button>
+                  )}
+              </span>
             </div>
             <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
               <div

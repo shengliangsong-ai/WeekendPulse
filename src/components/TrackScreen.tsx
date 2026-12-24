@@ -219,6 +219,17 @@ export function TrackScreen({
   const isPaused = snapshot.status === 'PAUSED';
   const hasActiveOrPaused = isRecording || isPaused;
 
+  // Warn before accidentally refreshing or closing the tab while a trip is active or paused
+  useEffect(() => {
+    if (!hasActiveOrPaused) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasActiveOrPaused]);
+
   // Keep session media list synced from IndexedDB when active tracking session changes
   useEffect(() => {
     const sid = activeSession?.id;
@@ -1898,6 +1909,7 @@ export function TrackScreen({
             isRecording={isRecording}
             heightClassName="h-64 sm:h-80"
             referenceCoursePoints={activeCourse?.points}
+            speedUnit={speedUnit}
           />
         </div>
 

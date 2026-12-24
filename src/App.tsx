@@ -14,6 +14,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
+import {ErrorBoundary} from './components/ErrorBoundary';
 import {LiveRoomScreen} from './components/LiveRoomScreen';
 import {MediaGalleryScreen} from './components/MediaGalleryScreen';
 import {PWAInstallButton} from './components/PWAInstallButton';
@@ -97,6 +98,21 @@ export default function App() {
       sos: hasSos,
     };
   });
+  const [initialTabParam] = useState<ActiveTab | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = (new URLSearchParams(window.location.search).get('tab') ?? '').trim().toLowerCase();
+    if (
+      raw === 'track' ||
+      raw === 'trips' ||
+      raw === 'live' ||
+      raw === 'media' ||
+      raw === 'settings' ||
+      raw === 'safety'
+    ) {
+      return raw;
+    }
+    return null;
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
     initialSafetyParams
       ? 'safety'
@@ -104,7 +120,7 @@ export default function App() {
         ? 'live'
         : initialSyncCode || initialTripParam
           ? 'trips'
-          : 'track'
+          : initialTabParam ?? 'track'
   );
   const [selectedTripId, setSelectedTripId] = useState<string | null>(
     () => initialTripParam?.id ?? null
@@ -150,17 +166,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if ((initialSyncCode || initialRoomCode || initialSafetyParams) && typeof window !== 'undefined') {
+    if ((initialSyncCode || initialRoomCode || initialSafetyParams || initialTabParam) && typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       if (initialSyncCode) url.searchParams.delete('sync');
       if (initialRoomCode) url.searchParams.delete('room');
+      if (initialTabParam) url.searchParams.delete('tab');
       if (initialSafetyParams) {
         url.searchParams.delete('safety');
         url.searchParams.delete('sos');
       }
       window.history.replaceState({}, '', url.pathname + url.search + url.hash);
     }
-  }, [initialSyncCode, initialRoomCode, initialSafetyParams]);
+  }, [initialSyncCode, initialRoomCode, initialSafetyParams, initialTabParam]);
 
   useEffect(() => {
     liveRoomClient.setChatViewed(activeTab === 'live');
@@ -664,6 +681,18 @@ export default function App() {
 
         {/* Main Screen Container */}
         <main className="max-w-5xl mx-auto px-4 py-5">
+          <ErrorBoundary
+            scopeLabel={activeTab}
+            resetKey={activeTab}
+            onResetToTrips={
+              activeTab !== 'trips'
+                ? () => {
+                    setSelectedTripId(null);
+                    setActiveTab('trips');
+                  }
+                : undefined
+            }
+          >
           {activeTab === 'track' && (
             <TrackScreen
               snapshot={snapshot}
@@ -730,6 +759,7 @@ export default function App() {
               onOpenLiveRoom={() => setActiveTab('live')}
             />
           )}
+          </ErrorBoundary>
         </main>
 
         <footer className="max-w-5xl mx-auto px-4 pt-2 pb-6 text-center text-xs text-slate-500 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">

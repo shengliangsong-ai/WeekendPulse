@@ -14,11 +14,13 @@ import {
   QrCode,
   Search,
   Send,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Square,
   Trash2,
   Trophy,
+  Undo2,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
@@ -34,6 +36,7 @@ import {
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
 import {getShareOrigin} from '../services/nativeBridge';
+import {shareFileBlob} from '../services/shareHelper';
 import {
   exportSessionsToZipArchive,
   importFitFileToTrackingSession,
@@ -91,10 +94,13 @@ export function TripsScreen({
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [activityFilter, setActivityFilter] = useState<'all' | ActivityType>('all');
+  const [dateFilter, setDateFilter] = useState<'all' | '7d' | '30d' | 'year'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'distance' | 'duration' | 'elevation'>('newest');
   const [savedVideoIds, setSavedVideoIds] = useState<Set<string>>(new Set());
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [pendingDeleteBanner, setPendingDeleteBanner] = useState<{count: number; label: string} | null>(null);
+  const pendingDeleteTripRef = useRef<TrackingSession[] | null>(null);
+  const pendingDeleteTimerRef = useRef<number | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [busyZip, setBusyZip] = useState(false);
@@ -173,6 +179,36 @@ export function TripsScreen({
     if (checkedIds.size !== 2 && confirmMerge) setConfirmMerge(false);
   }, [checkedIds.size, confirmMerge]);
 
+  const commitPendingDeleteTrip = useCallback(async () => {
+    if (pendingDeleteTimerRef.current !== null) {
+      window.clearTimeout(pendingDeleteTimerRef.current);
+      pendingDeleteTimerRef.current = null;
+    }
+    const trips = pendingDeleteTripRef.current;
+    pendingDeleteTripRef.current = null;
+    setPendingDeleteBanner(null);
+    if (!trips || trips.length === 0) return;
+    await Promise.all(
+      trips.map((t) => idbCache.deleteTrackingSessionCascade(t.id).catch(() => {}))
+    );
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pendingDeleteTimerRef.current !== null) {
+        window.clearTimeout(pendingDeleteTimerRef.current);
+        pendingDeleteTimerRef.current = null;
+      }
+      const trips = pendingDeleteTripRef.current;
+      pendingDeleteTripRef.current = null;
+      if (trips && trips.length > 0) {
+        for (const t of trips) {
+          void idbCache.deleteTrackingSessionCascade(t.id).catch(() => {});
+        }
+      }
+    };
+  }, []);
+
   const loadTrips = useCallback(async () => {
     setLoading(true);
     try {
@@ -181,7 +217,8 @@ export function TripsScreen({
         idbCache.getAllSyncJobs(),
         idbCache.getVideoKeys().catch(() => [] as string[]),
       ]);
-      setSessions(all);
+      const pendingIds = new Set((pendingDeleteTripRef.current ?? []).map((t) => t.id));
+      setSessions(pendingIds.size > 0 ? all.filter((s) => !pendingIds.has(s.id)) : all);
       setSyncJobs(jobs);
       setSavedVideoIds(new Set(videoKeys));
     } finally {
@@ -243,7 +280,7 @@ export function TripsScreen({
     });
   };
 
-  const handleExportZip = async () => {
+  const handleExportZip = async (preferShare = false) => {
     const targetIds =
       checkedIds.size > 0
         ? Array.from(checkedIds)
@@ -256,6 +293,22 @@ export function TripsScreen({
       const res = await exportSessionsToZipArchive(targetIds, {
         excludeVideos: !includeVideosInTransfer,
       });
+      if (preferShare) {
+        const outcome = await shareFileBlob(
+          res.blob,
+          res.fileName,
+          'Weekend Pulse Trip Backup',
+          `${targetIds.length} trip(s), ${res.totalFiles} files`
+        );
+        if (outcome === 'cancelled') return;
+        setSyncNotice(
+          outcome === 'shared'
+            ? `Shared ${res.fileName} (${targetIds.length} trip(s), SHA-256 verified).`
+            : `Downloaded ${res.fileName} (${res.totalFiles} files, SHA-256 verified).`
+        );
+        window.setTimeout(() => setSyncNotice(null), 5000);
+        return;
+      }
       const url = URL.createObjectURL(res.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -451,15 +504,53 @@ export function TripsScreen({
     }
   };
 
-  const handleDeleteTrip = async (id: string) => {
-    await idbCache.deleteTrackingSessionCascade(id);
-    setConfirmDeleteId(null);
+  const scheduleSoftDeleteTrips = (targets: TrackingSession[]) => {
+    if (targets.length === 0) return;
+    if (pendingDeleteTripRef.current && pendingDeleteTripRef.current.length > 0) {
+      void commitPendingDeleteTrip();
+    }
+    const idSet = new Set(targets.map((t) => t.id));
+    setSessions((prev) => prev.filter((s) => !idSet.has(s.id)));
     setCheckedIds((prev) => {
       const next = new Set(prev);
-      next.delete(id);
+      for (const id of idSet) next.delete(id);
       return next;
     });
-    await loadTrips();
+    pendingDeleteTripRef.current = targets;
+    const label =
+      targets.length === 1
+        ? `Deleted \u201c${targets[0].title}\u201d`
+        : `Deleted ${targets.length} trips`;
+    setPendingDeleteBanner({count: targets.length, label});
+    pendingDeleteTimerRef.current = window.setTimeout(() => {
+      void commitPendingDeleteTrip();
+    }, 6000);
+  };
+
+  const handleDeleteTrip = (trip: TrackingSession) => {
+    scheduleSoftDeleteTrips([trip]);
+  };
+
+  const handleBatchDeleteTrips = () => {
+    const targets = sessions.filter((s) => checkedIds.has(s.id));
+    if (targets.length === 0) return;
+    scheduleSoftDeleteTrips(targets);
+  };
+
+  const handleUndoDeleteTrip = () => {
+    if (pendingDeleteTimerRef.current !== null) {
+      window.clearTimeout(pendingDeleteTimerRef.current);
+      pendingDeleteTimerRef.current = null;
+    }
+    const trips = pendingDeleteTripRef.current;
+    pendingDeleteTripRef.current = null;
+    setPendingDeleteBanner(null);
+    if (!trips || trips.length === 0) return;
+    setSessions((prev) => {
+      const existing = new Set(prev.map((s) => s.id));
+      const restored = trips.filter((t) => !existing.has(t.id));
+      return [...restored, ...prev];
+    });
   };
 
   const allTimeRecords = useMemo(() => computeAllTimeRecords(sessions), [sessions]);
@@ -545,8 +636,18 @@ export function TripsScreen({
   }
 
   const q = searchQuery.trim().toLowerCase();
+  const dateCutoffMs = (() => {
+    if (dateFilter === 'all') return null;
+    const now = Date.now();
+    if (dateFilter === '7d') return now - 7 * 24 * 60 * 60 * 1000;
+    if (dateFilter === '30d') return now - 30 * 24 * 60 * 60 * 1000;
+    return new Date(new Date().getFullYear(), 0, 1).getTime();
+  })();
   const filtered = sessions
     .filter((s) => {
+      if (dateCutoffMs !== null && s.startTime < dateCutoffMs) {
+        return false;
+      }
       if (activityFilter !== 'all' && inferActivityType(s) !== activityFilter) {
         return false;
       }
@@ -573,7 +674,9 @@ export function TripsScreen({
     window.setTimeout(() => setSyncNotice(null), 3500);
   };
 
-  const totals = sessions.reduce(
+  const hasActiveFilter = dateFilter !== 'all' || activityFilter !== 'all' || Boolean(q);
+  const totalsSource = hasActiveFilter ? filtered : sessions;
+  const totals = totalsSource.reduce(
     (acc, s) => {
       acc.distanceM += s.totalDistanceM;
       acc.durationSec += s.totalDurationSec;
@@ -625,6 +728,17 @@ export function TripsScreen({
                   Merge 2 Trips
                 </button>
               ))}
+
+            {checkedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={handleBatchDeleteTrips}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs font-semibold hover:bg-rose-100 inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                Delete {checkedIds.size}
+              </button>
+            )}
 
             <button
               type="button"
@@ -680,12 +794,24 @@ export function TripsScreen({
                     disabled={sessions.length === 0}
                     onClick={() => {
                       setIoMenuOpen(false);
-                      void handleExportZip();
+                      void handleExportZip(false);
                     }}
                     className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
                   >
                     <Download className="w-4 h-4 text-slate-700 shrink-0" />
                     {checkedIds.size > 0 ? `Export ${checkedIds.size} as ZIP` : 'Export All as ZIP'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sessions.length === 0}
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      void handleExportZip(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
+                  >
+                    <Share2 className="w-4 h-4 text-sky-600 shrink-0" />
+                    {checkedIds.size > 0 ? `Share ${checkedIds.size} as ZIP` : 'Share Backup ZIP'}
                   </button>
                   <button
                     type="button"
@@ -1009,10 +1135,13 @@ export function TripsScreen({
           <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl border border-slate-100 bg-slate-50 p-3">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Trips
+                {hasActiveFilter ? 'Shown Trips' : 'Trips'}
               </div>
               <div className="text-base font-bold font-mono tabular-nums text-slate-900">
-                {sessions.length}
+                {totalsSource.length}
+                {hasActiveFilter && (
+                  <span className="text-xs font-normal text-slate-400"> / {sessions.length}</span>
+                )}
               </div>
             </div>
             <div>
@@ -1139,6 +1268,28 @@ export function TripsScreen({
                 </button>
               );
             })}
+            <span className="mx-1 h-4 w-px bg-slate-200 hidden sm:inline-block" />
+            {(
+              [
+                ['all', 'Any Time'],
+                ['7d', '7 Days'],
+                ['30d', '30 Days'],
+                ['year', 'This Year'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setDateFilter(key)}
+                className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                  dateFilter === key
+                    ? 'border-sky-600 bg-sky-600 text-white'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         )}
       </section>
@@ -1301,33 +1452,15 @@ export function TripsScreen({
                       <span className="hidden sm:inline">Video &amp; YouTube</span>
                       <span className="sm:hidden">Video</span>
                     </button>
-                    {confirmDeleteId === s.id ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteTrip(s.id)}
-                          className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="px-2 py-1.5 rounded-lg text-xs text-slate-600 hover:bg-slate-100"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(s.id)}
-                        className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                        aria-label="Delete trip"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTrip(s)}
+                      className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                      aria-label="Delete trip"
+                      title="Delete trip (can undo)"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1355,6 +1488,33 @@ export function TripsScreen({
             ))}
           </div>
         </section>
+      )}
+      {pendingDeleteBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[9500] flex items-center gap-3 rounded-2xl bg-slate-900 text-white px-4 py-2.5 shadow-2xl border border-slate-700 text-xs max-w-[92vw]"
+        >
+          <span className="font-medium truncate">
+            {pendingDeleteBanner.label}
+          </span>
+          <button
+            type="button"
+            onClick={handleUndoDeleteTrip}
+            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold hover:bg-amber-400"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={() => void commitPendingDeleteTrip()}
+            aria-label="Dismiss delete notice"
+            className="shrink-0 p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

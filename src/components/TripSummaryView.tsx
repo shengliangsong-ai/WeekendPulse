@@ -22,6 +22,7 @@ import {
   PackageCheck,
   Scissors,
   Send,
+  Share2,
   Timer,
   Trash2,
   Trophy,
@@ -31,7 +32,10 @@ import {
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {backfillPointsElevation} from '../services/elevationService';
-import {downloadFitForSession} from '../services/fitEncoder';
+import {
+  downloadFitForSession,
+  encodeSessionToFitBytes,
+} from '../services/fitEncoder';
 import {resolveOptionalAddress} from '../services/geocodingService';
 import {
   computeGainLossMeters,
@@ -45,7 +49,9 @@ import {
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
 import {importExternalMediaFiles} from '../services/mediaCaptureService';
+import {shareFileBlob} from '../services/shareHelper';
 import {
+  buildTrackingGpxXml,
   downloadGpxForSession,
   exportSessionsToZipArchive,
   sendSessionsToTransferRelay,
@@ -273,6 +279,17 @@ export function TripSummaryView({
   const [sendingRelay, setSendingRelay] = useState(false);
   const videoStudioSectionRef = useRef<HTMLElement | null>(null);
   const ytUploadAbortRef = useRef<AbortController | null>(null);
+
+  // Warn before accidentally closing or refreshing during a video render or YouTube upload
+  useEffect(() => {
+    if (!generatingVideo && !ytUploading) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [generatingVideo, ytUploading]);
 
   const loadSessionBundle = useCallback(async () => {
     setLoading(true);
@@ -974,13 +991,26 @@ export function TripSummaryView({
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleExportGpxWithPrivacy = () => {
+  const handleExportGpxWithPrivacy = async (preferShare = false) => {
     if (!session) return;
     const zones = loadPrivacyZones();
     const {points: filteredPts, trimmedCount} = filterPointsByPrivacyZones(points, zones);
     if (points.length > 0 && filteredPts.length === 0) {
       setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
       window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    if (preferShare) {
+      const xml = buildTrackingGpxXml(session, filteredPts);
+      const blob = new Blob([xml], {type: 'application/gpx+xml'});
+      const outcome = await shareFileBlob(blob, `${session.id}.gpx`, session.title);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared'
+          ? `Shared GPX${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+          : `Downloaded GPX${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+      );
+      window.setTimeout(() => setStatusNotice(null), 4000);
       return;
     }
     downloadGpxForSession(session, filteredPts);
@@ -990,13 +1020,25 @@ export function TripSummaryView({
     }
   };
 
-  const handleExportTcx = () => {
+  const handleExportTcx = async (preferShare = false) => {
     if (!session) return;
     const zones = loadPrivacyZones();
     const {xml, trimmedCount} = buildTcxXml(session, points, zones);
     if (points.length > 0 && trimmedCount >= points.length) {
       setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
       window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    if (preferShare) {
+      const blob = new Blob([xml], {type: 'application/vnd.garmin.tcx+xml'});
+      const outcome = await shareFileBlob(blob, `${session.id}.tcx`, session.title);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared'
+          ? `Shared Strava-ready TCX${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+          : `Downloaded Strava-ready TCX${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+      );
+      window.setTimeout(() => setStatusNotice(null), 4000);
       return;
     }
     downloadTextFile(`${session.id}.tcx`, xml, 'application/vnd.garmin.tcx+xml');
@@ -1008,13 +1050,28 @@ export function TripSummaryView({
     window.setTimeout(() => setStatusNotice(null), 4000);
   };
 
-  const handleExportFit = () => {
+  const handleExportFit = async (preferShare = false) => {
     if (!session) return;
     const zones = loadPrivacyZones();
     const {points: filteredPts, trimmedCount} = filterPointsByPrivacyZones(points, zones);
     if (points.length > 0 && filteredPts.length === 0) {
       setStatusNotice('All GPS points fall inside your enabled Privacy Zones. Adjust radii in Settings to export.');
       window.setTimeout(() => setStatusNotice(null), 5000);
+      return;
+    }
+    if (preferShare) {
+      const bytes = encodeSessionToFitBytes(session, filteredPts);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], {type: 'application/octet-stream'});
+      const outcome = await shareFileBlob(blob, `${session.id}.fit`, session.title);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared'
+          ? `Shared binary .FIT file${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+          : `Downloaded binary .FIT file${trimmedCount > 0 ? ` (${trimmedCount} point(s) trimmed)` : ''}.`
+      );
+      window.setTimeout(() => setStatusNotice(null), 4000);
       return;
     }
     downloadFitForSession(session, filteredPts);
@@ -1049,9 +1106,21 @@ export function TripSummaryView({
     }
   };
 
-  const handleExportSplitsCsv = () => {
+  const handleExportSplitsCsv = async (preferShare = false) => {
     if (!session || splits.length === 0) return;
     const csv = buildSplitsCsv(session, splits, speedUnit);
+    if (preferShare) {
+      const blob = new Blob([csv], {type: 'text/csv;charset=utf-8'});
+      const outcome = await shareFileBlob(blob, `${session.id}-splits.csv`, `${session.title} Splits`);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared'
+          ? `Shared ${splits.length} split(s) CSV.`
+          : `Downloaded ${splits.length} split(s) CSV.`
+      );
+      window.setTimeout(() => setStatusNotice(null), 3500);
+      return;
+    }
     downloadTextFile(`${session.id}-splits.csv`, csv, 'text/csv;charset=utf-8');
     setStatusNotice(`Exported ${splits.length} split(s) to CSV.`);
     window.setTimeout(() => setStatusNotice(null), 3500);
@@ -1132,6 +1201,21 @@ export function TripSummaryView({
     a.href = generatedVideoUrl;
     a.download = `${session.id}-memory.${ext}`;
     a.click();
+  };
+
+  const handleShareGeneratedVideo = async () => {
+    if (!generatedVideo || !session) return;
+    const ext = generatedVideo.isMp4 ? 'mp4' : 'webm';
+    const outcome = await shareFileBlob(
+      generatedVideo.blob,
+      `${session.id}-memory.${ext}`,
+      session.title,
+      `Trip recap video from Weekend Pulse`
+    );
+    if (outcome === 'downloaded') {
+      setStatusNotice('Downloaded video (native share sheet unavailable in this browser).');
+      window.setTimeout(() => setStatusNotice(null), 3500);
+    }
   };
 
   const handleYouTubeSignIn = async () => {
@@ -1408,39 +1492,81 @@ export function TripSummaryView({
                   PDF Summary Report
                 </button>
                 <div className="my-1 border-t border-slate-100" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    handleExportGpxWithPrivacy();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-                >
-                  <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
-                  GPX (Privacy-Trimmed)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    handleExportTcx();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-                >
-                  <Activity className="w-4 h-4 text-orange-600 shrink-0" />
-                  TCX (Strava / Garmin)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    handleExportFit();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-                >
-                  <Download className="w-4 h-4 text-indigo-600 shrink-0" />
-                  FIT (Binary Garmin / Wahoo)
-                </button>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportGpxWithPrivacy(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 flex items-center gap-2.5"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                    GPX (Privacy-Trimmed)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportGpxWithPrivacy(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50"
+                    aria-label="Share GPX"
+                    title="Share GPX"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportTcx(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 flex items-center gap-2.5"
+                  >
+                    <Activity className="w-4 h-4 text-orange-600 shrink-0" />
+                    TCX (Strava / Garmin)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportTcx(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50"
+                    aria-label="Share TCX"
+                    title="Share TCX"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportFit(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 flex items-center gap-2.5"
+                  >
+                    <Download className="w-4 h-4 text-indigo-600 shrink-0" />
+                    FIT (Binary Garmin / Wahoo)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportFit(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50"
+                    aria-label="Share FIT"
+                    title="Share FIT"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -2040,6 +2166,7 @@ export function TripSummaryView({
             mediaList={mediaList}
             highlightCoord={highlightCoord}
             heightClassName="h-72 sm:h-80"
+            speedUnit={speedUnit}
           />
         </div>
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-col justify-between">
@@ -2214,14 +2341,25 @@ export function TripSummaryView({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {analyticsTab === 'splits' && splits.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleExportSplitsCsv}
-                  className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
-                >
-                  <Download className="w-3 h-3" />
-                  Splits CSV
-                </button>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportSplitsCsv(false)}
+                    className="min-h-[34px] px-2.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3 h-3" />
+                    Splits CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportSplitsCsv(true)}
+                    className="min-h-[34px] px-2 rounded-lg border border-sky-200 bg-sky-50 text-[11px] font-semibold text-sky-800 hover:bg-sky-100 inline-flex items-center gap-1"
+                    aria-label="Share splits CSV"
+                    title="Share splits CSV"
+                  >
+                    <Share2 className="w-3 h-3" />
+                  </button>
+                </div>
               )}
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs">
                 <button
@@ -3390,14 +3528,24 @@ export function TripSummaryView({
                 )}
 
                 {generatedVideo && generatedVideoUrl && !generatingVideo && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadGeneratedVideo}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
-                  >
-                    <Download className="w-4 h-4 text-emerald-600" />
-                    Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleShareGeneratedVideo()}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-sky-200 bg-sky-50 text-sky-900 text-sm font-semibold hover:bg-sky-100 inline-flex items-center gap-2"
+                    >
+                      <Share2 className="w-4 h-4 text-sky-600" />
+                      Share
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadGeneratedVideo}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
+                    >
+                      <Download className="w-4 h-4 text-emerald-600" />
+                      Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
+                    </button>
+                  </>
                 )}
               </div>
             </>

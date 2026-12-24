@@ -5,13 +5,29 @@ import {
   Pin,
   useMap,
 } from '@vis.gl/react-google-maps';
-import {Camera, Globe, Layers, MapPin, Video, X} from 'lucide-react';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  Camera,
+  Globe,
+  Layers,
+  LocateFixed,
+  MapPin,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  Video,
+  X,
+} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
+import {useOnlineStatus} from '../hooks/usePWAInstall';
+import {haversineMeters} from '../services/gpsFilter';
 import {loadStoredOfflineMapFeatures} from '../services/offlineMapPackService';
 import type {
   GpsPointRecord,
   MediaRecord,
   OfflineGeoFeature,
+  SpeedUnit,
 } from '../types/tracking';
 
 interface OfflineTrailMapProps {
@@ -21,6 +37,7 @@ interface OfflineTrailMapProps {
   heightClassName?: string;
   highlightCoord?: {lat: number; lng: number} | null;
   referenceCoursePoints?: Array<{lat: number; lng: number}>;
+  speedUnit?: SpeedUnit;
 }
 
 type RouteColorMode = 'accent' | 'speed' | 'elevation';
@@ -251,6 +268,7 @@ export function OfflineTrailMap({
   heightClassName = 'h-64 sm:h-80',
   highlightCoord = null,
   referenceCoursePoints,
+  speedUnit = 'mph',
 }: OfflineTrailMapProps) {
   const [mapMode, setMapMode] = useState<'offline' | 'google'>('offline');
   const [routeColorMode, setRouteColorMode] = useState<RouteColorMode>('accent');
@@ -259,10 +277,23 @@ export function OfflineTrailMap({
     record: MediaRecord;
     url: string;
   } | null>(null);
+  const [viewZoom, setViewZoom] = useState(1);
+  const [panX, setPanX] = useState(0);
+  const [panY, setPanY] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [boxSize, setBoxSize] = useState<{w: number; h: number}>({w: 680, h: 380});
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const pointersRef = useRef<Map<number, {x: number; y: number}>>(new Map());
+  const pinchStartRef = useRef<{dist: number; zoom: number} | null>(null);
+  const dragMovedRef = useRef(false);
+  const viewStateRef = useRef({zoom: 1, panX: 0, panY: 0});
+  viewStateRef.current = {zoom: viewZoom, panX, panY};
 
   const apiKey = String(import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? '').trim();
   const hasGoogleKey = Boolean(apiKey);
-  const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  const isOnline = useOnlineStatus();
 
   useEffect(() => {
     void loadStoredOfflineMapFeatures().then(setOfflineFeatures);
@@ -404,10 +435,227 @@ export function OfflineTrailMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mediaList, bounds]);
 
+  const clampZoom = (z: number) => Math.max(1, Math.min(8, z));
+  const clampPan = useCallback((z: number, x: number, y: number) => {
+    const curW = svgW / z;
+    const curH = svgH / z;
+    const maxX = Math.max(0, (svgW - curW) / 2);
+    const maxY = Math.max(0, (svgH - curH) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  const vbW = svgW / viewZoom;
+  const vbH = svgH / viewZoom;
+  const clampedPan = clampPan(viewZoom, panX, panY);
+  const vbX = (svgW - vbW) / 2 + clampedPan.x;
+  const vbY = (svgH - vbH) / 2 + clampedPan.y;
+
+  const isZoomedOrPanned = viewZoom > 1.01 || Math.abs(clampedPan.x) > 0.5 || Math.abs(clampedPan.y) > 0.5;
+
+  const setZoomClamped = useCallback(
+    (nextZoom: number, anchorX?: number, anchorY?: number) => {
+      const prev = viewStateRef.current;
+      const z = clampZoom(nextZoom);
+      if (z <= 1.01) {
+        setViewZoom(1);
+        setPanX(0);
+        setPanY(0);
+        return;
+      }
+      if (anchorX !== undefined && anchorY !== undefined) {
+        const prevW = svgW / prev.zoom;
+        const prevH = svgH / prev.zoom;
+        const prevVbX = (svgW - prevW) / 2 + prev.panX;
+        const prevVbY = (svgH - prevH) / 2 + prev.panY;
+        const nextW = svgW / z;
+        const nextH = svgH / z;
+        const fx = (anchorX - prevVbX) / prevW;
+        const fy = (anchorY - prevVbY) / prevH;
+        const nextVbX = anchorX - fx * nextW;
+        const nextVbY = anchorY - fy * nextH;
+        const rawPanX = nextVbX - (svgW - nextW) / 2;
+        const rawPanY = nextVbY - (svgH - nextH) / 2;
+        const p = clampPan(z, rawPanX, rawPanY);
+        setViewZoom(z);
+        setPanX(p.x);
+        setPanY(p.y);
+      } else {
+        const p = clampPan(z, prev.panX, prev.panY);
+        setViewZoom(z);
+        setPanX(p.x);
+        setPanY(p.y);
+      }
+    },
+    [clampPan]
+  );
+
+  const handleResetView = useCallback(() => {
+    setViewZoom(1);
+    setPanX(0);
+    setPanY(0);
+  }, []);
+
   const canShowGoogle = mapMode === 'google' && hasGoogleKey && isOnline;
 
-  return (
-    <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+  // Measure map viewport to project media pin overlays with pixel accuracy under xMidYMid meet
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setBoxSize({w: rect.width, h: rect.height});
+      }
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isFullscreen, canShowGoogle]);
+
+  // Escape closes fullscreen map (unless lightbox preview is currently open on top)
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !previewItem) {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreen, previewItem]);
+
+  // Non-passive wheel zoom for offline SVG map
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || canShowGoogle) return;
+    const onWheel = (e: WheelEvent) => {
+      // Allow normal page scroll unless zoomed in, holding ctrl/meta, or fullscreen
+      if (viewStateRef.current.zoom <= 1.01 && !e.ctrlKey && !e.metaKey && !isFullscreen) {
+        return;
+      }
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cur = viewStateRef.current;
+      const curW = svgW / cur.zoom;
+      const curH = svgH / cur.zoom;
+      const curVbX = (svgW - curW) / 2 + cur.panX;
+      const curVbY = (svgH - curH) / 2 + cur.panY;
+      const svgAspect = curW / curH;
+      const boxAspect = rect.width / Math.max(1, rect.height);
+      let renderW = rect.width;
+      let renderH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+      if (boxAspect > svgAspect) {
+        renderW = rect.height * svgAspect;
+        offsetX = (rect.width - renderW) / 2;
+      } else {
+        renderH = rect.width / svgAspect;
+        offsetY = (rect.height - renderH) / 2;
+      }
+      const anchorX = curVbX + ((e.clientX - rect.left - offsetX) / Math.max(1, renderW)) * curW;
+      const anchorY = curVbY + ((e.clientY - rect.top - offsetY) / Math.max(1, renderH)) * curH;
+      const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+      setZoomClamped(cur.zoom * factor, anchorX, anchorY);
+    };
+    el.addEventListener('wheel', onWheel, {passive: false});
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [canShowGoogle, isFullscreen, setZoomClamped]);
+
+  // Compute rendered SVG box inside container (matches preserveAspectRatio="xMidYMid meet")
+  const svgRect = useMemo(() => {
+    const svgAspect = vbW / vbH;
+    const boxAspect = boxSize.w / Math.max(1, boxSize.h);
+    if (boxAspect > svgAspect) {
+      const renderW = boxSize.h * svgAspect;
+      return {renderW, renderH: boxSize.h, offsetX: (boxSize.w - renderW) / 2, offsetY: 0};
+    }
+    const renderH = boxSize.w / svgAspect;
+    return {renderW: boxSize.w, renderH, offsetX: 0, offsetY: (boxSize.h - renderH) / 2};
+  }, [boxSize.w, boxSize.h, vbW, vbH]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (canShowGoogle) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    pointersRef.current.set(e.pointerId, {x: e.clientX, y: e.clientY});
+    if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchStartRef.current = {dist: Math.max(1, dist), zoom: viewStateRef.current.zoom};
+      dragMovedRef.current = true;
+    } else if (pointersRef.current.size === 1) {
+      dragMovedRef.current = false;
+      if (viewStateRef.current.zoom > 1.01) {
+        setIsDragging(true);
+      }
+    }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (canShowGoogle) return;
+    const prevPt = pointersRef.current.get(e.pointerId);
+    if (!prevPt) return;
+    pointersRef.current.set(e.pointerId, {x: e.clientX, y: e.clientY});
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const scale = dist / pinchStartRef.current.dist;
+      setZoomClamped(pinchStartRef.current.zoom * scale);
+      return;
+    }
+
+    if (pointersRef.current.size === 1 && viewStateRef.current.zoom > 1.01) {
+      const dxPx = e.clientX - prevPt.x;
+      const dyPx = e.clientY - prevPt.y;
+      if (Math.hypot(dxPx, dyPx) > 1.5) dragMovedRef.current = true;
+      const cur = viewStateRef.current;
+      const curW = svgW / cur.zoom;
+      const curH = svgH / cur.zoom;
+      const dxSvg = -(dxPx / Math.max(1, svgRect.renderW)) * curW;
+      const dySvg = -(dyPx / Math.max(1, svgRect.renderH)) * curH;
+      const next = clampPan(cur.zoom, cur.panX + dxSvg, cur.panY + dySvg);
+      setPanX(next.x);
+      setPanY(next.y);
+    }
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+    if (pointersRef.current.size === 0) {
+      setIsDragging(false);
+    }
+  };
+
+  const mapCard = (
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[9999] flex flex-col bg-white pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]'
+          : 'relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm'
+      }
+    >
       {/* Top Map Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5">
         <div className="flex items-center gap-2 text-xs text-slate-700">
@@ -469,7 +717,31 @@ export function OfflineTrailMap({
       </div>
 
       {/* Map Viewport */}
-      <div className={`relative w-full ${heightClassName}`}>
+      <div
+        ref={viewportRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUpOrCancel}
+        onPointerCancel={handlePointerUpOrCancel}
+        onDoubleClick={() => {
+          if (canShowGoogle) return;
+          if (viewZoom >= 3.5) handleResetView();
+          else setZoomClamped(viewZoom * 2);
+        }}
+        className={`relative w-full overflow-hidden ${
+          isFullscreen ? 'flex-1 min-h-0' : heightClassName
+        } ${
+          !canShowGoogle
+            ? viewZoom > 1.01
+              ? isDragging
+                ? 'cursor-grabbing touch-none'
+                : 'cursor-grab touch-none'
+              : isFullscreen
+                ? 'touch-none'
+                : 'touch-pan-y'
+            : ''
+        }`}
+      >
         {canShowGoogle ? (
           <APIProvider apiKey={apiKey} libraries={['marker']}>
             <GoogleMap
@@ -496,7 +768,7 @@ export function OfflineTrailMap({
           </APIProvider>
         ) : (
           <svg
-            viewBox={`0 0 ${svgW} ${svgH}`}
+            viewBox={`${vbX.toFixed(2)} ${vbY.toFixed(2)} ${vbW.toFixed(2)} ${vbH.toFixed(2)}`}
             className="w-full h-full bg-slate-50 select-none"
             preserveAspectRatio="xMidYMid meet"
           >
@@ -668,45 +940,194 @@ export function OfflineTrailMap({
           </svg>
         )}
 
-        {/* Clickable Media Pins Overlay in Offline Vector Mode */}
+        {/* Clickable Media Pins Overlay in Offline Vector Mode (viewBox-synced) */}
         {!canShowGoogle &&
-          positionedMedia.map((m) => (
-            <button
-              key={m.record.id}
-              type="button"
-              onClick={() => handleOpenMedia(m.record)}
-              style={{
-                left: `${Math.max(4, Math.min(96, (m.x / svgW) * 100))}%`,
-                top: `${Math.max(6, Math.min(92, (m.y / svgH) * 100))}%`,
-              }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white border-2 border-slate-900 text-slate-900 shadow-md flex items-center justify-center hover:scale-110 transition-transform"
-              title={
-                m.record.mediaType === 'video'
-                  ? 'Play captured video clip'
-                  : 'View captured photo'
-              }
-            >
-              {m.record.mediaType === 'video' ? (
-                <Video className="w-3.5 h-3.5 text-rose-600" />
-              ) : (
-                <Camera className="w-3.5 h-3.5 text-sky-600" />
-              )}
-            </button>
-          ))}
+          positionedMedia.map((m) => {
+            const leftPx = svgRect.offsetX + ((m.x - vbX) / vbW) * svgRect.renderW;
+            const topPx = svgRect.offsetY + ((m.y - vbY) / vbH) * svgRect.renderH;
+            if (
+              leftPx < -16 ||
+              leftPx > boxSize.w + 16 ||
+              topPx < -16 ||
+              topPx > boxSize.h + 16
+            ) {
+              return null;
+            }
+            return (
+              <button
+                key={m.record.id}
+                type="button"
+                onClick={() => handleOpenMedia(m.record)}
+                style={{
+                  left: `${leftPx.toFixed(1)}px`,
+                  top: `${topPx.toFixed(1)}px`,
+                }}
+                className="absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white border-2 border-slate-900 text-slate-900 shadow-md flex items-center justify-center hover:scale-110 transition-transform"
+                title={
+                  m.record.mediaType === 'video'
+                    ? 'Play captured video clip'
+                    : 'View captured photo'
+                }
+              >
+                {m.record.mediaType === 'video' ? (
+                  <Video className="w-3.5 h-3.5 text-rose-600" />
+                ) : (
+                  <Camera className="w-3.5 h-3.5 text-sky-600" />
+                )}
+              </button>
+            );
+          })}
 
-        {/* Route Color Legend Chip */}
-        {routeColorMode !== 'accent' && colorMetric.valid && (
-          <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-2 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-slate-700 shadow-sm backdrop-blur-sm">
-            <span>{routeColorMode === 'speed' ? 'SLOW' : 'LOW'}</span>
-            <span
-              className="h-2 w-14 rounded-full"
-              style={{
-                background: 'linear-gradient(90deg, rgb(13,148,136) 0%, rgb(245,158,11) 50%, rgb(225,29,72) 100%)',
-              }}
-            />
-            <span>{routeColorMode === 'speed' ? 'FAST' : 'PEAK'}</span>
-          </div>
-        )}
+        {/* Floating Zoom, Pan Recenter & Fullscreen Controls */}
+        <div className="absolute top-2 right-2 flex flex-col gap-1.5 z-10">
+          <button
+            type="button"
+            onClick={() => setIsFullscreen((v) => !v)}
+            className="w-8 h-8 rounded-lg border border-slate-200 bg-white/95 text-slate-800 shadow-sm hover:bg-slate-50 flex items-center justify-center"
+            aria-label={isFullscreen ? 'Exit fullscreen map' : 'Open fullscreen map'}
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen map'}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {!canShowGoogle && (
+            <>
+              <button
+                type="button"
+                disabled={viewZoom >= 8}
+                onClick={() => setZoomClamped(viewZoom * 1.5)}
+                className="w-8 h-8 rounded-lg border border-slate-200 bg-white/95 text-slate-800 shadow-sm hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center"
+                aria-label="Zoom in map"
+                title="Zoom in"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={viewZoom <= 1.01}
+                onClick={() => setZoomClamped(viewZoom / 1.5)}
+                className="w-8 h-8 rounded-lg border border-slate-200 bg-white/95 text-slate-800 shadow-sm hover:bg-slate-50 disabled:opacity-40 flex items-center justify-center"
+                aria-label="Zoom out map"
+                title="Zoom out"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              {isZoomedOrPanned && (
+                <button
+                  type="button"
+                  onClick={handleResetView}
+                  className="w-8 h-8 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 shadow-sm hover:bg-amber-100 flex items-center justify-center"
+                  aria-label="Recenter map"
+                  title="Reset view"
+                >
+                  <LocateFixed className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Top-Left North Compass Badge, Zoom Readout & Route Color Legend */}
+        <div className="pointer-events-none absolute top-2 left-2 flex flex-wrap items-center gap-1.5 z-10">
+          {!canShowGoogle && (
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white/90 px-2 py-1 text-[10px] font-bold text-slate-700 shadow-sm backdrop-blur-sm">
+              <span className="inline-flex items-center gap-0.5 text-slate-900">
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                  <polygon points="5,1 8.5,9 5,7 1.5,9" fill="#EA580C" />
+                </svg>
+                N
+              </span>
+              {viewZoom > 1.05 && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span className="font-mono tabular-nums text-amber-800">
+                    {viewZoom.toFixed(1)}×
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+          {routeColorMode !== 'accent' && colorMetric.valid && (
+            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-slate-700 shadow-sm backdrop-blur-sm">
+              <span>{routeColorMode === 'speed' ? 'SLOW' : 'LOW'}</span>
+              <span
+                className="h-2 w-14 rounded-full"
+                style={{
+                  background: 'linear-gradient(90deg, rgb(13,148,136) 0%, rgb(245,158,11) 50%, rgb(225,29,72) 100%)',
+                }}
+              />
+              <span>{routeColorMode === 'speed' ? 'FAST' : 'PEAK'}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Dynamic Distance Scale Bar (Offline Vector Mode) */}
+        {!canShowGoogle && (() => {
+          const lngSpanVisible =
+            (vbW / Math.max(1, svgW - pad * 2)) * (bounds.maxLng - bounds.minLng);
+          const midLat = (bounds.minLat + bounds.maxLat) / 2;
+          const visibleMetersX = haversineMeters(
+            midLat,
+            bounds.minLng,
+            midLat,
+            bounds.minLng + lngSpanVisible
+          );
+          const metersPerPx = visibleMetersX / Math.max(1, svgRect.renderW);
+          if (!Number.isFinite(metersPerPx) || metersPerPx <= 0) return null;
+
+          const maxBarPx = 96;
+          let barPx = 0;
+          let label = '';
+          if (speedUnit === 'mph') {
+            const ftPerPx = metersPerPx * 3.28084;
+            const stepsFt = [
+              50, 100, 200, 500, 1000, 1320, 2640, 5280, 10560, 26400, 52800,
+              105600, 264000, 528000,
+            ];
+            let chosen = stepsFt[0];
+            for (const s of stepsFt) {
+              if (s / ftPerPx <= maxBarPx) chosen = s;
+            }
+            barPx = Math.max(24, Math.min(maxBarPx, Math.round(chosen / ftPerPx)));
+            if (chosen >= 5280) {
+              const mi = chosen / 5280;
+              label = `${Number.isInteger(mi) ? mi : mi.toFixed(1)} mi`;
+            } else if (chosen === 2640) {
+              label = '0.5 mi';
+            } else if (chosen === 1320) {
+              label = '0.25 mi';
+            } else {
+              label = `${chosen} ft`;
+            }
+          } else {
+            const stepsM = [
+              10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000,
+              100000,
+            ];
+            let chosen = stepsM[0];
+            for (const s of stepsM) {
+              if (s / metersPerPx <= maxBarPx) chosen = s;
+            }
+            barPx = Math.max(24, Math.min(maxBarPx, Math.round(chosen / metersPerPx)));
+            label = chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`;
+          }
+
+          return (
+            <div className="pointer-events-none absolute bottom-10 left-2 z-10 inline-flex flex-col items-start gap-0.5 rounded-md bg-white/85 px-2 py-1 backdrop-blur-sm border border-slate-200/80 shadow-sm">
+              <span className="text-[10px] font-mono font-bold text-slate-700 leading-none">
+                {label}
+              </span>
+              <span
+                style={{width: `${barPx}px`}}
+                className="block h-1.5 border-x-2 border-b-2 border-slate-800 rounded-b-[1px]"
+              />
+            </div>
+          );
+        })()}
 
         {/* Coordinate Footer Strip */}
         <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex items-center justify-between text-[11px] font-mono text-slate-700 bg-white/90 border border-slate-200 backdrop-blur-sm px-2.5 py-1 rounded-lg shadow-sm">
@@ -727,7 +1148,7 @@ export function OfflineTrailMap({
       {/* Media Lightbox Preview */}
       {previewItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
@@ -772,4 +1193,8 @@ export function OfflineTrailMap({
       )}
     </div>
   );
+
+  return isFullscreen && typeof document !== 'undefined'
+    ? createPortal(mapCard, document.body)
+    : mapCard;
 }

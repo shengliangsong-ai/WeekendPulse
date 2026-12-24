@@ -423,6 +423,7 @@ export function TripShowcaseView({
             mediaList={mediaList}
             highlightCoord={highlightCoord}
             heightClassName="h-80 lg:h-full lg:min-h-[340px]"
+            speedUnit={speedUnit}
           />
         </div>
         <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 flex flex-col justify-between">

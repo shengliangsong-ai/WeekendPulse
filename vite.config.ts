@@ -54,6 +54,36 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
+          shortcuts: [
+            {
+              name: 'Start Tracking',
+              short_name: 'Track',
+              description: 'Open GPS activity recorder',
+              url: '/?tab=track',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Trips & Sync',
+              short_name: 'Trips',
+              description: 'Browse recorded trips and backups',
+              url: '/?tab=trips',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Live Room',
+              short_name: 'Live',
+              description: 'Join group walkie-talkie and location room',
+              url: '/?tab=live',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
+              name: 'Captured Media',
+              short_name: 'Media',
+              description: 'View trip photos and video clips',
+              url: '/?tab=media',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+          ],
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
