@@ -215,6 +215,7 @@ export function TrainingInsightsPanel({
   const [matchingSegments, setMatchingSegments] = useState(false);
   const [allTimeEfforts, setAllTimeEfforts] = useState<AllTimeBestEffortEntry[]>([]);
   const [loadingBestEfforts, setLoadingBestEfforts] = useState(false);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const rollups = useMemo(() => computePeriodRollups(sessions), [sessions]);
   const extStats = useMemo(() => computeExtendedTrainingStats(sessions), [sessions]);
@@ -1090,14 +1091,36 @@ export function TrainingInsightsPanel({
                                 ? ` / ${formatDistance(g.maxDistanceM, speedUnit)} ${distUnit}`
                                 : ''}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteGear(g.id)}
-                              aria-label={`Delete ${g.name}`}
-                              className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {confirmDeleteKey === `gear:${g.id}` ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDeleteKey(null);
+                                    handleDeleteGear(g.id);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-rose-600 text-[10px] font-semibold text-white hover:bg-rose-700"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteKey(null)}
+                                  className="px-1 py-0.5 rounded text-[10px] font-semibold text-slate-600 hover:bg-slate-200"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKey(`gear:${g.id}`)}
+                                aria-label={`Delete ${g.name}`}
+                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                         {pct != null && (
@@ -1198,14 +1221,38 @@ export function TrainingInsightsPanel({
                                           <RotateCcw className="w-2.5 h-2.5" />
                                           Reset
                                         </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleDeleteGearComponent(g.id, comp.id)}
-                                          aria-label={`Remove ${comp.name}`}
-                                          className="p-0.5 rounded text-slate-400 hover:text-rose-600"
-                                        >
-                                          <Trash2 className="w-3 h-3" />
-                                        </button>
+                                        {confirmDeleteKey === `comp:${g.id}:${comp.id}` ? (
+                                          <div className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setConfirmDeleteKey(null);
+                                                handleDeleteGearComponent(g.id, comp.id);
+                                              }}
+                                              className="px-1.5 py-0.5 rounded bg-rose-600 text-[10px] font-semibold text-white hover:bg-rose-700"
+                                            >
+                                              Delete
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmDeleteKey(null)}
+                                              className="px-1 py-0.5 rounded text-[10px] font-semibold text-slate-600 hover:bg-slate-200"
+                                            >
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setConfirmDeleteKey(`comp:${g.id}:${comp.id}`)
+                                            }
+                                            aria-label={`Remove ${comp.name}`}
+                                            className="p-0.5 rounded text-slate-400 hover:text-rose-600"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        )}
                                       </div>
                                     </div>
                                     {cPct != null && (
@@ -1272,14 +1319,36 @@ export function TrainingInsightsPanel({
                               {efforts.length === 1 ? 'effort' : 'efforts'}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSegment(seg.id)}
-                            aria-label={`Delete segment ${seg.name}`}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteKey === `seg:${seg.id}` ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteKey(null);
+                                  handleDeleteSegment(seg.id);
+                                }}
+                                className="px-2 py-1 rounded bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKey(null)}
+                                className="px-1.5 py-1 rounded text-[11px] font-semibold text-slate-600 hover:bg-slate-200"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteKey(`seg:${seg.id}`)}
+                              aria-label={`Delete segment ${seg.name}`}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
 
                         {efforts.length > 0 && (

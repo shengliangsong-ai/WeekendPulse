@@ -204,6 +204,7 @@ export function TrackScreen({
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
   const [confirmDeleteMediaId, setConfirmDeleteMediaId] = useState<string | null>(null);
+  const [confirmStripDeleteId, setConfirmStripDeleteId] = useState<string | null>(null);
   const [lastSavedMediaId, setLastSavedMediaId] = useState<string | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const fileFallbackRef = useRef<HTMLInputElement | null>(null);
@@ -2587,14 +2588,36 @@ export function TrackScreen({
                         })}{' '}
                         · {sizeText}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteCapturedMedia(item.id)}
-                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
-                        aria-label="Delete captured media"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {confirmStripDeleteId === item.id ? (
+                        <div className="inline-flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmStripDeleteId(null);
+                              void handleDeleteCapturedMedia(item.id);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 text-[10px] font-semibold text-white hover:bg-rose-700"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmStripDeleteId(null)}
+                            className="px-1 py-0.5 rounded text-[10px] font-semibold text-slate-600 hover:bg-slate-200"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmStripDeleteId(item.id)}
+                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                          aria-label="Delete captured media"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

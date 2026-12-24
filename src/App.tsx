@@ -429,8 +429,14 @@ export default function App() {
             </button>
           </div>
         )}
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:rounded-lg focus:bg-slate-900 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white focus:shadow-lg print:hidden"
+        >
+          Skip to main content
+        </a>
         {/* Compact Top Header */}
-        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
+        <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur print:hidden">
           <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-slate-900 text-amber-400 flex items-center justify-center">
@@ -461,6 +467,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => {
                       if (item.id !== 'trips') setSelectedTripId(null);
                       setActiveTab(item.id);
@@ -496,6 +503,7 @@ export default function App() {
               )}
               <button
                 type="button"
+                aria-current={activeTab === 'safety' ? 'page' : undefined}
                 onClick={() => {
                   setSelectedTripId(null);
                   setActiveTab('safety');
@@ -680,7 +688,7 @@ export default function App() {
         </header>
 
         {/* Main Screen Container */}
-        <main className="max-w-5xl mx-auto px-4 py-5">
+        <main id="main-content" tabIndex={-1} className="max-w-5xl mx-auto px-4 py-5 focus:outline-none">
           <ErrorBoundary
             scopeLabel={activeTab}
             resetKey={activeTab}
@@ -762,7 +770,7 @@ export default function App() {
           </ErrorBoundary>
         </main>
 
-        <footer className="max-w-5xl mx-auto px-4 pt-2 pb-6 text-center text-xs text-slate-500 flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+        <footer className="max-w-5xl mx-auto px-4 pt-2 pb-6 text-center text-xs text-slate-500 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 print:hidden">
           <span className="font-mono">Weekend Pulse v{APP_VERSION}</span>
           <span className="text-slate-300">·</span>
           <a
@@ -779,7 +787,7 @@ export default function App() {
         {/* Mobile Bottom Tab Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur grid grid-cols-5 pb-[env(safe-area-inset-bottom)]"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur grid grid-cols-5 pb-[env(safe-area-inset-bottom)] print:hidden"
         >
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -788,6 +796,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => {
                   if (item.id !== 'trips') setSelectedTripId(null);
                   setActiveTab(item.id);

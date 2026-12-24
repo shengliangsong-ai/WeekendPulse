@@ -202,6 +202,8 @@ export function TripSummaryView({
   const [elevBusy, setElevBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [storyCardBusy, setStoryCardBusy] = useState(false);
+  const [confirmDeleteMediaId, setConfirmDeleteMediaId] = useState<string | null>(null);
+  const [confirmDeleteVideo, setConfirmDeleteVideo] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -3239,14 +3241,36 @@ export function TripSummaryView({
                         <span>Include in video</span>
                       </label>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteMedia(m.id)}
-                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"
-                      aria-label="Remove media"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {confirmDeleteMediaId === m.id ? (
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteMediaId(null);
+                            void handleDeleteMedia(m.id);
+                          }}
+                          className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteMediaId(null)}
+                          className="px-1.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteMediaId(m.id)}
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"
+                        aria-label="Remove media"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -3651,16 +3675,37 @@ export function TripSummaryView({
                   ? ' (MP4 MediaRecorder unavailable in this browser; WebM fallback produced automatically.)'
                   : ''}
               </p>
-              {videoSavedLocally && (
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteSavedVideo()}
-                  className="text-[11px] font-semibold text-rose-700 hover:underline inline-flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  Remove saved video
-                </button>
-              )}
+              {videoSavedLocally &&
+                (confirmDeleteVideo ? (
+                  <div className="inline-flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteVideo(false);
+                        void handleDeleteSavedVideo();
+                      }}
+                      className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
+                    >
+                      Confirm Remove Video
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteVideo(false)}
+                      className="text-[11px] font-semibold text-slate-600 hover:underline"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteVideo(true)}
+                    className="text-[11px] font-semibold text-rose-700 hover:underline inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Remove saved video
+                  </button>
+                ))}
             </div>
           </div>
         )}

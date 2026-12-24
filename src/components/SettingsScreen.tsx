@@ -84,6 +84,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [confirmResetPrefs, setConfirmResetPrefs] = useState(false);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [hrDevice, setHrDevice] = useState<string | null>(
     trackingSessionController.getSnapshot().hrDeviceName
   );
@@ -855,14 +856,36 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
                     {a.format} · {(a.sizeBytes / 1024).toFixed(1)} KB · {a.license}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteMapAsset(a.id)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                  aria-label="Delete map pack"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {confirmDeleteKey === `map:${a.id}` ? (
+                  <div className="inline-flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteKey(null);
+                        void handleDeleteMapAsset(a.id);
+                      }}
+                      className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
+                    >
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteKey(null)}
+                      className="px-1.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteKey(`map:${a.id}`)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                    aria-label="Delete map pack"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -965,14 +988,36 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
                     </div>
                   </div>
                 </label>
-                <button
-                  type="button"
-                  onClick={() => handleDeletePrivacyZone(z.id)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                  aria-label={`Delete privacy zone ${z.label}`}
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {confirmDeleteKey === `pz:${z.id}` ? (
+                  <div className="inline-flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteKey(null);
+                        handleDeletePrivacyZone(z.id);
+                      }}
+                      className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
+                    >
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteKey(null)}
+                      className="px-1.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteKey(`pz:${z.id}`)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                    aria-label={`Delete privacy zone ${z.label}`}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             ))}
           </div>
