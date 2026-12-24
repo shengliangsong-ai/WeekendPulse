@@ -13,6 +13,7 @@ import {
   Navigation,
   Plus,
   RefreshCw,
+  Share2,
   Shield,
   Smartphone,
   Trash2,
@@ -28,7 +29,7 @@ import {
   runElevationDiagnostic,
   type ElevationDiagnosticReport,
 } from '../services/elevationService';
-import {idbCache} from '../services/indexedDb';
+import {DEFAULT_USER_PREFERENCES, idbCache} from '../services/indexedDb';
 import {
   downloadBuiltInOfflineMapPack,
   importCustomGeoJsonMapAsset,
@@ -42,7 +43,7 @@ import {
 } from '../services/pwaUpdate';
 import {getNativeCapabilities} from '../services/nativeBridge';
 import {trackingSessionController} from '../services/sessionManager';
-import {triggerBlobDownload} from '../services/shareHelper';
+import {shareFileBlob, triggerBlobDownload} from '../services/shareHelper';
 import {
   loadPrivacyZones,
   savePrivacyZones,
@@ -82,6 +83,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [persistingBusy, setPersistingBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmResetPrefs, setConfirmResetPrefs] = useState(false);
   const [hrDevice, setHrDevice] = useState<string | null>(
     trackingSessionController.getSnapshot().hrDeviceName
   );
@@ -171,7 +173,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     }
   };
 
-  const handleExportSettingsJson = () => {
+  const handleExportSettingsJson = async (preferShare = false) => {
     const readJsonKey = (key: string): unknown => {
       try {
         const raw = localStorage.getItem(key);
@@ -190,10 +192,22 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       segments: readJsonKey('weekend_pulse_segments_v1'),
     };
     const stamp = new Date().toISOString().slice(0, 10);
+    const fileName = `weekend-pulse-settings-${stamp}.json`;
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json',
     });
-    triggerBlobDownload(blob, `weekend-pulse-settings-${stamp}.json`);
+    if (preferShare) {
+      const outcome = await shareFileBlob(blob, fileName, 'Weekend Pulse Settings');
+      if (outcome === 'cancelled') return;
+      setNotice(
+        outcome === 'shared'
+          ? 'Shared settings & configuration backup (JSON).'
+          : 'Exported settings & configuration backup (JSON).'
+      );
+      window.setTimeout(() => setNotice(null), 3500);
+      return;
+    }
+    triggerBlobDownload(blob, fileName);
     setNotice('Exported settings & configuration backup (JSON).');
     window.setTimeout(() => setNotice(null), 3500);
   };
@@ -265,6 +279,22 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       }
       window.setTimeout(() => setNotice(null), 4500);
     }
+  };
+
+  const handleResetPreferences = async () => {
+    const nextPrefs: UserPreferences = {...DEFAULT_USER_PREFERENCES};
+    await idbCache.savePreferences(nextPrefs);
+    trackingSessionController.updatePreferences({
+      allowOnlineGoogleElevation: nextPrefs.enableOptionalGoogleElevation,
+      allowOnlineReverseGeocode: nextPrefs.enableOptionalReverseGeocode,
+      keepScreenAwake: nextPrefs.keepScreenAwake,
+      autoPause: nextPrefs.autoPause,
+      maxDurationHours: nextPrefs.maxDurationHours ?? 3,
+    });
+    onUpdatePrefs(nextPrefs);
+    setConfirmResetPrefs(false);
+    setNotice('Preferences restored to defaults. Your saved trips and media are untouched.');
+    window.setTimeout(() => setNotice(null), 4000);
   };
 
   const updatePrefField = async <K extends keyof UserPreferences>(
@@ -387,19 +417,31 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     }
   };
 
-  const handleExportAllBackup = async () => {
+  const handleExportAllBackup = async (preferShare = false) => {
     const all = await idbCache.getAllTrackingSessions();
     if (all.length === 0) {
       setNotice('No trips saved yet to back up.');
       return;
     }
     const res = await exportSessionsToZipArchive(all.map((s) => s.id));
-    const url = URL.createObjectURL(res.blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = res.fileName;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (preferShare) {
+      const outcome = await shareFileBlob(
+        res.blob,
+        res.fileName,
+        'Weekend Pulse Backup ZIP'
+      );
+      if (outcome === 'cancelled') return;
+      setNotice(
+        outcome === 'shared'
+          ? `Shared backup ZIP (${res.totalFiles} files).`
+          : `Exported backup ZIP (${res.totalFiles} files).`
+      );
+      window.setTimeout(() => setNotice(null), 3500);
+      return;
+    }
+    triggerBlobDownload(res.blob, res.fileName);
+    setNotice(`Exported backup ZIP (${res.totalFiles} files).`);
+    window.setTimeout(() => setNotice(null), 3500);
   };
 
   const handleClearAllData = async () => {
@@ -516,7 +558,11 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   return (
     <div className="space-y-5">
       {notice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950"
+        >
           {notice}
         </div>
       )}
@@ -1089,7 +1135,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <button
             type="button"
-            onClick={() => void handleExportAllBackup()}
+            onClick={() => void handleExportAllBackup(false)}
             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
             <Database className="w-3.5 h-3.5" />
@@ -1098,11 +1144,29 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
 
           <button
             type="button"
-            onClick={handleExportSettingsJson}
+            onClick={() => void handleExportAllBackup(true)}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-900 hover:bg-sky-100 inline-flex items-center gap-1.5"
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            Share Backup ZIP
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportSettingsJson(false)}
             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5" />
             Export Settings
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportSettingsJson(true)}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-900 hover:bg-sky-100 inline-flex items-center gap-1.5"
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            Share Settings
           </button>
 
           <button
@@ -1124,6 +1188,34 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
               if (file) void handleImportSettingsJson(file);
             }}
           />
+
+          {confirmResetPrefs ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleResetPreferences()}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700"
+              >
+                Confirm Reset Preferences
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmResetPrefs(false)}
+                className="min-h-[40px] px-3 text-xs text-slate-600"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmResetPrefs(true)}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 text-xs font-semibold text-amber-900 hover:bg-amber-100 inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reset Preferences
+            </button>
+          )}
 
           {confirmClearAll ? (
             <div className="flex items-center gap-2">

@@ -555,6 +555,23 @@ export function OfflineTrailMap({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !previewItem) {
         setIsFullscreen(false);
+        return;
+      }
+      if (previewItem || canShowGoogle) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setZoomClamped(viewStateRef.current.zoom * 1.35);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        setZoomClamped(viewStateRef.current.zoom / 1.35);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        handleResetView();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -562,7 +579,7 @@ export function OfflineTrailMap({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isFullscreen, previewItem]);
+  }, [isFullscreen, previewItem, canShowGoogle, setZoomClamped, handleResetView]);
 
   // Non-passive wheel zoom for offline SVG map
   useEffect(() => {

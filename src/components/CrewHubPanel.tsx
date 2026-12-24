@@ -5,12 +5,14 @@ import {
   FileUp,
   Plus,
   RefreshCw,
+  Share2,
   Trash2,
   Users,
 } from 'lucide-react';
 import {useMemo, useRef, useState} from 'react';
 import {distanceUnitLabel, formatDistance, haversineMeters} from '../services/gpsFilter';
 import {resolveApiUrl} from '../services/nativeBridge';
+import {shareFileBlob} from '../services/shareHelper';
 import {downloadTextFile, saveActiveCourse} from '../services/stravaAnalytics';
 import type {
   ActiveCourse,
@@ -218,12 +220,17 @@ export function CrewHubPanel({sessions, speedUnit, onFollowCourse}: CrewHubPanel
     }
   };
 
-  const handleExportCrewJson = () => {
+  const handleExportCrewJson = async (preferShare = false) => {
     const payload = JSON.stringify(
       crew.map(({id, name, url, addedAt}) => ({id, name, url, addedAt})),
       null,
       2
     );
+    if (preferShare) {
+      const blob = new Blob([payload], {type: 'application/json'});
+      await shareFileBlob(blob, 'team-links.json', 'Weekend Pulse Crew Links');
+      return;
+    }
     downloadTextFile('team-links.json', payload, 'application/json');
   };
 
@@ -275,11 +282,20 @@ export function CrewHubPanel({sessions, speedUnit, onFollowCourse}: CrewHubPanel
           <button
             type="button"
             disabled={crew.length === 0}
-            onClick={handleExportCrewJson}
+            onClick={() => void handleExportCrewJson(false)}
             className="min-h-[30px] px-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-45 inline-flex items-center gap-1"
           >
             <Download className="w-3 h-3" />
             Export Links
+          </button>
+          <button
+            type="button"
+            disabled={crew.length === 0}
+            onClick={() => void handleExportCrewJson(true)}
+            className="min-h-[30px] px-2.5 rounded-lg border border-sky-200 bg-sky-50 text-sky-900 font-semibold hover:bg-sky-100 disabled:opacity-45 inline-flex items-center gap-1"
+          >
+            <Share2 className="w-3 h-3" />
+            Share
           </button>
           <button
             type="button"

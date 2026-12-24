@@ -1,8 +1,23 @@
-import {Compass, Download, LocateFixed, RotateCcw, Trash2, ZoomIn, ZoomOut} from 'lucide-react';
+import {
+  Compass,
+  Download,
+  LocateFixed,
+  RotateCcw,
+  Share2,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {distanceUnitLabel, formatDistance, haversineMeters} from '../services/gpsFilter';
+import {
+  distanceUnitLabel,
+  formatDistance,
+  haversineMeters,
+  speedUnitLabel,
+} from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
 import {loadStoredOfflineMapFeatures} from '../services/offlineMapPackService';
+import {shareFileBlob} from '../services/shareHelper';
 import {
   buildCourseFromWaypoints,
   buildTurnCueCourseGpxXml,
@@ -42,6 +57,7 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
   const [backdropRoutes, setBackdropRoutes] = useState<Array<Array<[number, number]>>>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [locating, setLocating] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   useEffect(() => {
@@ -151,7 +167,7 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
     );
   };
 
-  const handleExportTurnCueGpx = () => {
+  const handleExportTurnCueGpx = async (preferShare = false) => {
     if (waypoints.length < 2) return;
     const fakeStart = Date.now();
     const speedMps = Math.max(0.8, paceKmh / 3.6);
@@ -202,7 +218,23 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
     };
     const {xml, cueCount} = buildTurnCueCourseGpxXml(fakeSession, pts, false);
     const slug = (routeName.trim() || 'planned-route').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    downloadTextFile(`${slug}-course.gpx`, xml, 'application/gpx+xml');
+    const fileName = `${slug}-course.gpx`;
+    if (preferShare) {
+      const blob = new Blob([xml], {type: 'application/gpx+xml'});
+      const outcome = await shareFileBlob(
+        blob,
+        fileName,
+        routeName.trim() || 'Planned Route'
+      );
+      if (outcome === 'cancelled') return;
+      setNotice(
+        outcome === 'shared'
+          ? `Shared Turn-Cue GPX with ${cueCount} turn cue(s).`
+          : `Downloaded Turn-Cue GPX with ${cueCount} turn cue(s).`
+      );
+      return;
+    }
+    downloadTextFile(fileName, xml, 'application/gpx+xml');
     setNotice(`Downloaded Turn-Cue GPX with ${cueCount} turn cue(s).`);
   };
 
@@ -352,8 +384,11 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
         </svg>
 
         <div className="absolute bottom-2 left-2 rounded-md bg-slate-900/80 px-2 py-1 text-[10px] font-mono text-slate-300 pointer-events-none">
-          {waypoints.length} pts · width ≈ {approxWidthKm.toFixed(1)} km · {center.lat.toFixed(4)},{' '}
-          {center.lng.toFixed(4)}
+          {waypoints.length} pts · width ≈{' '}
+          {speedUnit === 'mph'
+            ? `${(approxWidthKm * 0.621371).toFixed(1)} mi`
+            : `${approxWidthKm.toFixed(1)} km`}{' '}
+          · {center.lat.toFixed(4)}, {center.lng.toFixed(4)}
         </div>
       </div>
 
@@ -370,13 +405,25 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
           <span>Target</span>
           <input
             type="number"
-            min={3}
-            max={50}
-            value={paceKmh}
-            onChange={(e) => setPaceKmh(Math.max(3, Math.min(50, Number(e.target.value) || 20)))}
+            min={speedUnit === 'mph' ? 2 : 3}
+            max={speedUnit === 'mph' ? 31 : 50}
+            value={
+              speedUnit === 'mph'
+                ? Math.round(paceKmh * 0.621371)
+                : paceKmh
+            }
+            onChange={(e) => {
+              const raw = Number(e.target.value);
+              if (speedUnit === 'mph') {
+                const clampedMph = Math.max(2, Math.min(31, Number.isFinite(raw) ? raw : 12));
+                setPaceKmh(Math.max(3, Math.min(50, Math.round(clampedMph / 0.621371))));
+              } else {
+                setPaceKmh(Math.max(3, Math.min(50, Number.isFinite(raw) && raw > 0 ? raw : 20)));
+              }
+            }}
             className="w-16 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2 font-mono text-slate-900"
           />
-          <span>km/h</span>
+          <span>{speedUnitLabel(speedUnit)}</span>
         </label>
         <div className="font-mono font-bold text-slate-900 px-2">
           {formatDistance(totalDistanceM, speedUnit)} {distUnit}
@@ -409,11 +456,20 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
         <button
           type="button"
           disabled={waypoints.length < 2}
-          onClick={handleExportTurnCueGpx}
+          onClick={() => void handleExportTurnCueGpx(false)}
           className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-slate-800 font-semibold hover:bg-slate-50 disabled:opacity-45 inline-flex items-center gap-1.5"
         >
           <Download className="w-3.5 h-3.5 text-emerald-600" />
           Turn-Cue GPX
+        </button>
+        <button
+          type="button"
+          disabled={waypoints.length < 2}
+          onClick={() => void handleExportTurnCueGpx(true)}
+          className="min-h-[36px] px-3 rounded-lg border border-sky-200 bg-sky-50 text-sky-900 font-semibold hover:bg-sky-100 disabled:opacity-45 inline-flex items-center gap-1.5"
+        >
+          <Share2 className="w-3.5 h-3.5" />
+          Share GPX
         </button>
         <button
           type="button"
@@ -424,19 +480,46 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
           <RotateCcw className="w-3.5 h-3.5" />
           Undo
         </button>
-        <button
-          type="button"
-          disabled={waypoints.length === 0}
-          onClick={() => setWaypoints([])}
-          className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-rose-700 font-semibold hover:bg-rose-50 disabled:opacity-45 inline-flex items-center gap-1"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-          Clear
-        </button>
+        {confirmClear && waypoints.length > 0 ? (
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setWaypoints([]);
+                setConfirmClear(false);
+                setNotice('Cleared sketched route.');
+              }}
+              className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700"
+            >
+              Confirm Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmClear(false)}
+              className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={waypoints.length === 0}
+            onClick={() => setConfirmClear(true)}
+            className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-rose-700 font-semibold hover:bg-rose-50 disabled:opacity-45 inline-flex items-center gap-1"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Clear
+          </button>
+        )}
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-950 font-medium">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-950 font-medium"
+        >
           {notice}
         </div>
       )}

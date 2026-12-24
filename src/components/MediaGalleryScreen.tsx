@@ -307,6 +307,33 @@ export function MediaGalleryScreen() {
     scheduleSoftDelete(targets);
   };
 
+  const handleBatchMoveToTrip = async (targetTripId: string) => {
+    if (!targetTripId) return;
+    const targets = media.filter(
+      (m) => selectedIds.has(m.id) && m.trackingId !== targetTripId
+    );
+    if (targets.length === 0) {
+      setImportNotice({kind: 'ok', text: 'Selected items are already in that trip.'});
+      window.setTimeout(() => setImportNotice(null), 2500);
+      return;
+    }
+    const targetIds = new Set(targets.map((m) => m.id));
+    await Promise.all(
+      targets.map((m) => idbCache.saveMediaRecord({...m, trackingId: targetTripId}))
+    );
+    setMedia((prev) =>
+      prev.map((m) => (targetIds.has(m.id) ? {...m, trackingId: targetTripId} : m))
+    );
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    const targetTitle = sessionMap.get(targetTripId) || 'selected trip';
+    setImportNotice({
+      kind: 'ok',
+      text: `Moved ${targets.length} item${targets.length === 1 ? '' : 's'} to "${targetTitle}".`,
+    });
+    window.setTimeout(() => setImportNotice(null), 3500);
+  };
+
   const handleSaveCaption = async () => {
     if (!activePreview) return;
     const updated: MediaRecord = {
@@ -527,7 +554,26 @@ export function MediaGalleryScreen() {
                 {selectedIds.size === filtered.length ? 'Clear All' : 'Select All'}
               </button>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sessions.length > 1 && (
+                <select
+                  aria-label="Move selected media to trip"
+                  value=""
+                  disabled={selectedIds.size === 0}
+                  onChange={(e) => {
+                    const target = e.target.value;
+                    if (target) void handleBatchMoveToTrip(target);
+                  }}
+                  className="max-w-[160px] min-h-[32px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 focus:border-emerald-500 focus:outline-none"
+                >
+                  <option value="">Move to trip…</option>
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 disabled={selectedIds.size === 0 || sharingBusy}
@@ -584,6 +630,8 @@ export function MediaGalleryScreen() {
 
         {importNotice && (
           <p
+            role={importNotice.kind === 'err' ? 'alert' : 'status'}
+            aria-live={importNotice.kind === 'err' ? 'assertive' : 'polite'}
             className={`mt-3 rounded-lg border px-3 py-2 text-xs font-medium ${
               importNotice.kind === 'ok'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-900'

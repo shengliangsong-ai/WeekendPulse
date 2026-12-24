@@ -49,7 +49,7 @@ import {
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
 import {importExternalMediaFiles} from '../services/mediaCaptureService';
-import {shareFileBlob} from '../services/shareHelper';
+import {shareFileBlob, triggerBlobDownload} from '../services/shareHelper';
 import {
   buildTrackingGpxXml,
   downloadGpxForSession,
@@ -96,7 +96,10 @@ import {
   saveActiveCourse,
   saveLocalSegments,
 } from '../services/stravaAnalytics';
-import {downloadTripStoryCardPng} from '../services/storyCardExport';
+import {
+  downloadTripStoryCardPng,
+  exportTripStoryCardPng,
+} from '../services/storyCardExport';
 import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
@@ -952,15 +955,21 @@ export function TripSummaryView({
     window.setTimeout(() => setStatusNotice(null), 3500);
   };
 
-  const handleExportZip = async () => {
+  const handleExportZip = async (preferShare = false) => {
     if (!session) return;
     const res = await exportSessionsToZipArchive([session.id]);
-    const url = URL.createObjectURL(res.blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = res.fileName;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (preferShare) {
+      const outcome = await shareFileBlob(res.blob, res.fileName, session.title);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared'
+          ? `Shared portable ZIP (${res.totalFiles} files).`
+          : `Downloaded portable ZIP (${res.totalFiles} files with SHA-256 manifest).`
+      );
+      window.setTimeout(() => setStatusNotice(null), 3500);
+      return;
+    }
+    triggerBlobDownload(res.blob, res.fileName);
     setStatusNotice(`Exported portable ZIP (${res.totalFiles} files with SHA-256 manifest).`);
     window.setTimeout(() => setStatusNotice(null), 3500);
   };
@@ -979,16 +988,20 @@ export function TripSummaryView({
     }
   };
 
-  const handleExportJson = () => {
+  const handleExportJson = async (preferShare = false) => {
     if (!session) return;
     const payload = JSON.stringify({session, points}, null, 2);
     const blob = new Blob([payload], {type: 'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${session.id}.json`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (preferShare) {
+      const outcome = await shareFileBlob(blob, `${session.id}.json`, session.title);
+      if (outcome === 'cancelled') return;
+      setStatusNotice(
+        outcome === 'shared' ? 'Shared JSON raw data.' : 'Downloaded JSON raw data.'
+      );
+      window.setTimeout(() => setStatusNotice(null), 3500);
+      return;
+    }
+    triggerBlobDownload(blob, `${session.id}.json`);
   };
 
   const handleExportGpxWithPrivacy = async (preferShare = false) => {
@@ -1083,14 +1096,30 @@ export function TripSummaryView({
     window.setTimeout(() => setStatusNotice(null), 4000);
   };
 
-  const handleExportStoryCard = async () => {
+  const handleExportStoryCard = async (preferShare = false) => {
     if (!session || storyCardBusy) return;
     setStoryCardBusy(true);
     try {
-      const outcome = await downloadTripStoryCardPng(session, points, speedUnit, {
+      const extraMetrics = {
         avgPowerWatts: realPowerMetrics?.avgWatts ?? session.avgPowerWatts ?? null,
         avgCadenceRpm: realPowerMetrics?.avgCadenceRpm ?? session.avgCadenceRpm ?? null,
-      });
+      };
+      if (preferShare) {
+        const blob = await exportTripStoryCardPng(session, points, speedUnit, extraMetrics);
+        const safeName = (session.title || 'weekend_pulse')
+          .replace(/[^a-z0-9_-]+/gi, '_')
+          .toLowerCase();
+        const outcome = await shareFileBlob(blob, `${safeName}_card.png`, session.title);
+        if (outcome === 'cancelled') return;
+        setStatusNotice(
+          outcome === 'shared'
+            ? 'Trip Story Card shared!'
+            : 'Saved 1080×1350 Trip Story Card PNG to your device.'
+        );
+        window.setTimeout(() => setStatusNotice(null), 4000);
+        return;
+      }
+      const outcome = await downloadTripStoryCardPng(session, points, speedUnit, extraMetrics);
       setStatusNotice(
         outcome === 'shared'
           ? 'Trip Story Card shared!'
@@ -1457,29 +1486,58 @@ export function TripSummaryView({
 
             {exportMenuOpen && (
               <div className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-30 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    void handleExportZip();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-                >
-                  <PackageCheck className="w-4 h-4 text-amber-600 shrink-0" />
-                  Export ZIP Archive
-                </button>
-                <button
-                  type="button"
-                  disabled={storyCardBusy}
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    void handleExportStoryCard();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 flex items-center gap-2.5"
-                >
-                  <LayoutTemplate className="w-4 h-4 text-amber-500 shrink-0" />
-                  {storyCardBusy ? 'Rendering Story Card...' : 'Story Card (PNG Poster)'}
-                </button>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportZip(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 flex items-center gap-2.5"
+                  >
+                    <PackageCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                    Export ZIP Archive
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportZip(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50"
+                    aria-label="Share ZIP Archive"
+                    title="Share ZIP Archive"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    disabled={storyCardBusy}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportStoryCard(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 disabled:opacity-50 flex items-center gap-2.5"
+                  >
+                    <LayoutTemplate className="w-4 h-4 text-amber-500 shrink-0" />
+                    {storyCardBusy ? 'Rendering Story Card...' : 'Story Card (PNG Poster)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={storyCardBusy}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportStoryCard(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50 disabled:opacity-50"
+                    aria-label="Share Story Card"
+                    title="Share Story Card"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -1567,17 +1625,31 @@ export function TripSummaryView({
                     <Share2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExportMenuOpen(false);
-                    handleExportJson();
-                  }}
-                  className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2.5"
-                >
-                  <FileJson className="w-4 h-4 text-sky-600 shrink-0" />
-                  JSON Raw Data
-                </button>
+                <div className="flex items-center hover:bg-slate-50 pr-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportJson(false);
+                    }}
+                    className="flex-1 px-3.5 py-2.5 text-left font-semibold text-slate-800 flex items-center gap-2.5"
+                  >
+                    <FileJson className="w-4 h-4 text-sky-600 shrink-0" />
+                    JSON Raw Data
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportJson(true);
+                    }}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-sky-50"
+                    aria-label="Share JSON"
+                    title="Share JSON"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
                 {points.length >= 2 && (
                   <>
                     <div className="my-1 border-t border-slate-100" />
@@ -1619,7 +1691,11 @@ export function TripSummaryView({
       )}
 
       {statusNotice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+        >
           {statusNotice}
         </div>
       )}

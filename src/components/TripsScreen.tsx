@@ -666,9 +666,25 @@ export function TripsScreen({
       return b.startTime - a.startTime;
     });
 
-  const handleExportTripsCsv = () => {
+  const handleExportTripsCsv = async (preferShare = false) => {
     if (filtered.length === 0) return;
     const csv = buildTripsCsv(filtered, speedUnit);
+    if (preferShare) {
+      const blob = new Blob([csv], {type: 'text/csv;charset=utf-8'});
+      const outcome = await shareFileBlob(
+        blob,
+        'weekend-pulse-trips.csv',
+        'Weekend Pulse Trips CSV'
+      );
+      if (outcome === 'cancelled') return;
+      setSyncNotice(
+        outcome === 'shared'
+          ? `Shared ${filtered.length} trip(s) CSV.`
+          : `Exported ${filtered.length} trip(s) to CSV.`
+      );
+      window.setTimeout(() => setSyncNotice(null), 3500);
+      return;
+    }
     downloadTextFile('weekend-pulse-trips.csv', csv, 'text/csv;charset=utf-8');
     setSyncNotice(`Exported ${filtered.length} trip(s) to CSV.`);
     window.setTimeout(() => setSyncNotice(null), 3500);
@@ -818,12 +834,24 @@ export function TripsScreen({
                     disabled={filtered.length === 0}
                     onClick={() => {
                       setIoMenuOpen(false);
-                      handleExportTripsCsv();
+                      void handleExportTripsCsv(false);
                     }}
                     className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
                   >
                     <FileSpreadsheet className="w-4 h-4 text-orange-600 shrink-0" />
                     Export Trips CSV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={filtered.length === 0}
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      void handleExportTripsCsv(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-40 flex items-center gap-2.5"
+                  >
+                    <Share2 className="w-4 h-4 text-sky-600 shrink-0" />
+                    Share Trips CSV
                   </button>
                   <div className="my-1 border-t border-slate-100" />
                   <button
@@ -1332,12 +1360,20 @@ export function TripsScreen({
       )}
 
       {syncNotice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-950"
+        >
           {syncNotice}
         </div>
       )}
       {syncError && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900">
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
+        >
           {syncError}
         </div>
       )}
