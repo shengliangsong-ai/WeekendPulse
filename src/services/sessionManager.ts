@@ -27,9 +27,22 @@ import type {
   TrackingStatus,
 } from '../types/tracking';
 
-export const MAX_TRACKING_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours hard limit
+export const MAX_TRACKING_DURATION_MS = 3 * 60 * 60 * 1000; // default 3 hours
+export const MAX_DURATION_WARNING_LEAD_MS = 10 * 60 * 1000; // warn 10 minutes before limit
 export const SESSION_RECOVERY_MAX_AGE_MS = 1 * 60 * 60 * 1000; // 1 hour auto-recovery window
 export const STALE_GPS_THRESHOLD_MS = 22_000; // mark GPS stale after 22s without update
+
+export function hoursToMaxDurationMs(hours?: 3 | 6 | 12 | 0): number {
+  if (hours === 0) return 0; // unlimited
+  if (hours === 6 || hours === 12 || hours === 3) return hours * 60 * 60 * 1000;
+  return MAX_TRACKING_DURATION_MS;
+}
+
+export function formatMaxDurationLabel(hours?: 3 | 6 | 12 | 0): string {
+  if (hours === 0) return 'Unlimited';
+  const h = hours === 6 || hours === 12 || hours === 3 ? hours : 3;
+  return `${h}-hour`;
+}
 
 export function generateDefaultTripTitle(startMs: number): string {
   const dt = new Date(startMs);
@@ -43,11 +56,13 @@ export function generateDefaultTripTitle(startMs: number): string {
 
 export function computeElapsedSec(
   session: Pick<TrackingSession, 'startTime' | 'pausedTotalMs' | 'pauseStartedAt' | 'status' | 'endTime'>,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  maxDurationMs: number = MAX_TRACKING_DURATION_MS
 ): number {
+  const capSec = maxDurationMs > 0 ? Math.floor(maxDurationMs / 1000) : Infinity;
   if (session.status === 'COMPLETED' && session.endTime) {
     return Math.min(
-      Math.floor(MAX_TRACKING_DURATION_MS / 1000),
+      capSec,
       Math.max(
         0,
         Math.floor((session.endTime - session.startTime - session.pausedTotalMs) / 1000)
@@ -61,10 +76,7 @@ export function computeElapsedSec(
         ? Math.min(nowMs, (session as TrackingSession).lastUpdated || nowMs)
         : nowMs;
   const elapsedMs = Math.max(0, activeEnd - session.startTime - session.pausedTotalMs);
-  return Math.min(
-    Math.floor(MAX_TRACKING_DURATION_MS / 1000),
-    Math.floor(elapsedMs / 1000)
-  );
+  return Math.min(capSec, Math.floor(elapsedMs / 1000));
 }
 
 /**
@@ -74,7 +86,8 @@ export function computeElapsedSec(
  */
 export function classifyStartupSession(
   unfinished: TrackingSession | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  maxDurationMs: number = MAX_TRACKING_DURATION_MS
 ): {
   recoverable: TrackingSession | null;
   interrupted: TrackingSession | null;
@@ -84,20 +97,22 @@ export function classifyStartupSession(
     return {recoverable: null, interrupted: null, autoCompletedByCeiling: null};
   }
 
-  // Check if 3-hour max ceiling already expired while browser was closed
-  const elapsedMs = computeElapsedSec(unfinished, nowMs) * 1000;
-  if (elapsedMs >= MAX_TRACKING_DURATION_MS) {
-    const ceilingEndTime =
-      unfinished.startTime + unfinished.pausedTotalMs + MAX_TRACKING_DURATION_MS;
-    const completed: TrackingSession = {
-      ...unfinished,
-      status: 'COMPLETED',
-      endTime: ceilingEndTime,
-      totalDurationSec: Math.floor(MAX_TRACKING_DURATION_MS / 1000),
-      maxDurationReached: true,
-      lastUpdated: nowMs,
-    };
-    return {recoverable: null, interrupted: null, autoCompletedByCeiling: completed};
+  // Check if configured max ceiling already expired while browser was closed
+  if (maxDurationMs > 0) {
+    const elapsedMs = computeElapsedSec(unfinished, nowMs, maxDurationMs) * 1000;
+    if (elapsedMs >= maxDurationMs) {
+      const ceilingEndTime =
+        unfinished.startTime + unfinished.pausedTotalMs + maxDurationMs;
+      const completed: TrackingSession = {
+        ...unfinished,
+        status: 'COMPLETED',
+        endTime: ceilingEndTime,
+        totalDurationSec: Math.floor(maxDurationMs / 1000),
+        maxDurationReached: true,
+        lastUpdated: nowMs,
+      };
+      return {recoverable: null, interrupted: null, autoCompletedByCeiling: completed};
+    }
   }
 
   const ageSinceActivityMs = Math.max(0, nowMs - unfinished.lastUpdated);
@@ -131,6 +146,7 @@ class TrackingSessionController {
   private recoverableSession: TrackingSession | null = null;
   private interruptedSession: TrackingSession | null = null;
   private maxDurationBanner: string | null = null;
+  private maxDurationWarning: string | null = null;
   private backgroundGapWarning: string | null = null;
   private hiddenSinceMs: number | null = null;
   private fixesDuringHidden = 0;
@@ -140,6 +156,7 @@ class TrackingSessionController {
   private allowOnlineReverseGeocode = true;
   private keepScreenAwake = true;
   private autoPause = false;
+  private maxDurationHours: 3 | 6 | 12 | 0 = 3;
   private isAutoPaused = false;
   private lastMovingAtMs: number | null = null;
   private bleHrSession: BleHeartRateSession | null = null;
@@ -172,9 +189,14 @@ class TrackingSessionController {
     }
   }
 
+  private getMaxDurationMs(): number {
+    return hoursToMaxDurationMs(this.maxDurationHours);
+  }
+
   getSnapshot(): LiveTrackingSnapshot {
     const now = Date.now();
-    const elapsedSec = this.session ? computeElapsedSec(this.session, now) : 0;
+    const maxMs = this.getMaxDurationMs();
+    const elapsedSec = this.session ? computeElapsedSec(this.session, now, maxMs) : 0;
     const lastPt = this.points.length > 0 ? this.points[this.points.length - 1] : null;
     const lastFixAgeSec =
       this.lastFixAtMs !== null ? Math.max(0, Math.floor((now - this.lastFixAtMs) / 1000)) : null;
@@ -218,6 +240,7 @@ class TrackingSessionController {
       recoverableSession: this.recoverableSession,
       interruptedSession: this.interruptedSession,
       maxDurationBanner: this.maxDurationBanner,
+      maxDurationWarning: this.maxDurationWarning,
       backgroundGapWarning: this.backgroundGapWarning,
       errorMessage: this.errorMessage,
     };
@@ -232,6 +255,7 @@ class TrackingSessionController {
     this.allowOnlineReverseGeocode = prefs.enableOptionalReverseGeocode;
     this.keepScreenAwake = prefs.keepScreenAwake;
     this.autoPause = prefs.autoPause;
+    this.maxDurationHours = prefs.maxDurationHours ?? 3;
 
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
       this.gpsStatus = 'unsupported';
@@ -242,10 +266,10 @@ class TrackingSessionController {
       (s) => s.status === 'RECORDING' || s.status === 'PAUSED' || s.status === 'INTERRUPTED'
     ) ?? null;
 
-    const result = classifyStartupSession(unfinished, Date.now());
+    const result = classifyStartupSession(unfinished, Date.now(), this.getMaxDurationMs());
     if (result.autoCompletedByCeiling) {
       await idbCache.saveTrackingSession(result.autoCompletedByCeiling);
-      this.maxDurationBanner = `Previous trip reached the 3-hour maximum duration and was automatically saved as completed (${formatElapsedClock(result.autoCompletedByCeiling.totalDurationSec)}).`;
+      this.maxDurationBanner = `Previous trip reached the ${formatMaxDurationLabel(this.maxDurationHours)} maximum duration and was automatically saved as completed (${formatElapsedClock(result.autoCompletedByCeiling.totalDurationSec)}).`;
     } else if (result.interrupted) {
       if (unfinished?.status !== 'INTERRUPTED') {
         await idbCache.saveTrackingSession(result.interrupted);
@@ -271,11 +295,19 @@ class TrackingSessionController {
     allowOnlineReverseGeocode: boolean;
     keepScreenAwake: boolean;
     autoPause?: boolean;
+    maxDurationHours?: 3 | 6 | 12 | 0;
   }) {
     const prevKeepAwake = this.keepScreenAwake;
     this.allowOnlineGoogleElevation = opts.allowOnlineGoogleElevation;
     this.allowOnlineReverseGeocode = opts.allowOnlineReverseGeocode;
     this.keepScreenAwake = opts.keepScreenAwake;
+    if (opts.maxDurationHours !== undefined) {
+      this.maxDurationHours = opts.maxDurationHours;
+      if (opts.maxDurationHours === 0) {
+        this.maxDurationWarning = null;
+      }
+      this.emit();
+    }
     if (this.status === 'RECORDING' && prevKeepAwake !== opts.keepScreenAwake) {
       if (opts.keepScreenAwake) {
         void this.acquireWakeLock();
@@ -297,8 +329,8 @@ class TrackingSessionController {
           pauseStartedAt: undefined,
         };
         this.isAutoPaused = false;
-        this.emit();
       }
+      this.emit();
     }
   }
 
@@ -583,9 +615,10 @@ class TrackingSessionController {
       lastUpdated: now,
     };
 
-    // Enforce 3-hour ceiling before resuming
-    const elapsedSec = computeElapsedSec(candidate, now);
-    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
+    // Enforce configured max duration ceiling before resuming
+    const maxMs = this.getMaxDurationMs();
+    const elapsedSec = computeElapsedSec(candidate, now, maxMs);
+    if (maxMs > 0 && elapsedSec * 1000 >= maxMs) {
       await this.completeCurrentSession(true);
       return;
     }
@@ -621,8 +654,9 @@ class TrackingSessionController {
       lastUpdated: now,
     };
 
-    const elapsedSec = computeElapsedSec(resumed, now);
-    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
+    const maxMs = this.getMaxDurationMs();
+    const elapsedSec = computeElapsedSec(resumed, now, maxMs);
+    if (maxMs > 0 && elapsedSec * 1000 >= maxMs) {
       this.session = resumed;
       this.points = pts;
       await this.completeCurrentSession(true);
@@ -679,7 +713,8 @@ class TrackingSessionController {
     const now = Date.now();
     const firstPt = this.points[0] ?? null;
     const lastPt = this.points.length > 0 ? this.points[this.points.length - 1] : null;
-    const totalDurationSec = computeElapsedSec(this.session, now);
+    const maxMs = this.getMaxDurationMs();
+    const totalDurationSec = computeElapsedSec(this.session, now, maxMs);
     const totalDistanceM = this.session.totalDistanceM;
     const averageSpeedMps =
       totalDurationSec > 0 && totalDistanceM > 0
@@ -710,9 +745,10 @@ class TrackingSessionController {
       );
     }
 
-    const finalEndTime = reachedMaxDuration
-      ? Math.min(now, this.session.startTime + this.session.pausedTotalMs + MAX_TRACKING_DURATION_MS)
-      : now;
+    const finalEndTime =
+      reachedMaxDuration && maxMs > 0
+        ? Math.min(now, this.session.startTime + this.session.pausedTotalMs + maxMs)
+        : now;
 
     // Consolidate any active auto-pause before marking COMPLETED
     const finalizedPausedTotal =
@@ -761,9 +797,9 @@ class TrackingSessionController {
     this.recoverableSession = null;
     this.interruptedSession = null;
 
+    this.maxDurationWarning = null;
     if (reachedMaxDuration) {
-      this.maxDurationBanner =
-        'Maximum 3-hour tracking limit reached. Active GPS collection stopped and your complete trip + media were saved automatically.';
+      this.maxDurationBanner = `Maximum ${formatMaxDurationLabel(this.maxDurationHours)} tracking limit reached. Active GPS collection stopped and your complete trip + media were saved automatically.`;
     }
 
     this.emit();
@@ -789,10 +825,22 @@ class TrackingSessionController {
       this.emit();
       return;
     }
-    const elapsedSec = computeElapsedSec(this.session, Date.now());
-    if (elapsedSec * 1000 >= MAX_TRACKING_DURATION_MS) {
-      await this.completeCurrentSession(true);
-      return;
+    const maxMs = this.getMaxDurationMs();
+    const elapsedMs = computeElapsedSec(this.session, Date.now(), maxMs) * 1000;
+    if (maxMs > 0) {
+      if (elapsedMs >= maxMs) {
+        await this.completeCurrentSession(true);
+        return;
+      }
+      const remainingMs = maxMs - elapsedMs;
+      if (remainingMs <= MAX_DURATION_WARNING_LEAD_MS) {
+        const minsLeft = Math.max(1, Math.ceil(remainingMs / 60_000));
+        this.maxDurationWarning = `Auto-save limit (${formatMaxDurationLabel(this.maxDurationHours)}) in ${minsLeft} min. Change Max Trip Length in Settings to extend.`;
+      } else {
+        this.maxDurationWarning = null;
+      }
+    } else {
+      this.maxDurationWarning = null;
     }
     if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
       this.restartWebGpsWatcherIfStale(false);
@@ -915,7 +963,8 @@ class TrackingSessionController {
   private async handlePositionFix(pos: GeolocationPosition): Promise<void> {
     if (!this.session || this.status !== 'RECORDING') return;
     const now = Date.now();
-    if (computeElapsedSec(this.session, now) * 1000 >= MAX_TRACKING_DURATION_MS) {
+    const maxMs = this.getMaxDurationMs();
+    if (maxMs > 0 && computeElapsedSec(this.session, now, maxMs) * 1000 >= maxMs) {
       await this.completeCurrentSession(true);
       return;
     }

@@ -26,6 +26,29 @@ export function haversineMeters(
   return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(a));
 }
 
+const COMPASS_POINTS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+
+export function computeBearingAndDistance(
+  fromLat: number,
+  fromLng: number,
+  toLat: number,
+  toLng: number
+): {distanceM: number; bearingDeg: number; compassDir: string} {
+  const distanceM = haversineMeters(fromLat, fromLng, toLat, toLng);
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const toDeg = (rad: number) => (rad * 180) / Math.PI;
+  const phi1 = toRad(fromLat);
+  const phi2 = toRad(toLat);
+  const dLambda = toRad(toLng - fromLng);
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  const bearingDeg = (toDeg(Math.atan2(y, x)) + 360) % 360;
+  const compassDir = COMPASS_POINTS[Math.round(bearingDeg / 45) % 8];
+  return {distanceM, bearingDeg, compassDir};
+}
+
 export function isValidCoordinate(lat: number, lng: number): boolean {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;

@@ -154,6 +154,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       allowOnlineReverseGeocode: next.enableOptionalReverseGeocode,
       keepScreenAwake: next.keepScreenAwake,
       autoPause: next.autoPause,
+      maxDurationHours: next.maxDurationHours ?? 3,
     });
     onUpdatePrefs(next);
   };
@@ -438,6 +439,34 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
                   Metric (km/h · km · m)
                 </button>
               </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                Max Trip Length
+              </label>
+              <div className="grid grid-cols-4 gap-1.5">
+                {([3, 6, 12, 0] as const).map((hrs) => {
+                  const active = (prefs.maxDurationHours ?? 3) === hrs;
+                  return (
+                    <button
+                      key={hrs}
+                      type="button"
+                      onClick={() => void updatePrefField('maxDurationHours', hrs)}
+                      className={`min-h-[38px] rounded-xl border text-xs font-semibold transition-colors ${
+                        active
+                          ? 'border-amber-500 bg-amber-50 text-amber-950'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {hrs === 0 ? 'Unlimited' : `${hrs}h`}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Auto-saves trips at this limit (warns 10 min before).
+              </p>
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">

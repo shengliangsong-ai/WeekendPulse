@@ -241,6 +241,7 @@ export interface UserPreferences {
   preferMp4Video: boolean;
   keepScreenAwake: boolean;
   autoPause: boolean;
+  maxDurationHours?: 3 | 6 | 12 | 0; // 0 = unlimited
 }
 
 export interface StorageQuotaInfo {
@@ -298,6 +299,7 @@ export interface LiveTrackingSnapshot {
   recoverableSession: TrackingSession | null;
   interruptedSession: TrackingSession | null;
   maxDurationBanner: string | null;
+  maxDurationWarning?: string | null;
   backgroundGapWarning: string | null;
   errorMessage: string | null;
 }

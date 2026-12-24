@@ -18,6 +18,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   preferMp4Video: true,
   keepScreenAwake: true,
   autoPause: false,
+  maxDurationHours: 3,
 };
 
 export interface StoredRideVideo {

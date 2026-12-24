@@ -13,6 +13,8 @@ import {
   Flag,
   Flashlight,
   FolderPlus,
+  Grid3X3,
+  HardDrive,
   Lock,
   MapPin,
   Maximize2,
@@ -20,6 +22,7 @@ import {
   MicOff,
   Minimize2,
   Moon,
+  Navigation,
   Pause,
   Play,
   RotateCcw,
@@ -39,6 +42,7 @@ import {
 import {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {
+  computeBearingAndDistance,
   distanceUnitLabel,
   formatDistance,
   formatElapsedClock,
@@ -80,6 +84,8 @@ import {OfflineTrailMap} from './OfflineTrailMap';
 interface TrackScreenProps {
   snapshot: LiveTrackingSnapshot;
   speedUnit: SpeedUnit;
+  autoPause?: boolean;
+  onToggleAutoPause?: (next: boolean) => void | Promise<void>;
   onSessionCompleted: (sessionId: string) => void;
   onOpenMedia?: () => void;
 }
@@ -89,6 +95,8 @@ const cameraController = new InTripCameraController();
 export function TrackScreen({
   snapshot,
   speedUnit,
+  autoPause = false,
+  onToggleAutoPause,
   onSessionCompleted,
   onOpenMedia,
 }: TrackScreenProps) {
@@ -152,9 +160,18 @@ export function TrackScreen({
     }
   });
   const [dimBattery, setDimBattery] = useState<{level: number; charging: boolean} | null>(null);
-  const [dimHoldAction, setDimHoldAction] = useState<'lap' | 'togglePause' | null>(null);
+  const [dimHoldAction, setDimHoldAction] = useState<'lap' | 'togglePause' | 'camera' | null>(null);
   const [dimHoldProgress, setDimHoldProgress] = useState(0);
   const [dimStatusToast, setDimStatusToast] = useState<string | null>(null);
+  const [showCameraGrid, setShowCameraGrid] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('weekend_pulse_camera_grid_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [storagePersisted, setStoragePersisted] = useState<boolean | null>(null);
+  const [storagePromptDismissed, setStoragePromptDismissed] = useState(false);
   const dimWakeLockRef = useRef<{
     release: () => Promise<void>;
     addEventListener?: (t: string, cb: () => void) => void;
@@ -755,7 +772,7 @@ export function TrackScreen({
     setDimHoldProgress(0);
   };
 
-  const startDimHold = (action: 'lap' | 'togglePause') => {
+  const startDimHold = (action: 'lap' | 'togglePause' | 'camera') => {
     cancelDimHold();
     const HOLD_MS = 600;
     setDimHoldAction(action);
@@ -781,6 +798,10 @@ export function TrackScreen({
               }
             }
           });
+        } else if (action === 'camera') {
+          setDimMode(false);
+          setDimWakeSlider(0);
+          void handleOpenCamera();
         } else {
           showDimToast(isRecording ? 'Tracking paused' : 'Tracking resumed');
           void handlePrimaryAction();
@@ -789,14 +810,46 @@ export function TrackScreen({
     }, 35);
   };
 
-  // Lock page scrolling while full-screen camera modal is active and support Escape to minimize
+  // Check whether browser storage is marked persistent for offline photos/videos
+  useEffect(() => {
+    let active = true;
+    if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
+      void navigator.storage
+        .persisted()
+        .then((ok) => {
+          if (active) setStoragePersisted(ok);
+        })
+        .catch(() => {
+          if (active) setStoragePersisted(null);
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Lock page scrolling while full-screen camera modal is active, support Escape to minimize, and Space/Enter shutter
   useEffect(() => {
     if (!(cameraOpen && cameraFullscreen)) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT';
       if (e.key === 'Escape' && !cameraController.isRecordingVideo()) {
         setCameraFullscreen(false);
+      } else if (
+        (e.key === ' ' || e.key === 'Enter') &&
+        !isTyping &&
+        target?.tagName !== 'BUTTON' &&
+        !cameraPreviewLost &&
+        !cameraRecovering
+      ) {
+        e.preventDefault();
+        void handleTakePhoto();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -804,7 +857,7 @@ export function TrackScreen({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [cameraOpen, cameraFullscreen]);
+  }, [cameraOpen, cameraFullscreen, cameraPreviewLost, cameraRecovering, activeSession, snapshot.lastPoint, snapshot.gpsAccuracyM]);
 
   // Clean up camera stream if unmounted or visibility hidden while not recording video
   useEffect(() => {
@@ -1211,7 +1264,47 @@ export function TrackScreen({
         </div>
       )}
 
-      {/* 3-Hour Max Tracking Ceiling Notification */}
+      {/* Approaching Max Trip Length 10-Minute Warning */}
+      {snapshot.maxDurationWarning && (
+        <div className="rounded-2xl border border-amber-400 bg-amber-50 px-4 py-3 flex items-start gap-2.5">
+          <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <p className="text-xs sm:text-sm font-medium text-amber-950">
+            {snapshot.maxDurationWarning}
+          </p>
+        </div>
+      )}
+
+      {/* Subtle Offline Storage Protection Prompt */}
+      {storagePersisted === false && !storagePromptDismissed && !hasActiveOrPaused && (
+        <div className="rounded-2xl border border-sky-200 bg-sky-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-950">
+          <span className="inline-flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-sky-600 shrink-0" />
+            <span>Protect offline trips &amp; photos from automatic browser cleanup.</span>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={async () => {
+                const granted = await idbCache.requestPersistentStorage();
+                setStoragePersisted(granted);
+                if (!granted) setStoragePromptDismissed(true);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700"
+            >
+              Keep Safe
+            </button>
+            <button
+              type="button"
+              onClick={() => setStoragePromptDismissed(true)}
+              className="text-sky-700 hover:underline font-medium"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Max Tracking Ceiling Notification */}
       {snapshot.maxDurationBanner && (
         <div className="rounded-2xl border border-emerald-300 bg-emerald-50 p-4 flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
@@ -1499,6 +1592,20 @@ export function TrackScreen({
                 <span>Voice Splits {voiceCuesEnabled ? 'On' : 'Off'}</span>
               </button>
             )}
+            {onToggleAutoPause && (
+              <button
+                type="button"
+                onClick={() => void onToggleAutoPause(!autoPause)}
+                className={`min-h-[28px] px-2.5 rounded-lg border text-[11px] font-semibold tracking-normal normal-case inline-flex items-center gap-1 transition-colors ${
+                  autoPause
+                    ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
+                    : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <Pause className={`w-3 h-3 ${autoPause ? 'text-emerald-600' : ''}`} />
+                <span>Auto-Pause {autoPause ? 'On' : 'Off'}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1752,6 +1859,32 @@ export function TrackScreen({
             {snapshot.wakeLockActive && (
               <span className="text-emerald-700 font-semibold">Screen Awake</span>
             )}
+            {hasActiveOrPaused && (() => {
+              const startRef =
+                activeSession?.startCoordinates ??
+                (points.length > 0
+                  ? {latitude: points[0].latitude, longitude: points[0].longitude}
+                  : null);
+              if (!startRef || !snapshot.lastPoint) return null;
+              const back = computeBearingAndDistance(
+                snapshot.lastPoint.latitude,
+                snapshot.lastPoint.longitude,
+                startRef.latitude,
+                startRef.longitude
+              );
+              if (back.distanceM < 50) return null;
+              return (
+                <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                  <Navigation
+                    className="w-3.5 h-3.5 text-amber-600 shrink-0"
+                    style={{transform: `rotate(${Math.round(back.bearingDeg - 45)}deg)`}}
+                  />
+                  <span>
+                    Start {formatDistance(back.distanceM, speedUnit)} {distanceUnitLabel(speedUnit)} {back.compassDir}
+                  </span>
+                </span>
+              );
+            })()}
           </div>
         )}
       </section>
@@ -1890,6 +2023,16 @@ export function TrackScreen({
                           </div>
                         )}
 
+                        {/* Optional 3x3 Rule-of-Thirds Framing Grid */}
+                        {showCameraGrid && cameraFullscreen && (
+                          <div className="pointer-events-none absolute inset-0 z-[5]">
+                            <div className="absolute inset-y-0 left-1/3 w-px bg-white/30" />
+                            <div className="absolute inset-y-0 left-2/3 w-px bg-white/30" />
+                            <div className="absolute inset-x-0 top-1/3 h-px bg-white/30" />
+                            <div className="absolute inset-x-0 top-2/3 h-px bg-white/30" />
+                          </div>
+                        )}
+
                         {/* Brief shutter flash overlay */}
                         {shutterFlash && (
                           <div className="pointer-events-none absolute inset-0 bg-white/85" />
@@ -1917,6 +2060,29 @@ export function TrackScreen({
                           </div>
 
                           <div className="flex items-center gap-1.5">
+                            {cameraFullscreen && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = !showCameraGrid;
+                                  setShowCameraGrid(next);
+                                  try {
+                                    window.localStorage.setItem('weekend_pulse_camera_grid_v1', next ? '1' : '0');
+                                  } catch {
+                                    // ignore
+                                  }
+                                }}
+                                className={`min-h-[38px] min-w-[38px] rounded-full backdrop-blur-xs inline-flex items-center justify-center ${
+                                  showCameraGrid
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-black/60 text-white hover:bg-black/80'
+                                }`}
+                                aria-label={showCameraGrid ? 'Hide framing grid' : 'Show 3x3 framing grid'}
+                              >
+                                <Grid3X3 className="w-4 h-4" />
+                              </button>
+                            )}
+
                             {torchSupported && (
                               <button
                                 type="button"
@@ -2662,6 +2828,32 @@ export function TrackScreen({
                         : 'Set Auto-Lock: Never'}
                 </span>
               </div>
+              {(() => {
+                const startRef =
+                  activeSession?.startCoordinates ??
+                  (points.length > 0
+                    ? {latitude: points[0].latitude, longitude: points[0].longitude}
+                    : null);
+                if (!startRef || !snapshot.lastPoint) return null;
+                const back = computeBearingAndDistance(
+                  snapshot.lastPoint.latitude,
+                  snapshot.lastPoint.longitude,
+                  startRef.latitude,
+                  startRef.longitude
+                );
+                if (back.distanceM < 50) return null;
+                return (
+                  <div className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-400">
+                    <Navigation
+                      className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                      style={{transform: `rotate(${Math.round(back.bearingDeg - 45)}deg)`}}
+                    />
+                    <span>
+                      Back to Start: {formatDistance(back.distanceM, speedUnit)} {distanceUnitLabel(speedUnit)} {back.compassDir}
+                    </span>
+                  </div>
+                );
+              })()}
               {dimStatusToast && (
                 <div className="inline-block rounded-full border border-slate-700 bg-slate-900/90 px-3 py-1 text-[11px] font-semibold text-slate-200">
                   {dimStatusToast}
@@ -2674,8 +2866,8 @@ export function TrackScreen({
               className="w-full max-w-xs space-y-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
               onClick={(e) => e.stopPropagation()}
             >
-              {/* Hold-to-trigger Lap and Pause/Resume (600ms guard against pocket brushes) */}
-              <div className={`grid grid-cols-2 gap-2.5 ${dimUltraDark ? 'opacity-45' : 'opacity-90'}`}>
+              {/* Hold-to-trigger Lap, Pause/Resume, and Camera (600ms guard against pocket brushes) */}
+              <div className={`grid grid-cols-3 gap-2 ${dimUltraDark ? 'opacity-45' : 'opacity-90'}`}>
                 <button
                   type="button"
                   onPointerDown={() => startDimHold('lap')}
@@ -2683,7 +2875,7 @@ export function TrackScreen({
                   onPointerLeave={cancelDimHold}
                   onPointerCancel={cancelDimHold}
                   onContextMenu={(e) => e.preventDefault()}
-                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-xs font-semibold text-slate-300 inline-flex items-center justify-center gap-1.5 active:scale-[0.98]"
+                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-[11px] font-semibold text-slate-300 inline-flex items-center justify-center gap-1 active:scale-[0.98]"
                 >
                   {dimHoldAction === 'lap' && (
                     <span
@@ -2691,8 +2883,8 @@ export function TrackScreen({
                       style={{width: `${dimHoldProgress}%`}}
                     />
                   )}
-                  <Flag className="relative z-10 w-3.5 h-3.5 text-amber-400" />
-                  <span className="relative z-10">Hold: Lap</span>
+                  <Flag className="relative z-10 w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="relative z-10">Lap</span>
                 </button>
 
                 <button
@@ -2702,7 +2894,7 @@ export function TrackScreen({
                   onPointerLeave={cancelDimHold}
                   onPointerCancel={cancelDimHold}
                   onContextMenu={(e) => e.preventDefault()}
-                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-xs font-semibold text-slate-300 inline-flex items-center justify-center gap-1.5 active:scale-[0.98]"
+                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-[11px] font-semibold text-slate-300 inline-flex items-center justify-center gap-1 active:scale-[0.98]"
                 >
                   {dimHoldAction === 'togglePause' && (
                     <span
@@ -2711,15 +2903,37 @@ export function TrackScreen({
                     />
                   )}
                   {isRecording ? (
-                    <Pause className="relative z-10 w-3.5 h-3.5 text-amber-400" />
+                    <Pause className="relative z-10 w-3.5 h-3.5 text-amber-400 shrink-0" />
                   ) : (
-                    <Play className="relative z-10 w-3.5 h-3.5 text-emerald-400" />
+                    <Play className="relative z-10 w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
                   <span className="relative z-10">
-                    {isRecording ? 'Hold: Pause' : 'Hold: Resume'}
+                    {isRecording ? 'Pause' : 'Resume'}
                   </span>
                 </button>
+
+                <button
+                  type="button"
+                  onPointerDown={() => startDimHold('camera')}
+                  onPointerUp={cancelDimHold}
+                  onPointerLeave={cancelDimHold}
+                  onPointerCancel={cancelDimHold}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="relative overflow-hidden min-h-[44px] rounded-full border border-slate-800 bg-slate-950 text-[11px] font-semibold text-slate-300 inline-flex items-center justify-center gap-1 active:scale-[0.98]"
+                >
+                  {dimHoldAction === 'camera' && (
+                    <span
+                      className="absolute inset-y-0 left-0 bg-sky-500/35 transition-[width] duration-75"
+                      style={{width: `${dimHoldProgress}%`}}
+                    />
+                  )}
+                  <Camera className="relative z-10 w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="relative z-10">Camera</span>
+                </button>
               </div>
+              <p className="text-center text-[10px] text-slate-600 leading-none">
+                Press &amp; hold Lap, {isRecording ? 'Pause' : 'Resume'}, or Camera
+              </p>
 
               <div className="relative rounded-full border border-slate-800 bg-slate-950 p-1.5 flex items-center">
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-400 tracking-wide">

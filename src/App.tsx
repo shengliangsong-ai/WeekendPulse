@@ -53,6 +53,7 @@ const DEFAULT_PREFS: UserPreferences = {
   preferMp4Video: true,
   keepScreenAwake: true,
   autoPause: false,
+  maxDurationHours: 3,
 };
 
 export default function App() {
@@ -343,6 +344,7 @@ export default function App() {
         allowOnlineReverseGeocode: savedPrefs.enableOptionalReverseGeocode,
         keepScreenAwake: savedPrefs.keepScreenAwake,
         autoPause: savedPrefs.autoPause,
+        maxDurationHours: savedPrefs.maxDurationHours ?? 3,
       });
       await trackingSessionController.init();
     })();
@@ -666,6 +668,19 @@ export default function App() {
             <TrackScreen
               snapshot={snapshot}
               speedUnit={prefs.unit}
+              autoPause={prefs.autoPause}
+              onToggleAutoPause={async (next) => {
+                const updated = {...prefs, autoPause: next};
+                setPrefs(updated);
+                await idbCache.savePreferences(updated);
+                trackingSessionController.updatePreferences({
+                  allowOnlineGoogleElevation: updated.enableOptionalGoogleElevation,
+                  allowOnlineReverseGeocode: updated.enableOptionalReverseGeocode,
+                  keepScreenAwake: updated.keepScreenAwake,
+                  autoPause: next,
+                  maxDurationHours: updated.maxDurationHours ?? 3,
+                });
+              }}
               onSessionCompleted={handleSessionCompleted}
               onOpenMedia={() => setActiveTab('media')}
             />
