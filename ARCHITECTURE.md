@@ -26,7 +26,7 @@ flowchart TB
       Session["sessionManager.ts + gpsFilter.ts<br/>Tracking · Simulator · Smoothing"]
       Analytics["stravaAnalytics.ts<br/>Splits · Laps · GAP · Climbs · Z1-Z7 · Power · CTL/ATL/TSB"]
       Formats["fitParser.ts + fitEncoder.ts<br/>syncArchiveService.ts (ZIP/GPX/TCX/FIT)"]
-      Media["videoGenerator.ts + storyCardExport.ts<br/>youtubeAuth.ts (In-Memory OAuth)"]
+      Media["videoGenerator.ts + storyCardExport.ts<br/>shareHelper.ts + youtubeAuth.ts (In-Memory OAuth)"]
       Offline["offlineMapPackService.ts<br/>elevationService.ts + backupStatus.ts"]
       Comms["liveRoomClient.ts + multiRoomPool.ts<br/>meshChainSafety.ts + safetyClient.ts"]
     end
@@ -154,6 +154,14 @@ sequenceDiagram
 
 > **Chain Mesh Safety & Multi-Room Virtual Safe Teams:** `meshChainSafety.ts` computes connected peer-to-peer chains (`p1 ↔ p2 ↔ … ↔ p20`) from Haversine distances, flags bridge cut-edges (Tarjan's algorithm) and stretching links (`≥80%` range), and alerts isolated hikers with exact distance and compass bearing back to the nearest main-group member (haptic + optional voice alert). `multiRoomPool.ts` maintains up to `5` concurrent `/ws/live-room` WebSocket connections so users can join, leave, and switch across multiple Virtual Safe Team rooms simultaneously while keeping GPS sharing, unread badges, and separation alerts live in every room. `MeshRelayRouter` + `getNativeMeshRelayPlugin()` define the drop-in contract for zero-LTE native Capacitor builds (Apple Multipeer Connectivity / Google Nearby Connections).
 
+> **Wave 9 UX, Accessibility & Data-Safety Standards:**
+> - **Resilience:** `ErrorBoundary.tsx` wraps `<main>` (keyed by active tab with one-tap recovery to Trips); `beforeunload` warnings guard active recording/paused trips and in-progress video renders / YouTube uploads; Settings offers one-tap `Protect Data` (`navigator.storage.persist()`).
+> - **Destructive-Action Safety:** 6-second **Undo Delete** toasts (with unmount flush) cover single & batch deletes in `TripsScreen` and `MediaGalleryScreen`; two-step inline **Delete / Clear / Reset** confirmations guard every other destructive action (`TrackScreen` preview & strip, `TripSummaryView` media & saved recap video, `TrainingInsightsPanel` gear/components/segments, `RouteSketcher` Clear, `SettingsScreen` map packs, privacy zones, clear all, and reset preferences).
+> - **Universal Share / Export Parity (`shareHelper.ts`):** Uses the native Web Share sheet (`navigator.share` with `files`) with automatic blob download fallback across Trip ZIP, GPX, TCX, FIT, JSON, Story Card PNG, Splits CSV, Trips ZIP & CSV, Media Gallery single/batch, Route Sketcher GPX, Crew Hub `team-links.json`, Settings full backup ZIP, and Settings JSON backup/restore (`preferences`, `goals`, `gear`, `privacyZones`, `segments`).
+> - **Map & Gallery Interactions:** `OfflineTrailMap` supports wheel/pinch/drag/double-click zoom, keyboard shortcuts (`+`/`-`/`0`/`Escape`), dynamic distance scale bar, North compass, reactive `useOnlineStatus()`, fullscreen portal, coordinate Copy/Maps links, and backdrop click-to-close. `MediaGalleryScreen` adds pinch/double-tap zoom (`1–4×`), drag pan, touch horizontal swipe, GPS filter (`All / Has GPS / No GPS`), filtered count/bytes summary, and single + batch **Move to trip**.
+> - **Accessibility & Print:** Global `@media (prefers-reduced-motion: reduce)`, `@media print` (hidden header/footer/nav chrome for clean trip printouts), `aria-current="page"` on active tabs, **Skip to main content** link, `role="status"` / `role="alert"` + `aria-live` on banners & toasts, `role="dialog" aria-modal="true"` with backdrop & `Escape` dismissal across modals, and PWA manifest shortcuts (`?tab=track|trips|live|media`).
+> - **Unit Consistency:** `RouteSketcher`, `OfflineTrailMap` scale bar, `TripsScreen`, `TripSummaryView`, and `TrainingInsightsPanel` all follow the user's `mph` / `kmh` preference dynamically.
+
 ---
 
 ## 5. Known Architectural Trade-Offs & Future Upgrade Path
@@ -163,7 +171,28 @@ sequenceDiagram
 | **Offline Phone-to-Phone Mesh (No LTE/5G)** | Web browsers cannot run Wi-Fi Direct or Bluetooth LE mesh relays without internet | Install native Capacitor iOS/Android shell implementing `MeshRelay` plugin (Apple Multipeer Connectivity / Google Nearby Connections `P2P_CLUSTER`, ~50–100 m hops; or external LoRa/Meshtastic radios for multi-km trails) |
 | **Locked-Screen GPS / Safety** | iOS Safari suspends web GPS & mic after screen lock; OS privacy dots cannot be hidden | Wrap in a native Capacitor/iOS/Android shell with background location & push notifications |
 | **Closed-App Safety Alerts** | Parent monitor tab must stay open or allow browser notifications | Add Web Push (VAPID) + SMS provider (e.g., Twilio) |
-| **Cross-Device Auto-Sync** | Manual 6-digit relay or ZIP file between devices | Add opt-in encrypted cloud backup (e.g., Firestore/Drive) |
+| **Cross-Device Auto-Sync** | Manual 6-digit relay, ZIP file, or Settings JSON between devices | Add opt-in encrypted cloud backup (e.g., iCloud/CloudKit, Firestore, or Drive) |
 | **Large Live Video Rooms (>10 viewers)** | P2P WebRTC uploads 1 copy per viewer | Integrate an SFU/relay (LiveKit, Cloudflare Calls, or Mux) |
-| **Wearable Ecosystem** | Manual `.FIT`/`TCX`/`GPX` import + Web Bluetooth HR & Power (`0x1818`) | Add optional Garmin/Coros/Strava cloud webhook bridge |
+| **Wearable Ecosystem** | Manual `.FIT`/`TCX`/`GPX` import + Web Bluetooth HR & Power (`0x1818`) | Add native CoreBluetooth + HealthKit / Apple Watch companion app or Garmin/Coros/Strava cloud bridge |
 | **Multi-User Segments & Clubs** | Solo local PRs only | Add opt-in shared room/club segment store on a hosted DB |
+
+---
+
+## 6. What Gets Better as a Native iPhone App
+
+Weekend Pulse already supports wrapping the web bundle in **Capacitor iOS** (`capacitor.config.ts`, `IOS_BUILD.md`). Converting further — from a **Home Screen PWA** → **Capacitor iOS shell** → **Full Native Swift / SwiftUI app** — unlocks major real-world improvements on iPhone:
+
+| Capability | Home Screen PWA (Today) | Capacitor iOS Wrapper (Low Effort) | Pure Native Swift / SwiftUI (High Effort) |
+| :--- | :--- | :--- | :--- |
+| **Background GPS (locked screen / pocket)** | Suspended by iOS Safari after screen lock; relies on Pocket Dim Mode + Wake Lock | **True `CLLocationManager` background GPS** via `@capacitor-community/background-geolocation` (plus barometric `CMAltimeter` if bridged) | Best-in-class battery efficiency, `CMAltimeter` elevation, motion co-processor auto-pause, zero WebView overhead |
+| **Bluetooth Sensors (HR / Power / Cadence)** | Unsupported in iOS Safari (no Web Bluetooth API) | **Full CoreBluetooth** via `@capacitor-community/bluetooth-le` | Direct `CoreBluetooth` + instant reconnect + background sensor logging |
+| **Storage Reliability & Media** | IndexedDB subject to Safari quota pressure / ITP limits (`Protect Data` helps, not guaranteed) | Native SQLite / File System + Photos library saving | **Unlimited native Documents + SwiftData/SQLite**, direct Photos (`PHPhotoLibrary`), zero eviction, optional **iCloud/CloudKit** sync |
+| **Video Recap Rendering** | Browser Canvas + `MediaRecorder` (slower, 6–180s clamp, WebM/MP4 limits, pauses if backgrounded) | Same web encoder (unless bridged to native) | **Hardware `AVFoundation` / Metal** rendering: 5–10× faster, crisp 1080p/4K H.264/HEVC MP4, background finish, native music library |
+| **Camera Experience** | `getUserMedia` WebRTC preview (can drop on iOS background/lock, limited zoom/HDR) | Improved stability, still WebView-bound unless native plugin | **Native `AVCaptureSession`**: ProRAW/HEIC, smooth multi-lens ultrawide/tele zoom, 60fps stabilized video, zero stream drops |
+| **Live Activities, Widgets & Lock Screen** | Not supported | Limited (requires native Swift widget extension) | **Dynamic Island & Lock Screen Live Activity** (distance, pace, timer, pause), Home Screen widgets, **Action Button** & **Siri Shortcuts** |
+| **Apple Watch & HealthKit** | Not supported | Requires native Swift bridge | **HealthKit workouts** (rings/calories/HR), native **Apple Watch** companion with wrist GPS & haptics |
+| **Offline Maps** | Lightweight SVG GeoJSON vector packs | Same SVG packs or native map plugin | **Smooth 60fps Metal vector tiles** (MapKit / MapLibre) with offline caching & terrain/contours |
+| **Safety Mode & Live Walkie-Talkie** | Requires open tab for parent alerts; locked screen suspends PTT/audio | Background audio + `CallKit` / APNs push possible via plugins | **APNs Critical Alerts** (bypass Silent/Focus mode for closed parent phones), reliable VoIP/PTT audio (`AVAudioSession`), **iOS 18+ Emergency/Satellite** coexistence |
+| **Offline Phone-to-Phone Mesh (Zero LTE)** | Impossible in browser | **Apple Multipeer Connectivity** (`MeshRelayPlugin.swift`, ~30–100 m hops) | Full **Multipeer Connectivity** + background BLE discovery + external LoRa/Meshtastic Bluetooth SDK |
+| **Feel & Battery Life** | Very good; minor WebView scroll/render overhead | Great UI parity, moderate WebView battery draw | **120Hz ProMotion**, native haptics/navigation gestures, lowest idle GPS battery drain (all-day century rides/hikes) |
+
