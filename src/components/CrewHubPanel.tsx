@@ -345,12 +345,20 @@ export function CrewHubPanel({sessions, speedUnit, onFollowCourse}: CrewHubPanel
       </div>
 
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-950 font-medium">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-950 font-medium"
+        >
           {notice}
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900 font-medium">
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-900 font-medium"
+        >
           {error}
         </div>
       )}

@@ -26,6 +26,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Share2,
   ShieldAlert,
   Square,
   Sun,
@@ -62,6 +63,7 @@ import {
   generateDefaultTripTitle,
   trackingSessionController,
 } from '../services/sessionManager';
+import {shareMediaRecords} from '../services/shareHelper';
 import {
   ACTIVITY_TYPES,
   evaluateGhostPacerProgress,
@@ -201,6 +203,7 @@ export function TrackScreen({
   const [sessionMedia, setSessionMedia] = useState<MediaRecord[]>([]);
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
   const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
+  const [confirmDeleteMediaId, setConfirmDeleteMediaId] = useState<string | null>(null);
   const [lastSavedMediaId, setLastSavedMediaId] = useState<string | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const fileFallbackRef = useRef<HTMLInputElement | null>(null);
@@ -579,6 +582,21 @@ export function TrackScreen({
       }
     };
   }, [dimMode, hasActiveOrPaused]);
+
+  useEffect(() => {
+    if (!previewMediaId) {
+      setConfirmDeleteMediaId(null);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPreviewMediaId(null);
+        setConfirmDeleteMediaId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewMediaId]);
 
   // Paint html/body, overscroll area, and browser theme-color pure black during Dim Mode or fullscreen camera
   useEffect(() => {
@@ -2595,14 +2613,32 @@ export function TrackScreen({
         if (!previewItem || !previewUrl) return null;
         const ext = getMediaFileExtension(previewItem.mimeType, previewItem.mediaType);
         return (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setPreviewMediaId(null);
+                setConfirmDeleteMediaId(null);
+              }
+            }}
+          >
             <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl">
-              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
-                <div className="text-sm font-semibold text-slate-900">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200">
+                <div className="text-sm font-semibold text-slate-900 truncate">
                   {previewItem.caption ||
                     (previewItem.mediaType === 'video' ? 'Captured Video' : 'Captured Photo')}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void shareMediaRecords([previewItem], 'Weekend Pulse Media')}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-800 hover:bg-sky-100 inline-flex items-center gap-1"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    Share
+                  </button>
                   <a
                     href={previewUrl}
                     download={`weekend-pulse-${previewItem.id}.${ext}`}
@@ -2611,17 +2647,42 @@ export function TrackScreen({
                     <Download className="w-3.5 h-3.5" />
                     Save File
                   </a>
+                  {confirmDeleteMediaId === previewItem.id ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteMediaId(null);
+                          void handleDeleteCapturedMedia(previewItem.id);
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-rose-600 text-xs font-semibold text-white hover:bg-rose-700"
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteMediaId(null)}
+                        className="min-h-[32px] px-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteMediaId(previewItem.id)}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void handleDeleteCapturedMedia(previewItem.id)}
-                    className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Delete
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMediaId(null)}
+                    onClick={() => {
+                      setPreviewMediaId(null);
+                      setConfirmDeleteMediaId(null);
+                    }}
                     className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100"
                     aria-label="Close media preview"
                   >

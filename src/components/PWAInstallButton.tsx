@@ -1,5 +1,5 @@
 import {Check, Copy, Download, Share, Smartphone, X} from 'lucide-react';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {copyTextToClipboard} from '../services/clipboard';
 
@@ -7,6 +7,17 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
   const {isInstallable, isInstalled, isIOS, iosBrowser, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useEffect(() => {
+    if (!showIOSGuide) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowIOSGuide(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showIOSGuide]);
 
   if (isInstalled) return null;
 
@@ -53,6 +64,11 @@ export function PWAInstallButton({compact = false}: {compact?: boolean}) {
           role="dialog"
           aria-modal="true"
           aria-labelledby="ios-pwa-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowIOSGuide(false);
+            }
+          }}
         >
           <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <div className="flex items-start justify-between gap-4">
