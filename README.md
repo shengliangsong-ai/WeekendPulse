@@ -88,23 +88,24 @@ Additional practical limitations:
 | Feature | Weekend Pulse | Strava |
 | :--- | :--- | :--- |
 | **Pricing & Paywalls** | **Free & open-source**; all analytics unlocked | Free tier limited; full analytics/routes/heatmaps paid |
-| **Privacy & Data Ownership** | **Local-first IndexedDB**; zero mandatory account | Cloud-hosted social account; platform owns sync graph |
-| **Offline Recording & Maps** | Offline vector packs + local GPS/DEM + ZIP relay | Offline recording; maps/routes strongest on paid mobile app |
-| **Activity Types, Laps, Crop & Cues** | Ride, Run, Hike, Walk, E-Bike, Other + **Manual Log**, **Lap Button**, **Crop**, **Voice Splits**, **Dashed Course Overlay, Reverse GPX & Ghost Pacer** | 30+ sports, manual entry, crop, laps, route guidance & audio cues |
+| **Privacy & Data Ownership** | **Local-first IndexedDB**; zero mandatory account; **Protect Data** persistent storage | Cloud-hosted social account; platform owns sync graph |
+| **Offline Recording & Maps** | Offline vector packs + local GPS/DEM + **Pocket Dim Mode** + **Back-to-Start compass** + **wheel/pinch/keyboard zoom & scale bar** | Offline recording; maps/routes strongest on paid mobile app |
+| **Activity Types, Wellness & Cues** | **10 sports** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Ski`, `Golf`, `Boat`, `Drive`, `Other`), **Wellness (1–5) & BP**, **Manual Log**, **Lap Button**, **Crop**, **Voice Splits**, **Course Overlay, Reverse GPX & Ghost Pacer** | 30+ sports, manual entry, crop, laps, route guidance & audio cues (no BP/wellness readiness) |
 | **Splits, Power Curve & Form** | Splits, Laps, **All-Time PR Matrix**, **GAP**, **Rel. Effort + 12-wk load & sport breakdown**, **CTL/ATL/TSB**, **Live BLE / `.FIT` Power (`NP`/`IF`/`TSS`/Cadence) + Power Curve**, **Climbs (Cat 4–HC) + VAM**, **HR / Coggan Power Z1–Z7 / Speed Zones switcher** | Global segments, ANT+/BLE sensors & Fitness/Freshness |
 | **Goals, PRs, Matches & Segments** | Goals, PR badges, **Longest Streak / Biggest Wk**, 12-wk grid, **Matched Activities + Side-by-Side Compare**, **Local Personal Segments** | Training log, challenges, clubs, matched routes & global leaderboards |
-| **Gear / Wear Tracking** | Local bikes/shoes mileage, pre-ride gear picker & threshold alerts | Full component-level tracking & reminders |
-| **Personal Route Heatmap** | Local SVG multi-trip overlay (zero API quota) | High-res global + personal mapbox/vector heatmaps |
-| **Privacy Zones (Start/End Trim)** | Applied to GPX & TCX exports (raw DB preserved) | Applied server-side to public maps & shared activities |
-| **Import / Export (FIT / GPX / TCX)** | **GPX, TCX & binary `.FIT` import + export**, Turn-Cue & Reverse GPX, **PNG Story Card**, Splits/Trips CSV, ZIP, JSON, PDF | GPX, TCX, FIT, bulk archive export |
-| **Built-in Video Recap & YouTube** | **100× map+photo+audio video studio + direct YouTube upload** | Limited Flyby/photo feed; no map video renderer |
-| **Group Comms & Discreet Safety** | **Walkie-talkie PTT, 4-cam WebRTC, discreet Photo Album safety mode** | Beacon live tracking link (no walkie-talkie/video/discreet cover) |
-| **Social Graph & Wearables** | Live BLE HR + Power + manual `.FIT`/TCX/GPX import; no social feed, clubs, or cloud watch sync | **Massive community, clubs, segments, Garmin/Apple Watch auto-sync** |
+| **Gear / Component Tracking** | Bikes/shoes mileage, pre-ride gear picker, threshold alerts & **per-component wear bars with one-tap Reset** | Full component-level tracking & reminders |
+| **Personal Route Heatmap & Sketcher** | Local SVG multi-trip overlay + unit-aware **Offline Route Sketcher** (`mph`/`kmh`, Turn-Cue GPX) — zero API quota | High-res global + personal vector heatmaps & paid route builder |
+| **Privacy Zones (Start/End Trim)** | Applied to **GPX, TCX & `.FIT`** exports (raw DB preserved) | Applied server-side to public maps & shared activities |
+| **Import / Export, Backup & Share** | **GPX, TCX & binary `.FIT` import/export**, Turn-Cue & Reverse GPX, **Merge 2 Trips**, **PNG Story Card**, Splits/Trips CSV, **ZIP+SHA-256**, **Settings JSON backup/restore**, JSON, PDF, HTML + **one-tap Share sheet** across exports | GPX, TCX, FIT, bulk archive export |
+| **Media Gallery & Video Recap** | Pinch/swipe gallery, GPS filter, single/batch **Move to trip** + **100× map+photo+audio video studio + direct YouTube upload** | Photo/video feed attachments; no built-in map video renderer |
+| **Group Comms & Discreet Safety** | **Walkie-talkie PTT, 4-cam WebRTC, Multi-Room Chain Safety, Crew Hub (`bay-peloton-feed-v1`), discreet Photo Album safety mode** | Beacon live tracking link (no walkie-talkie/video/discreet cover) |
+| **UX, Safeguards & Accessibility** | Per-tab `ErrorBoundary`, **6s Undo Delete**, inline Delete/Clear/Reset confirmations, `prefers-reduced-motion`, `aria-live`, `aria-current`, Skip link & `@media print` | Mature native mobile UI & accessibility |
+| **Social Graph, Watch & Native iOS** | Live BLE **HR, Power & Cadence** + manual `.FIT`/TCX/GPX import + **Crew Hub**; locked-screen GPS/CoreBluetooth on iOS requires **Capacitor / native build** | **Massive community, clubs, global segments, Garmin/Apple Watch auto-sync & native iOS/Android** |
 
-**Where Weekend Pulse wins:** Privacy, zero subscription cost, local-first offline ownership, built-in fast-forward trip video & YouTube studio, live walkie-talkie/multi-cam rooms, and discreet Photo Album safety mode.  
-**Where Strava wins:** Global community/clubs, competitive segment leaderboards, automatic wireless watch/bike-computer cloud sync (Garmin, Wahoo, Coros, Apple Watch), ANT+ sensor support, and reliable cloud backup across devices.
+**Where Weekend Pulse wins:** Privacy, zero subscription cost, local-first offline ownership, wellness/BP check-ins, built-in fast-forward trip video & YouTube studio, universal Share/JSON/ZIP portability, live walkie-talkie/multi-cam rooms, and discreet Photo Album safety mode.  
+**Where Strava wins:** Global community/clubs, competitive segment leaderboards, automatic wireless watch/bike-computer cloud sync (Garmin, Wahoo, Coros, Apple Watch), ANT+ sensor support, native locked-screen iOS GPS/CoreBluetooth without a wrapper, and automatic cloud backup across devices.
 
-> See **[`ARCHITECTURE.md`](./ARCHITECTURE.md)** for the full system diagram, **Architecture Differences Table (Weekend Pulse vs. Strava)**, data-flow comparison, IndexedDB/localStorage layout, and scaling trade-offs.
+> See **[`ARCHITECTURE.md`](./ARCHITECTURE.md)** for the full system diagram, **Architecture Comparison Table**, **Known Trade-Offs**, and **PWA vs. Capacitor vs. Pure Swift iPhone gap matrix** (also summarized in **[`IOS_BUILD.md`](./IOS_BUILD.md)**).
 
 ---
 

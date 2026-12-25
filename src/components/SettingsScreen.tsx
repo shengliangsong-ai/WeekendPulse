@@ -183,14 +183,28 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         return null;
       }
     };
+    const readRawKey = (key: string): string | null => {
+      try {
+        return localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    };
     const payload = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       preferences: prefs,
       goals: readJsonKey('weekend_pulse_goals_v1'),
       gear: readJsonKey('weekend_pulse_gear_v1'),
       privacyZones: readJsonKey('weekend_pulse_privacy_zones_v1'),
       segments: readJsonKey('weekend_pulse_segments_v1'),
+      crew: readJsonKey('weekend_pulse_crew_v1'),
+      uiPrefs: {
+        autoDimSec: readRawKey('weekend_pulse_auto_dim_sec_v1'),
+        dimGpsAlert: readRawKey('weekend_pulse_dim_gps_alert_v1'),
+        cameraGrid: readRawKey('weekend_pulse_camera_grid_v1'),
+        autoStartCountdown: readRawKey('weekend_pulse_auto_start_countdown'),
+      },
     };
     const stamp = new Date().toISOString().slice(0, 10);
     const fileName = `weekend-pulse-settings-${stamp}.json`;
@@ -265,6 +279,31 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
           JSON.stringify(parsed.segments)
         );
         restored.push('segments');
+      }
+      if (Array.isArray(parsed.crew)) {
+        localStorage.setItem('weekend_pulse_crew_v1', JSON.stringify(parsed.crew));
+        restored.push('crew links');
+      }
+      if (
+        parsed.uiPrefs &&
+        typeof parsed.uiPrefs === 'object' &&
+        !Array.isArray(parsed.uiPrefs)
+      ) {
+        const ui = parsed.uiPrefs as Record<string, unknown>;
+        let uiCount = 0;
+        const setIfString = (key: string, val: unknown) => {
+          if (typeof val === 'string') {
+            localStorage.setItem(key, val);
+            uiCount += 1;
+          }
+        };
+        setIfString('weekend_pulse_auto_dim_sec_v1', ui.autoDimSec);
+        setIfString('weekend_pulse_dim_gps_alert_v1', ui.dimGpsAlert);
+        setIfString('weekend_pulse_camera_grid_v1', ui.cameraGrid);
+        setIfString('weekend_pulse_auto_start_countdown', ui.autoStartCountdown);
+        if (uiCount > 0) {
+          restored.push('field UI toggles');
+        }
       }
 
       if (restored.length === 0) {

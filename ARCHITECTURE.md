@@ -102,12 +102,13 @@ sequenceDiagram
 | **Primary Database** | Browser **IndexedDB** (`BayPelotonDB`) + `localStorage` | Server `./data/*.json` files + browser IndexedDB cache | Distributed cloud DBs (relational + spatial + object) |
 | **Auth & Security** | Zero mandatory login; in-memory YouTube OAuth | Server `scrypt` + HMAC Bearer Owner Passcode | Mandatory cloud account + RBAC |
 | **Sports & Wellness** | **10 sports** (`Ride`, `Run`, `Hike`, `Walk`, `E-Bike`, `Ski`, `Golf`, `Boat`, `Drive`, `Other`), RPE, **Wellness (1–5)** & **BP** | 8 sports (`Cycling`, `Hiking`, `Golf`, `Driving`, `Boating`, `Skiing`, `Running`, `Other`), Wellness & BP | 30+ sports, RPE, no BP/wellness readiness check-in |
-| **Live Tracking & Demo** | Live GPS/BLE (HR, Power, Cadence), **Route Simulator**, Ghost Pacer, Voice Splits, Auto/Manual Laps, Capacitor hooks | Live GPS + Routes API + **Ride Simulator** + BLE HR | Native CoreLocation/Foreground Service + ANT+/BLE |
-| **Maps & Route Planning** | Offline GeoJSON vector packs, **Personal SVG Heatmap**, **Offline Route Sketcher** (Turn-Cue GPX) | Google Maps JS + Routes API Builder | Global vector tiles (Mapbox) + route builder |
-| **Crew Federation** | **Crew Hub** (`bay-peloton-feed-v1` sync + route cloning via safe proxy + `team-links.json`) | **Team Hub** (`/api/team/feed` + route cloning + RSVP + 100-member leaderboard) | Social clubs, feed, kudos, global segments |
-| **Analytics Compute** | Splits, Auto/Manual Laps, Climbs+VAM, GAP, Z1–Z7, Real/Est Power (`NP`/`IF`/`TSS`), `CTL`/`ATL`/`TSB`, Local Segments | Distance/elevation totals, elevation/HR charts, leaderboards | Cloud segments, GAP, Relative Effort, Fitness/Freshness |
-| **Data Portability** | **GPX, TCX & binary `.FIT` import/export**, Turn-Cue & Reverse GPX, Merge 2 Trips, CSV, ZIP+SHA-256, PDF, **PNG Story Card**, HTML | JSON backup/restore, GPX/route share links | GPX, TCX, FIT, bulk export |
-| **Video & Comms** | **100× Canvas/MediaRecorder** + YouTube OAuth + **PTT Walkie-Talkie / 4-cam WebRTC** + **Discreet Safety Mode** | Canvas flyover video + YouTube OAuth | Photo/video feed attachments + Beacon SMS |
+| **Live Tracking & Demo** | Live GPS/BLE (HR `0x180D`, Power `0x1818`, Cadence `0x1816`), **Pocket Dim Mode**, **Back-to-Start compass**, **Max Trip Length**, **Route Simulator**, Ghost Pacer, Voice Splits, Auto/Manual Laps, Capacitor hooks | Live GPS + Routes API + **Ride Simulator** + BLE HR | Native CoreLocation/Foreground Service + ANT+/BLE |
+| **Maps & Route Planning** | Offline GeoJSON vector packs, **wheel/pinch/keyboard zoom + dynamic scale bar**, **Personal SVG Heatmap**, unit-aware **Offline Route Sketcher** (Turn-Cue GPX) | Google Maps JS + Routes API Builder | Global vector tiles (Mapbox) + route builder |
+| **Crew Federation** | **Crew Hub** (`bay-peloton-feed-v1` sync + route cloning via safe proxy + export/Share/import `team-links.json`) | **Team Hub** (`/api/team/feed` + route cloning + RSVP + 100-member leaderboard) | Social clubs, feed, kudos, global segments |
+| **Analytics Compute** | Splits, Auto/Manual Laps, Climbs+VAM, GAP, Z1–Z7, Real/Est Power (`NP`/`IF`/`TSS`), `CTL`/`ATL`/`TSB`, Local Segments, **Gear + Component Wear Logs** | Distance/elevation totals, elevation/HR charts, leaderboards | Cloud segments, GAP, Relative Effort, Fitness/Freshness |
+| **Data Portability** | **GPX, TCX & binary `.FIT` import/export** (privacy-trimmed), Turn-Cue & Reverse GPX, Merge 2 Trips, CSV, **ZIP+SHA-256**, **Settings JSON backup/restore**, **Reset Preferences**, **one-tap Share parity**, PDF, **PNG Story Card**, HTML | JSON backup/restore, GPX/route share links | GPX, TCX, FIT, bulk export |
+| **Media, Video & Comms** | Pinch/swipe gallery, single/batch **Move to trip** + **100× Canvas/MediaRecorder** + YouTube OAuth + **PTT Walkie-Talkie / 4-cam WebRTC** + **Multi-Room Chain Safety** + **Discreet Safety Mode** | Canvas flyover video + YouTube OAuth | Photo/video feed attachments + Beacon SMS |
+| **UX, Safeguards & Accessibility** | `ErrorBoundary`, `beforeunload`, `Protect Data` persistent storage, **6s Undo Delete**, inline Delete/Clear/Reset confirmations, `prefers-reduced-motion`, `aria-live`, `aria-current`, Skip link, `@media print`, PWA shortcuts | Basic responsive web UI | Native platform accessibility & dialogs |
 | **Monetization & Cost** | Free & open-source; near-zero infra | Free personal node ($0/weekend within Maps free cap) | Subscription paywall (`Premium`) |
 
 ---
@@ -149,6 +150,11 @@ sequenceDiagram
 | `weekend_pulse_last_backup_v1` | `localStorage` | Last ZIP or Transfer Relay backup timestamp & reminder state (`14-day` overdue nudge) |
 | `weekend_pulse_joined_rooms_v1` | `localStorage` | Saved simultaneous Virtual Safe Team room memberships (max `5` rooms) |
 | `weekend_pulse_hop_range_m_v1` | `localStorage` | Selected peer-to-peer safe hop range (`50 m`, `100 m`, `200 m`, or `500 m`) |
+| `weekend_pulse_crew_v1` | `localStorage` | Saved **Crew Hub** friend node URLs (`bay-peloton-feed-v1`) |
+| `weekend_pulse_auto_dim_sec_v1` | `localStorage` | Auto-enter **Pocket Dim Mode** idle timer (seconds) on `TrackScreen` |
+| `weekend_pulse_dim_gps_alert_v1` | `localStorage` | **Pocket Dim Mode** GPS lock chime toggle on `TrackScreen` |
+| `weekend_pulse_camera_grid_v1` | `localStorage` | Rule-of-thirds camera viewfinder grid overlay toggle on `TrackScreen` |
+| `weekend_pulse_auto_start_countdown` | `localStorage` | Auto-start tracker toggle when a Live Room synchronized countdown hits zero |
 
 > **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), grouped **`Import / Export ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
 
@@ -170,11 +176,13 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **Offline Phone-to-Phone Mesh (No LTE/5G)** | Web browsers cannot run Wi-Fi Direct or Bluetooth LE mesh relays without internet | Install native Capacitor iOS/Android shell implementing `MeshRelay` plugin (Apple Multipeer Connectivity / Google Nearby Connections `P2P_CLUSTER`, ~50–100 m hops; or external LoRa/Meshtastic radios for multi-km trails) |
 | **Locked-Screen GPS / Safety** | iOS Safari suspends web GPS & mic after screen lock; OS privacy dots cannot be hidden | Wrap in a native Capacitor/iOS/Android shell with background location & push notifications |
-| **Closed-App Safety Alerts** | Parent monitor tab must stay open or allow browser notifications | Add Web Push (VAPID) + SMS provider (e.g., Twilio) |
+| **Closed-App Safety Alerts** | Parent monitor tab must stay open or allow browser notifications | Add Web Push (VAPID) + SMS provider (e.g., Twilio), or APNs Critical Alerts on native iOS |
+| **Storage Eviction (Safari ITP)** | `Protect Data` (`navigator.storage.persist()`) reduces risk, but Safari can still evict under low-disk pressure | Native SQLite / Documents directory + optional **iCloud/CloudKit** backup |
+| **Video Recap Encoding & Camera** | Browser Canvas + `MediaRecorder` (slower, 6–180s clamp, pauses on lock); WebRTC camera can drop in background | Native **AVFoundation / Metal** (5–10× faster 1080p/4K H.264/HEVC) & `AVCaptureSession` (multi-lens/HEIC/60fps) |
 | **Cross-Device Auto-Sync** | Manual 6-digit relay, ZIP file, or Settings JSON between devices | Add opt-in encrypted cloud backup (e.g., iCloud/CloudKit, Firestore, or Drive) |
 | **Large Live Video Rooms (>10 viewers)** | P2P WebRTC uploads 1 copy per viewer | Integrate an SFU/relay (LiveKit, Cloudflare Calls, or Mux) |
-| **Wearable Ecosystem** | Manual `.FIT`/`TCX`/`GPX` import + Web Bluetooth HR & Power (`0x1818`) | Add native CoreBluetooth + HealthKit / Apple Watch companion app or Garmin/Coros/Strava cloud bridge |
-| **Multi-User Segments & Clubs** | Solo local PRs only | Add opt-in shared room/club segment store on a hosted DB |
+| **Wearable Ecosystem** | Manual `.FIT`/`TCX`/`GPX` import + Web Bluetooth HR (`0x180D`), Power (`0x1818`) & Cadence (`0x1816`) (unsupported on iOS Safari) | Add native **CoreBluetooth** (`@capacitor-community/bluetooth-le`) + **HealthKit / Apple Watch** companion app or Garmin/Coros/Strava cloud bridge |
+| **Multi-User Segments & Clubs** | Solo local PRs + Crew Hub feed/route cloning only | Add opt-in shared room/club segment store on a hosted DB |
 
 ---
 

@@ -24,16 +24,17 @@ flowchart LR
 
 ## Why Convert? What Improves on Native iPhone
 
-| Priority | Improvement | Capacitor Wrapper | Pure Swift / SwiftUI |
-| :--- | :--- | :--- | :--- |
-| **Highest** | **Locked-screen GPS & elevation** | Background `CLLocationManager` plugin (no more Safari lock suspension) | Adds `CMAltimeter` barometer, motion-coprocessor auto-pause & best battery life |
-| **Highest** | **Bluetooth LE sensors (HR / Power / Cadence)** | `@capacitor-community/bluetooth-le` (iOS Safari lacks Web Bluetooth) | Native `CoreBluetooth` with instant background reconnect |
-| **High** | **Zero-eviction storage & native Photos** | Native SQLite / Filesystem + `PHPhotoLibrary` save | `SwiftData`/SQLite + optional **iCloud/CloudKit** auto-sync |
-| **High** | **Safety Mode closed-app alerts** | APNs Push / Critical Alerts via plugin | Full Critical Alerts (bypass Silent/Focus), reliable VoIP/PTT `AVAudioSession` |
-| **High** | **Hardware recap video encoding** | Still uses browser `MediaRecorder` unless bridged | **AVFoundation / Metal** (5–10× faster 1080p/4K H.264/HEVC, background finish) |
-| **Medium** | **Offline phone-to-phone mesh (zero LTE)** | `MeshRelayPlugin.swift` (Multipeer Connectivity, ~30–100 m hops) | Full Multipeer + background BLE + LoRa/Meshtastic SDK |
-| **Medium** | **Lock Screen, Action Button & Watch** | Requires native Swift extension | **Live Activities / Dynamic Island**, Widgets, **Apple Watch**, **HealthKit** |
-| **Medium** | **Camera & Offline Vector Maps** | WebView camera/SVG maps | Native `AVCaptureSession` (multi-lens/HEIC/60fps) + 60fps Metal vector tiles |
+| Priority | Area | Current PWA Today | Capacitor Wrapper | Pure Swift / SwiftUI |
+| :--- | :--- | :--- | :--- | :--- |
+| **Highest** | **Locked-screen GPS & elevation** | Suspended by Safari on lock; uses Pocket Dim + Wake Lock | Background `CLLocationManager` plugin | Adds `CMAltimeter` barometer, motion auto-pause & best battery life |
+| **Highest** | **Bluetooth LE sensors (HR / Power / Cadence)** | Not supported on iOS Safari (no Web Bluetooth) | `@capacitor-community/bluetooth-le` | Native `CoreBluetooth` with instant background reconnect |
+| **High** | **Zero-eviction storage & native Photos** | IndexedDB (`Protect Data` helps, not guaranteed) | Native SQLite / Filesystem + `PHPhotoLibrary` save | `SwiftData`/SQLite + optional **iCloud/CloudKit** auto-sync |
+| **High** | **Safety Mode closed-app alerts** | Open tab required; locked screen suspends PTT/mic | APNs Push / Critical Alerts via plugin | Full Critical Alerts (bypass Silent/Focus), reliable VoIP/PTT `AVAudioSession` |
+| **High** | **Hardware recap video encoding** | Browser Canvas + `MediaRecorder` (6–180s clamp) | Same web encoder unless bridged | **AVFoundation / Metal** (5–10× faster 1080p/4K H.264/HEVC, background finish) |
+| **Medium** | **Offline phone-to-phone mesh (zero LTE)** | Impossible in browser | `MeshRelayPlugin.swift` (Multipeer, ~30–100 m hops) | Full Multipeer + background BLE + LoRa/Meshtastic SDK |
+| **Medium** | **Lock Screen, Action Button & Watch** | Not supported | Requires native Swift extension | **Live Activities / Dynamic Island**, Widgets, **Apple Watch**, **HealthKit** |
+| **Medium** | **Camera & Offline Vector Maps** | WebRTC `getUserMedia` + SVG GeoJSON packs | WebView camera/SVG maps | Native `AVCaptureSession` (multi-lens/HEIC/60fps) + 60fps Metal vector tiles |
+| **Medium** | **Feel & All-Day Battery Life** | Very good; minor WebView overhead | Great UI parity, moderate WebView draw | **120Hz ProMotion**, lowest idle GPS drain (all-day rides/hikes) |
 
 > **Recommended path:** Start with the **Capacitor iOS shell** (Sections 1–6 below) to unlock background GPS, CoreBluetooth sensors, native haptics, and optional Multipeer mesh immediately while keeping the single React codebase. Only rewrite core modules in **Swift / SwiftUI** if you need **AVFoundation** 4K video speed, **Apple Watch / HealthKit**, **Dynamic Island Live Activities**, or **all-day century-ride battery efficiency**.
 
