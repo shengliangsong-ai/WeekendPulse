@@ -509,6 +509,42 @@ export function TripsScreen({
     window.setTimeout(() => setSyncNotice(null), 4000);
   };
 
+  if (syncModalOpen) {
+    return (
+      <SyncDevicesModal
+        open={syncModalOpen}
+        initialTab={syncModalTab}
+        incomingLink={initialSyncLink}
+        onConsumeIncomingLink={onConsumeSyncLink}
+        sessions={sessions}
+        checkedIds={checkedIds}
+        savedVideoIds={savedVideoIds}
+        includeVideos={includeVideosInTransfer}
+        onToggleIncludeVideos={setIncludeVideosInTransfer}
+        onClose={() => setSyncModalOpen(false)}
+        onImportSuccess={async () => {
+          await loadTrips();
+        }}
+        onOpenSession={(tripId) => onSelectSession(tripId)}
+        onNotice={(text) => {
+          setSyncNotice(text);
+          window.setTimeout(() => setSyncNotice(null), 8000);
+        }}
+        onVideosCleared={async (removedClips, removedRecaps) => {
+          const remainingKeys = await idbCache.getVideoKeys().catch(() => [] as string[]);
+          setSavedVideoIds(new Set(remainingKeys));
+          const totalRemoved = removedClips + removedRecaps;
+          setSyncNotice(
+            totalRemoved > 0
+              ? `Removed ${removedClips} clip(s) and ${removedRecaps} recap video(s) from this device.`
+              : 'No video clips or recap videos found to clear for those trips.'
+          );
+          window.setTimeout(() => setSyncNotice(null), 4000);
+        }}
+      />
+    );
+  }
+
   if (selectedSessionId) {
     return (
       <TripSummaryView
@@ -1447,37 +1483,6 @@ export function TripsScreen({
           </button>
         </div>
       )}
-      <SyncDevicesModal
-        open={syncModalOpen}
-        initialTab={syncModalTab}
-        incomingLink={initialSyncLink}
-        onConsumeIncomingLink={onConsumeSyncLink}
-        sessions={sessions}
-        checkedIds={checkedIds}
-        savedVideoIds={savedVideoIds}
-        includeVideos={includeVideosInTransfer}
-        onToggleIncludeVideos={setIncludeVideosInTransfer}
-        onClose={() => setSyncModalOpen(false)}
-        onImportSuccess={async () => {
-          await loadTrips();
-        }}
-        onOpenSession={(tripId) => onSelectSession(tripId)}
-        onNotice={(text) => {
-          setSyncNotice(text);
-          window.setTimeout(() => setSyncNotice(null), 8000);
-        }}
-        onVideosCleared={async (removedClips, removedRecaps) => {
-          const remainingKeys = await idbCache.getVideoKeys().catch(() => [] as string[]);
-          setSavedVideoIds(new Set(remainingKeys));
-          const totalRemoved = removedClips + removedRecaps;
-          setSyncNotice(
-            totalRemoved > 0
-              ? `Removed ${removedClips} clip(s) and ${removedRecaps} recap video(s) from this device.`
-              : 'No video clips or recap videos found to clear for those trips.'
-          );
-          window.setTimeout(() => setSyncNotice(null), 4000);
-        }}
-      />
     </div>
   );
 }

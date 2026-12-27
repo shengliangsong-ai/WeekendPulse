@@ -803,9 +803,102 @@ async function startServer() {
     });
   });
 
+  const serveRelayBlob = (
+    req: express.Request,
+    res: express.Response,
+    slotId: string,
+    blobPath: string,
+    _meta: RelayMeta,
+    downloadFilename: string,
+    isEncrypted: boolean
+  ): void => {
+    let fileSize = 0;
+    try {
+      fileSize = fs.statSync(blobPath).size;
+    } catch {
+      res.status(404).json({error: 'Transfer payload missing or already deleted.'});
+      return;
+    }
+    if (fileSize <= 0) {
+      res.status(404).json({error: 'Transfer payload is empty.'});
+      return;
+    }
+
+    const rawOffset = req.query.offset;
+    const rawLength = req.query.length;
+    const isRanged = rawOffset !== undefined || rawLength !== undefined;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', isEncrypted ? 'application/octet-stream' : 'application/zip');
+    res.setHeader('X-WP-Encrypted', isEncrypted ? '1' : '0');
+    res.setHeader('X-WP-Bytes', String(fileSize));
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${downloadFilename}"`
+    );
+
+    if (isRanged) {
+      const offset = Number(rawOffset ?? 0);
+      const maxLen = MAX_RELAY_CHUNK_BYTES;
+      const requestedLen = rawLength !== undefined ? Number(rawLength) : maxLen;
+      if (
+        !Number.isInteger(offset) ||
+        offset < 0 ||
+        offset >= fileSize ||
+        !Number.isInteger(requestedLen) ||
+        requestedLen <= 0 ||
+        requestedLen > maxLen
+      ) {
+        res.status(400).json({error: 'Invalid download slice range.'});
+        return;
+      }
+      const end = Math.min(fileSize - 1, offset + requestedLen - 1);
+      const sliceLen = end - offset + 1;
+      res.setHeader('Content-Length', String(sliceLen));
+      res.setHeader('X-WP-Slice-Start', String(offset));
+      res.setHeader('X-WP-Slice-End', String(end));
+
+      const stream = fs.createReadStream(blobPath, {start: offset, end});
+      stream.once('error', (err) => {
+        console.error(`Relay slice stream error (${slotId}):`, err);
+        if (!res.headersSent) {
+          res.status(500).json({error: 'Failed reading transfer slice from relay.'});
+        } else {
+          res.destroy(err);
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(fileSize));
+    let streamFailed = false;
+    const stream = fs.createReadStream(blobPath);
+    stream.once('error', (err) => {
+      streamFailed = true;
+      console.error(`Relay download stream error (${slotId}):`, err);
+      if (!res.headersSent) {
+        res.status(500).json({error: 'Failed reading encrypted transfer from relay.'});
+      } else {
+        res.destroy(err);
+      }
+    });
+    res.once('finish', () => {
+      if (!streamFailed && res.statusCode === 200 && !req.aborted) {
+        deleteRelaySlot(slotId);
+      }
+    });
+    req.once('close', () => {
+      if (!res.writableFinished) {
+        stream.destroy();
+      }
+    });
+    stream.pipe(res);
+  };
+
   app.get('/api/sync-relay/:code', (req, res) => {
     const ipKey = req.ip || req.socket.remoteAddress || 'local';
-    if (isRateLimited(relayDownloadHits, ipKey, 25)) {
+    if (isRateLimited(relayDownloadHits, ipKey, 80)) {
       res.status(429).json({
         error: 'Too many transfer download attempts. Please wait a few minutes and try again.',
       });
@@ -858,24 +951,39 @@ async function startServer() {
       return;
     }
 
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader(
-      'Content-Type',
-      meta.encrypted ? 'application/octet-stream' : 'application/zip'
+    serveRelayBlob(
+      req,
+      res,
+      code,
+      blobPath,
+      meta,
+      `weekend-pulse-sync-${code}.${meta.encrypted ? 'wpenc' : 'zip'}`,
+      Boolean(meta.encrypted)
     );
-    res.setHeader('X-WP-Encrypted', meta.encrypted ? '1' : '0');
-    if (meta.bytes > 0) {
-      res.setHeader('X-WP-Bytes', String(meta.bytes));
+  });
+
+  app.post('/api/sync-relay/:code/ack', (req, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!RELAY_CODE_RE.test(code)) {
+      res.status(400).json({error: 'Transfer code must be 6 digits.'});
+      return;
     }
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="weekend-pulse-sync-${code}.${meta.encrypted ? 'wpenc' : 'zip'}"`
-    );
-    res.sendFile(blobPath, (sendErr) => {
-      if (!sendErr && res.statusCode === 200 && res.writableFinished && !req.aborted) {
-        deleteRelaySlot(code);
-      }
-    });
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.json({ok: true});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind === 'pair') {
+      res.status(404).json({error: 'Transfer not found.'});
+      return;
+    }
+    if (meta.pickupTokenHash && !verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      res.status(403).json({error: 'Invalid pickup security token.'});
+      return;
+    }
+    deleteRelaySlot(code);
+    res.json({ok: true});
   });
 
   app.delete('/api/sync-relay/:code', (req, res) => {
@@ -1275,7 +1383,7 @@ async function startServer() {
 
   app.get('/api/sync-pair/:pairId/download', (req, res) => {
     const ipKey = req.ip || req.socket.remoteAddress || 'local';
-    if (isRateLimited(relayDownloadHits, ipKey, 25)) {
+    if (isRateLimited(relayDownloadHits, ipKey, 80)) {
       res.status(429).json({error: 'Too many download attempts.'});
       return;
     }
@@ -1310,21 +1418,39 @@ async function startServer() {
       return;
     }
 
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('X-WP-Encrypted', '1');
-    if (meta.bytes > 0) {
-      res.setHeader('X-WP-Bytes', String(meta.bytes));
-    }
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="weekend-pulse-pair-${pairId}.wpenc"`
+    serveRelayBlob(
+      req,
+      res,
+      pairId,
+      blobPath,
+      meta,
+      `weekend-pulse-pair-${pairId}.wpenc`,
+      true
     );
-    res.sendFile(blobPath, (sendErr) => {
-      if (!sendErr && res.statusCode === 200 && res.writableFinished && !req.aborted) {
-        deleteRelaySlot(pairId);
-      }
-    });
+  });
+
+  app.post('/api/sync-pair/:pairId/ack', (req, res) => {
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.json({ok: true});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      res.status(403).json({error: 'Invalid receiver token.'});
+      return;
+    }
+    deleteRelaySlot(pairId);
+    res.json({ok: true});
   });
 
   app.delete('/api/sync-pair/:pairId', (req, res) => {

@@ -1429,6 +1429,112 @@ async function downloadResponseBlobWithProgress(
   return blob;
 }
 
+const DOWNLOAD_SLICE_BYTES = 4 * 1024 * 1024; // 4 MB slices stay well under proxy limits
+
+async function readHttpErrorMessage(res: Response, fallback: string): Promise<string> {
+  const rawText = await res.text().catch(() => '');
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as {error?: string};
+      if (parsed?.error) return parsed.error;
+    } catch {
+      const snippet = rawText
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      if (snippet) return `${fallback} (HTTP ${res.status}: ${snippet})`;
+    }
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+async function downloadSliceWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  onSliceBytes?: (loaded: number, total: number) => void
+): Promise<{buf: ArrayBuffer; totalBytes: number}> {
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, {headers}, DEFAULT_TRANSFER_TIMEOUT_MS);
+      if (!res.ok) {
+        const msg = await readHttpErrorMessage(res, 'Failed downloading transfer chunk.');
+        const err = new Error(msg);
+        if (res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408) {
+          throw err;
+        }
+        throw err;
+      }
+      const headerTotal =
+        Number(res.headers.get('X-WP-Bytes') || '') ||
+        Number(res.headers.get('content-length') || '') ||
+        0;
+      const blob = await downloadResponseBlobWithProgress(res, onSliceBytes);
+      return {
+        buf: await blob.arrayBuffer(),
+        totalBytes: headerTotal > 0 ? headerTotal : blob.size,
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error('Network error while downloading chunk.');
+      if (
+        lastErr.message.includes('HTTP 400') ||
+        lastErr.message.includes('HTTP 403') ||
+        lastErr.message.includes('HTTP 404') ||
+        lastErr.message.includes('HTTP 410')
+      ) {
+        throw lastErr;
+      }
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 700 * attempt));
+      }
+    }
+  }
+  throw lastErr ?? new Error('Failed downloading transfer chunk.');
+}
+
+async function downloadArchiveReliable(
+  baseUrl: string,
+  ackUrl: string,
+  headers: Record<string, string>,
+  expectedBytes: number,
+  onBytes: (loaded: number, total: number) => void
+): Promise<{blob: Blob; encryptedHeader: string | null}> {
+  if (expectedBytes > DOWNLOAD_SLICE_BYTES) {
+    const chunks: ArrayBuffer[] = [];
+    let offset = 0;
+    let totalBytes = expectedBytes;
+    while (offset < totalBytes) {
+      const sliceLen = Math.min(DOWNLOAD_SLICE_BYTES, totalBytes - offset);
+      const sep = baseUrl.includes('?') ? '&' : '?';
+      const sliceUrl = `${baseUrl}${sep}offset=${offset}&length=${sliceLen}`;
+      const baseOffset = offset;
+      const {buf, totalBytes: srvTotal} = await downloadSliceWithRetry(
+        sliceUrl,
+        headers,
+        (loaded) => {
+          onBytes(Math.min(totalBytes, baseOffset + loaded), totalBytes);
+        }
+      );
+      totalBytes = srvTotal > 0 ? srvTotal : totalBytes;
+      chunks.push(buf);
+      offset += buf.byteLength;
+      onBytes(offset, totalBytes);
+      if (buf.byteLength === 0) break;
+    }
+    await fetch(ackUrl, {method: 'POST', headers}).catch(() => {});
+    return {blob: new Blob(chunks, {type: 'application/octet-stream'}), encryptedHeader: '1'};
+  }
+
+  const res = await fetchWithTimeout(baseUrl, {headers}, DEFAULT_TRANSFER_TIMEOUT_MS);
+  if (!res.ok) {
+    throw new Error(await readHttpErrorMessage(res, 'Failed downloading encrypted transfer.'));
+  }
+  const encryptedHeader = res.headers.get('X-WP-Encrypted');
+  const blob = await downloadResponseBlobWithProgress(res, onBytes);
+  return {blob, encryptedHeader};
+}
+
 export async function receiveSessionsFromTransferRelay(
   rawCode: string,
   security?: {
@@ -1467,30 +1573,29 @@ export async function receiveSessionsFromTransferRelay(
     receivedFiles: [],
   });
 
-  const res = await fetchWithTimeout(
-    resolveApiUrl(`/api/sync-relay/${code}`),
-    {headers},
-    DEFAULT_TRANSFER_TIMEOUT_MS
+  // Probe total bytes when available via ranged first slice vs single request
+  const baseUrl = resolveApiUrl(`/api/sync-relay/${code}`);
+  const ackUrl = resolveApiUrl(`/api/sync-relay/${code}/ack`);
+  const {blob: rawBlob, encryptedHeader} = await downloadArchiveReliable(
+    baseUrl,
+    ackUrl,
+    headers,
+    0,
+    (loaded, total) => {
+      const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
+      onStatus?.({
+        phase: 'downloading',
+        pct,
+        bytesReceived: loaded,
+        totalBytes: total,
+        completedFiles: 0,
+        totalFiles: 0,
+        receivedFiles: [],
+      });
+    }
   );
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as {error?: string};
-    throw new Error(errBody.error || `Unable to retrieve transfer ${code}.`);
-  }
-
-  const rawBlob = await downloadResponseBlobWithProgress(res, (loaded, total) => {
-    const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
-    onStatus?.({
-      phase: 'downloading',
-      pct,
-      bytesReceived: loaded,
-      totalBytes: total,
-      completedFiles: 0,
-      totalFiles: 0,
-      receivedFiles: [],
-    });
-  });
   const transferredBytes = rawBlob.size;
-  const serverFlag = res.headers.get('X-WP-Encrypted') === '1';
+  const serverFlag = encryptedHeader === '1';
   const headBytes = new Uint8Array(await rawBlob.slice(0, 48).arrayBuffer());
   const isEnc = serverFlag || isEncryptedPayloadBytes(headBytes);
 
@@ -1639,6 +1744,7 @@ export async function downloadAndImportPairedTransfer(
   receiveToken: string,
   encryptionKey: string,
   options?: {
+    expectedBytes?: number;
     onStatus?: (info: SyncReceiveProgress) => void;
   }
 ): Promise<{
@@ -1652,39 +1758,37 @@ export async function downloadAndImportPairedTransfer(
   receivedFiles: SyncReceivedFile[];
 }> {
   const onStatus = options?.onStatus;
+  const expectedBytes = options?.expectedBytes ?? 0;
   onStatus?.({
     phase: 'downloading',
     pct: 2,
     bytesReceived: 0,
-    totalBytes: 0,
+    totalBytes: expectedBytes,
     completedFiles: 0,
     totalFiles: 0,
     receivedFiles: [],
   });
 
-  const res = await fetchWithTimeout(
-    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`),
-    {
-      headers: {'X-Pickup-Token': receiveToken},
-    },
-    DEFAULT_TRANSFER_TIMEOUT_MS
+  const baseUrl = resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`);
+  const ackUrl = resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/ack`);
+  const {blob: encryptedBlob} = await downloadArchiveReliable(
+    baseUrl,
+    ackUrl,
+    {'X-Pickup-Token': receiveToken},
+    expectedBytes,
+    (loaded, total) => {
+      const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
+      onStatus?.({
+        phase: 'downloading',
+        pct,
+        bytesReceived: loaded,
+        totalBytes: total,
+        completedFiles: 0,
+        totalFiles: 0,
+        receivedFiles: [],
+      });
+    }
   );
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as {error?: string};
-    throw new Error(errBody.error || 'Failed downloading encrypted transfer.');
-  }
-  const encryptedBlob = await downloadResponseBlobWithProgress(res, (loaded, total) => {
-    const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
-    onStatus?.({
-      phase: 'downloading',
-      pct,
-      bytesReceived: loaded,
-      totalBytes: total,
-      completedFiles: 0,
-      totalFiles: 0,
-      receivedFiles: [],
-    });
-  });
   const transferredBytes = encryptedBlob.size;
 
   onStatus?.({

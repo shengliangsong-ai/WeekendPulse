@@ -1,4 +1,5 @@
 import {
+  ArrowLeft,
   ArrowLeftRight,
   Camera,
   CheckCircle2,
@@ -179,6 +180,7 @@ export function SyncDevicesModal({
   const [showReceivedFiles, setShowReceivedFiles] = useState(false);
   const pairSessionRef = useRef<ReceivePairingSession | null>(null);
   const importedPairRef = useRef<string | null>(null);
+  const lastReadyBytesRef = useRef<number>(0);
   const isOpenRef = useRef(open);
   const onImportSuccessRef = useRef(onImportSuccess);
   const onNoticeRef = useRef(onNotice);
@@ -337,6 +339,8 @@ export function SyncDevicesModal({
     setScannerOpen(false);
     setSendScope('default');
     setOversizedRetryKind(null);
+    lastReadyBytesRef.current = 0;
+    window.scrollTo({top: 0});
 
     if (incomingLink) {
       if (incomingLink.kind === 'pair') {
@@ -497,16 +501,17 @@ export function SyncDevicesModal({
     let pollStopped = false;
     let timer = 0;
 
-    const runPairedImport = async () => {
+    const runPairedImport = async (targetPair: ReceivePairingSession, expectedBytes: number) => {
       const isStillActive = () =>
-        isOpenRef.current && importedPairRef.current === currentPair.pairId;
+        isOpenRef.current && importedPairRef.current === targetPair.pairId;
 
+      lastReadyBytesRef.current = expectedBytes;
       setPairStatus('downloading');
       setReceiveProgress({
         phase: 'downloading',
         pct: 2,
         bytesReceived: 0,
-        totalBytes: 0,
+        totalBytes: expectedBytes,
         completedFiles: 0,
         totalFiles: 0,
         receivedFiles: [],
@@ -514,10 +519,11 @@ export function SyncDevicesModal({
       setError(null);
       try {
         const imported = await downloadAndImportPairedTransfer(
-          currentPair.pairId,
-          currentPair.receiveToken,
-          currentPair.encryptionKey,
+          targetPair.pairId,
+          targetPair.receiveToken,
+          targetPair.encryptionKey,
           {
+            expectedBytes,
             onStatus: (info) => {
               if (isStillActive()) setReceiveProgress(info);
             },
@@ -561,7 +567,7 @@ export function SyncDevicesModal({
           importedPairRef.current = currentPair.pairId;
           pollStopped = true;
           window.clearInterval(timer);
-          void runPairedImport();
+          void runPairedImport(currentPair, status.bytes || status.expectedBytes || 0);
         }
       } catch (err) {
         if (!pollStopped) {
@@ -893,38 +899,97 @@ export function SyncDevicesModal({
         : formatBytes(activeSendProgress.totalBytes)
       : `${activeSendProgress.pct}%`;
 
-  const renderSendProgressBar = () => (
-    <div
-      className="rounded-xl border border-emerald-200 bg-white p-3 space-y-2"
-      aria-live="polite"
-    >
-      <div className="flex items-center justify-between gap-2 text-xs">
-        <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5 min-w-0">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
-          <span className="truncate">{sendProgressLabel}</span>
-        </span>
-        <span className="font-mono text-[11px] font-semibold text-slate-600 tabular-nums shrink-0">
-          {sendProgressBytesLabel}
-        </span>
-      </div>
+  const handleRetryPairedDownload = async () => {
+    const active = pairSessionRef.current ?? pairSession;
+    if (!active) {
+      void startReceivePairing();
+      return;
+    }
+    importedPairRef.current = active.pairId;
+    const expectedBytes = lastReadyBytesRef.current;
+    setPairStatus('downloading');
+    setReceiveProgress({
+      phase: 'downloading',
+      pct: 2,
+      bytesReceived: 0,
+      totalBytes: expectedBytes,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
+    setError(null);
+    try {
+      const imported = await downloadAndImportPairedTransfer(
+        active.pairId,
+        active.receiveToken,
+        active.encryptionKey,
+        {
+          expectedBytes,
+          onStatus: (info) => {
+            if (isOpenRef.current) setReceiveProgress(info);
+          },
+        }
+      );
+      if (!isOpenRef.current) return;
+      pairSessionRef.current = null;
+      setPairStatus('done');
+      setReceiveCompleted(imported);
+      setShowReceivedFiles((imported.receivedFiles?.length ?? 0) <= 8);
+      setReceiveProgress(null);
+      await onImportSuccessRef.current(imported);
+      onNoticeRef.current(formatImportSummary(imported));
+    } catch (importErr) {
+      if (!isOpenRef.current) return;
+      setReceiveProgress(null);
+      setPairStatus('error');
+      setError(
+        importErr instanceof Error
+          ? importErr.message
+          : 'Failed decrypting or importing transfer.'
+      );
+    }
+  };
+
+  const renderSendProgressBar = () => {
+    const isIndeterminate =
+      activeSendProgress.phase === 'preparing' ||
+      activeSendProgress.phase === 'encrypting' ||
+      activeSendProgress.phase === 'finalizing';
+    return (
       <div
-        className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden"
-        role="progressbar"
-        aria-label={sendProgressLabel}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.max(0, Math.min(100, activeSendProgress.pct))}
+        className="rounded-xl border-2 border-emerald-400 bg-emerald-50/70 p-3.5 space-y-2.5 shadow-xs"
+        aria-live="polite"
       >
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-slate-900 inline-flex items-center gap-1.5 min-w-0">
+            <Loader2 className="w-4 h-4 animate-spin text-emerald-700 shrink-0" />
+            <span className="truncate">{sendProgressLabel}</span>
+          </span>
+          <span className="font-mono text-xs font-bold text-emerald-900 tabular-nums shrink-0">
+            {sendProgressBytesLabel}
+          </span>
+        </div>
         <div
-          className="h-full rounded-full bg-emerald-600 transition-all duration-150"
-          style={{width: `${Math.max(4, Math.min(100, activeSendProgress.pct))}%`}}
-        />
+          className="w-full h-3 rounded-full bg-white border border-emerald-200 overflow-hidden"
+          role="progressbar"
+          aria-label={sendProgressLabel}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.max(0, Math.min(100, activeSendProgress.pct))}
+        >
+          <div
+            className={`h-full rounded-full bg-emerald-600 transition-all duration-150 ${
+              isIndeterminate ? 'animate-pulse' : ''
+            }`}
+            style={{width: `${Math.max(6, Math.min(100, activeSendProgress.pct))}%`}}
+          />
+        </div>
+        <p className="text-[11px] text-slate-700">
+          Keep this screen open until the encrypted transfer finishes.
+        </p>
       </div>
-      <p className="text-[11px] text-slate-500">
-        Keep this screen open until the encrypted transfer finishes.
-      </p>
-    </div>
-  );
+    );
+  };
 
   const renderReceiveProgressPanel = (status: SyncReceiveProgress) => {
     const phaseLabel = formatReceivePhaseLabel(status);
@@ -1005,41 +1070,40 @@ export function SyncDevicesModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-      onClick={handleCloseClick}
-      role="dialog"
-      aria-modal="true"
+    <section
+      className="max-w-2xl mx-auto px-4 py-4 sm:py-6 space-y-4"
       aria-labelledby="sync-devices-title"
     >
-      <div
-        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl p-5 space-y-4"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3
-              id="sync-devices-title"
-              className="text-lg font-bold text-slate-900 flex items-center gap-2"
-            >
-              <ArrowLeftRight className="w-5 h-5 text-amber-600" />
-              Sync Devices
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-emerald-600" />
-              End-to-end encrypted · one-time pickup · Phone ↔ Computer ↔ Phone
-            </p>
-          </div>
+      <div className="rounded-2xl border border-slate-200 bg-white shadow-xs p-4 sm:p-5 space-y-4">
+        {/* Top Bar (Full-page inline view, no pop-up overlay) */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
             disabled={busy || revokingSend || pairStatus === 'downloading'}
             onClick={handleCloseClick}
-            aria-label="Close Sync Devices"
-            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+            className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 disabled:opacity-40"
           >
-            <X className="w-5 h-5" />
+            <ArrowLeft className="w-4 h-4" />
+            Back to Trips
           </button>
+          <span className="text-[11px] text-slate-500 inline-flex items-center gap-1 font-medium">
+            <Lock className="w-3.5 h-3.5 text-emerald-600" />
+            End-to-end encrypted
+          </span>
+        </div>
+
+        {/* Title */}
+        <div>
+          <h2
+            id="sync-devices-title"
+            className="text-xl font-bold text-slate-900 flex items-center gap-2"
+          >
+            <ArrowLeftRight className="w-5 h-5 text-amber-600" />
+            Sync Devices
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            One-time encrypted pickup · Phone ↔ Computer ↔ Phone
+          </p>
         </div>
 
         {/* Mode Tabs */}
@@ -1414,7 +1478,17 @@ export function SyncDevicesModal({
                 )}
 
               {pairStatus === 'error' && (
-                <div className="py-6 flex flex-col items-center gap-2.5">
+                <div className="py-5 flex flex-wrap items-center justify-center gap-2.5">
+                  {lastReadyBytesRef.current > 0 && pairSession && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryPairedDownload()}
+                      className="min-h-[40px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry Download
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void startReceivePairing()}
@@ -1801,6 +1875,6 @@ export function SyncDevicesModal({
           </div>
         )}
       </div>
-    </div>
+    </section>
   );
 }
