@@ -23,6 +23,7 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   getBackupReminderState,
   loadLastBackupInfo,
+  type LastBackupInfo,
 } from '../services/backupStatus';
 import {copyTextToClipboard} from '../services/clipboard';
 import {
@@ -108,6 +109,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const [privacyZones, setPrivacyZones] = useState<PrivacyZoneConfig[]>(() =>
     loadPrivacyZones()
   );
+  const [lastBackup, setLastBackup] = useState<LastBackupInfo | null>(() => loadLastBackupInfo());
   const [pzLabel, setPzLabel] = useState('Home');
   const [pzLat, setPzLat] = useState('');
   const [pzLng, setPzLng] = useState('');
@@ -150,7 +152,12 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
       setPowerDevice(snap.powerDeviceName ?? null);
       setCadenceDevice(snap.cadenceDeviceName ?? null);
     });
-    return unsub;
+    const onBackupUpdated = () => setLastBackup(loadLastBackupInfo());
+    window.addEventListener('wp-backup-updated', onBackupUpdated);
+    return () => {
+      unsub();
+      window.removeEventListener('wp-backup-updated', onBackupUpdated);
+    };
   }, [refreshSystemState]);
 
   const handleRequestPersistentStorage = async () => {
@@ -1126,7 +1133,7 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
         )}
 
         {(() => {
-          const backup = getBackupReminderState(loadLastBackupInfo(), tripStorage.length);
+          const backup = getBackupReminderState(lastBackup, tripStorage.length);
           return (
             <div
               className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-center gap-2 ${
@@ -1140,6 +1147,15 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
             </div>
           );
         })()}
+
+        {quota && quota.quotaBytes > 0 && quota.percentUsed >= 80 && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-900"
+          >
+            Storage is {Math.round(quota.percentUsed)}% full — back up your trips and clear old video clips below to free space.
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <button

@@ -187,6 +187,16 @@ export async function resolveElevation(params: {
     };
   }
 
+  const fetchElevationWithTimeout = async (url: string, timeoutMs = 8_000): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {signal: controller.signal});
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
   if (
     allowOnlineGoogleElevation &&
     typeof navigator !== 'undefined' &&
@@ -195,7 +205,7 @@ export async function resolveElevation(params: {
   ) {
     lastRemoteLookupMs = Date.now();
     try {
-      const res = await fetch(
+      const res = await fetchElevationWithTimeout(
         resolveApiUrl(
           `/api/elevation?lat=${encodeURIComponent(latitude.toFixed(5))}&lng=${encodeURIComponent(
             longitude.toFixed(5)
@@ -290,7 +300,11 @@ export async function runElevationDiagnostic(
   }
 
   try {
-    const res = await fetch(resolveApiUrl('/api/elevation?lat=37.8266&lng=-122.4995'));
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8_000);
+    const res = await fetch(resolveApiUrl('/api/elevation?lat=37.8266&lng=-122.4995'), {
+      signal: controller.signal,
+    }).finally(() => window.clearTimeout(timer));
     const body = (await res.json()) as {
       ok?: boolean;
       status?: string;
@@ -380,13 +394,16 @@ export async function backfillPointsElevation(
       navigator.onLine
     ) {
       try {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 8_000);
         const res = await fetch(
           resolveApiUrl(
             `/api/elevation?lat=${encodeURIComponent(
               pt.latitude.toFixed(5)
             )}&lng=${encodeURIComponent(pt.longitude.toFixed(5))}`
-          )
-        );
+          ),
+          {signal: controller.signal}
+        ).finally(() => window.clearTimeout(timer));
         const body = (await res.json()) as {
           ok?: boolean;
           status?: string;

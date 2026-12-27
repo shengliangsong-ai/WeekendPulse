@@ -10,6 +10,7 @@ import {
   QrCode,
   RefreshCw,
   Send,
+  Share2,
   ShieldCheck,
   Trash2,
   X,
@@ -135,6 +136,7 @@ export function SyncDevicesModal({
   const [confirmClearVideos, setConfirmClearVideos] = useState(false);
   const [revokingSend, setRevokingSend] = useState(false);
   const [oversizedRetryKind, setOversizedRetryKind] = useState<'pair' | 'relay' | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const unsyncedSessions = useMemo(
     () => (open ? getUnsyncedSessions(sessions) : []),
@@ -150,6 +152,16 @@ export function SyncDevicesModal({
 
   const canSendNow = targetSessionIds.length > 0 || includeSettings;
   const missingNativeApiUrl = isNativeApp() && !getConfiguredApiBaseUrl();
+  const canNativeShare =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleShareUrl = async (url: string, title: string) => {
+    try {
+      await navigator.share({title, url});
+    } catch {
+      // User cancelled or share sheet unavailable
+    }
+  };
 
   // Live 1s countdown clock when an active QR code is shown + auto-expire at 00:00
   useEffect(() => {
@@ -556,6 +568,8 @@ export function SyncDevicesModal({
       return;
     }
     const excludeVideos = overrideExcludeVideos ?? !includeVideos;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setBusy(true);
     setProgress(0);
     setError(null);
@@ -570,6 +584,7 @@ export function SyncDevicesModal({
           excludeVideos,
           includeSettings,
           onProgress: setProgress,
+          signal: controller.signal,
         }
       );
       setPairSentDone(res);
@@ -581,11 +596,16 @@ export function SyncDevicesModal({
         } (${(res.bytes / (1024 * 1024)).toFixed(2)} MB).`
       );
     } catch (err) {
-      if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
-        setOversizedRetryKind('pair');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        onNotice('Upload cancelled.');
+      } else {
+        if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
+          setOversizedRetryKind('pair');
+        }
+        setError(err instanceof Error ? err.message : 'Failed sending trips.');
       }
-      setError(err instanceof Error ? err.message : 'Failed sending trips.');
     } finally {
+      uploadAbortRef.current = null;
       setBusy(false);
       setProgress(null);
     }
@@ -597,6 +617,8 @@ export function SyncDevicesModal({
       return;
     }
     const excludeVideos = overrideExcludeVideos ?? !includeVideos;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setBusy(true);
     setProgress(0);
     setError(null);
@@ -607,6 +629,7 @@ export function SyncDevicesModal({
         excludeVideos,
         includeSettings,
         onProgress: setProgress,
+        signal: controller.signal,
       });
       const shareUrl = `${getShareOrigin()}/?sync=${res.code}#k=${encodeURIComponent(
         res.encryptionKey
@@ -627,11 +650,16 @@ export function SyncDevicesModal({
       });
       setCopiedSendLink(false);
     } catch (err) {
-      if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
-        setOversizedRetryKind('relay');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        onNotice('Upload cancelled.');
+      } else {
+        if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
+          setOversizedRetryKind('relay');
+        }
+        setError(err instanceof Error ? err.message : 'Unable to create encrypted transfer.');
       }
-      setError(err instanceof Error ? err.message : 'Unable to create encrypted transfer.');
     } finally {
+      uploadAbortRef.current = null;
       setBusy(false);
       setProgress(null);
     }
@@ -930,6 +958,16 @@ export function SyncDevicesModal({
                         <Copy className="w-3.5 h-3.5" />
                         {copiedPairLink ? 'Copied Pairing Link' : 'Copy Pairing Link'}
                       </button>
+                      {canNativeShare && (
+                        <button
+                          type="button"
+                          onClick={() => void handleShareUrl(pairLink, 'Weekend Pulse Pairing Link')}
+                          className="min-h-[38px] px-3.5 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-900 hover:bg-sky-100 inline-flex items-center gap-1.5"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          Share Link
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={pairStatus !== 'waiting'}
@@ -980,6 +1018,12 @@ export function SyncDevicesModal({
                   type="text"
                   value={manualReceiveInput}
                   onChange={(e) => setManualReceiveInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !busy && manualReceiveInput.trim()) {
+                      e.preventDefault();
+                      void handleManualReceiveSubmit();
+                    }
+                  }}
                   placeholder="https://…/?sync=123456#k=…"
                   className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
                 />
@@ -1098,14 +1142,17 @@ export function SyncDevicesModal({
                   </button>
                   <button
                     type="button"
-                    disabled={busy}
                     onClick={() => {
+                      if (busy) {
+                        uploadAbortRef.current?.abort();
+                        return;
+                      }
                       setActiveTargetPair(null);
                       setPairCheckStatus('idle');
                     }}
                     className="min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
-                    Cancel Pairing
+                    {busy ? 'Cancel Upload' : 'Cancel Pairing'}
                   </button>
                 </div>
               </div>
@@ -1146,6 +1193,17 @@ export function SyncDevicesModal({
                   </button>
                 </div>
 
+                {busy && (
+                  <button
+                    type="button"
+                    onClick={() => uploadAbortRef.current?.abort()}
+                    className="w-full min-h-[38px] px-3 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Cancel Upload
+                  </button>
+                )}
+
                 <div className="rounded-xl border border-slate-200 p-3 space-y-2">
                   <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
                     <Link2 className="w-3.5 h-3.5 text-slate-500" />
@@ -1156,6 +1214,12 @@ export function SyncDevicesModal({
                       type="text"
                       value={pastePairInput}
                       onChange={(e) => setPastePairInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !busy && pastePairInput.trim()) {
+                          e.preventDefault();
+                          handleApplyPastedPairLink();
+                        }
+                      }}
                       placeholder="https://…/?pair=…#k=…"
                       className="flex-1 min-w-0 min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
                     />
@@ -1223,20 +1287,34 @@ export function SyncDevicesModal({
                 )}
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   {!sendExpired && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(relayResult.shareUrl);
-                        if (ok) {
-                          setCopiedSendLink(true);
-                          window.setTimeout(() => setCopiedSendLink(false), 2000);
-                        }
-                      }}
-                      className="min-h-[38px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      {copiedSendLink ? 'Copied Link' : 'Copy Encrypted Sync Link'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(relayResult.shareUrl);
+                          if (ok) {
+                            setCopiedSendLink(true);
+                            window.setTimeout(() => setCopiedSendLink(false), 2000);
+                          }
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedSendLink ? 'Copied Link' : 'Copy Encrypted Sync Link'}
+                      </button>
+                      {canNativeShare && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleShareUrl(relayResult.shareUrl, 'Weekend Pulse Encrypted Sync Link')
+                          }
+                          className="min-h-[38px] px-3.5 rounded-xl border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-900 hover:bg-sky-100 inline-flex items-center gap-1.5"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          Share
+                        </button>
+                      )}
+                    </>
                   )}
                   {confirmClearVideos ? (
                     <>

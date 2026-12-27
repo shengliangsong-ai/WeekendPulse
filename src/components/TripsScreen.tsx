@@ -40,7 +40,11 @@ import {
   importTcxFileToTrackingSession,
 } from '../services/syncArchiveService';
 import type {ParsedSyncLink} from '../services/syncCrypto';
-import {isTripSynced, loadSyncedTripTimestamps} from '../services/syncSettingsBundle';
+import {
+  isTripSynced,
+  loadSyncedTripTimestamps,
+  removeSyncedTripIds,
+} from '../services/syncSettingsBundle';
 import {
   getBackupReminderState,
   loadLastBackupInfo,
@@ -133,6 +137,7 @@ export function TripsScreen({
   const [syncedTripMap, setSyncedTripMap] = useState<Record<string, number>>(() =>
     loadSyncedTripTimestamps()
   );
+  const [storageWarningPct, setStorageWarningPct] = useState<number | null>(null);
   const ioMenuRef = useRef<HTMLDivElement | null>(null);
 
   const importZipRef = useRef<HTMLInputElement | null>(null);
@@ -183,7 +188,17 @@ export function TripsScreen({
     await Promise.all(
       trips.map((t) => idbCache.deleteTrackingSessionCascade(t.id).catch(() => {}))
     );
+    removeSyncedTripIds(trips.map((t) => t.id));
   }, []);
+
+  useEffect(() => {
+    void idbCache
+      .getStorageQuota()
+      .then((q) => {
+        setStorageWarningPct(q.quotaBytes > 0 && q.percentUsed >= 80 ? Math.round(q.percentUsed) : null);
+      })
+      .catch(() => {});
+  }, [sessions.length]);
 
   useEffect(() => {
     return () => {
@@ -197,6 +212,7 @@ export function TripsScreen({
         for (const t of trips) {
           void idbCache.deleteTrackingSessionCascade(t.id).catch(() => {});
         }
+        removeSyncedTripIds(trips.map((t) => t.id));
       }
     };
   }, []);
@@ -643,6 +659,25 @@ export function TripsScreen({
               </button>
             )}
 
+            {checkedIds.size === 0 &&
+              (() => {
+                const unsyncedIds = sessions
+                  .filter((t) => !isTripSynced(t, syncedTripMap))
+                  .map((t) => t.id);
+                if (unsyncedIds.length === 0 || unsyncedIds.length === sessions.length) {
+                  return null;
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds(new Set(unsyncedIds))}
+                    className="min-h-[42px] px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 inline-flex items-center gap-1.5"
+                  >
+                    Select Unsynced ({unsyncedIds.length})
+                  </button>
+                );
+              })()}
+
             <button
               type="button"
               disabled={busyZip}
@@ -820,6 +855,27 @@ export function TripsScreen({
             </div>
           );
         })()}
+
+        {storageWarningPct !== null && (
+          <div
+            role="alert"
+            className="mt-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-900"
+          >
+            <span className="font-medium">
+              Browser storage is {storageWarningPct}% full — sync your trips and clear old videos to keep saving reliably.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSyncModalTab('send');
+                setSyncModalOpen(true);
+              }}
+              className="min-h-[28px] px-2.5 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-800 shrink-0"
+            >
+              Sync &amp; Free Space
+            </button>
+          </div>
+        )}
 
         {/* Manual Activity Entry (Indoor / No-GPS Workouts) */}
         {showManualForm && (

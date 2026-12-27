@@ -92,7 +92,7 @@ export default defineConfig(() => {
           clientsClaim: true,
           skipWaiting: true,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
           runtimeCaching: [
             {
               urlPattern: /^\/src\/assets\/images\/.*/i,

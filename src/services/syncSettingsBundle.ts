@@ -184,6 +184,25 @@ export function markTripIdsSynced(sessionIds: string[]): void {
   }
 }
 
+export function removeSyncedTripIds(sessionIds: string[]): void {
+  if (sessionIds.length === 0) return;
+  try {
+    const existing = loadSyncedTripTimestamps();
+    let changed = false;
+    for (const id of sessionIds) {
+      if (id in existing) {
+        delete existing[id];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    localStorage.setItem(SYNCED_TRIP_MAP_KEY, JSON.stringify(existing));
+    window.dispatchEvent(new CustomEvent('wp-synced-trips-updated'));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function isTripSynced(
   session: TrackingSession,
   syncedMap: Record<string, number>

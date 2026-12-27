@@ -245,6 +245,7 @@ export async function exportSessionsToZipArchive(
 
   if (exportedIds.length > 0) {
     recordBackupTimestamp('zip', exportedIds.length);
+    markTripIdsSynced(exportedIds);
   }
 
   return {
@@ -893,24 +894,74 @@ export async function estimateArchiveBytes(
   return {totalBytes, hasVideos};
 }
 
+const DEFAULT_CONTROL_TIMEOUT_MS = 25_000;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 90_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_CONTROL_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      window.clearTimeout(timer);
+      throw new DOMException('Transfer cancelled.', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+  }
+  try {
+    return await fetch(url, {...init, signal: controller.signal});
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Request timed out on this connection. Check your network and retry.');
+    }
+    if (externalSignal?.aborted) {
+      throw new DOMException('Transfer cancelled.', 'AbortError');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 async function uploadChunkWithRetry(
   url: string,
   chunk: Blob,
   uploadToken: string,
   chunkIndex: number,
-  totalChunks: number
+  totalChunks: number,
+  signal?: AbortSignal
 ): Promise<void> {
   let lastErr: Error | null = null;
   for (let attempt = 1; attempt <= MAX_CHUNK_UPLOAD_ATTEMPTS; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('Transfer cancelled.', 'AbortError');
+    }
     try {
-      const chunkRes = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Upload-Token': uploadToken,
+      const chunkRes = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Upload-Token': uploadToken,
+          },
+          body: chunk,
         },
-        body: chunk,
-      });
+        DEFAULT_TRANSFER_TIMEOUT_MS,
+        signal
+      );
       if (chunkRes.ok) return;
       const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
       // Don't retry client auth/validation errors (4xx except 408/429)
@@ -926,6 +977,9 @@ async function uploadChunkWithRetry(
         err.error || `Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks}.`
       );
     } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw new DOMException('Transfer cancelled.', 'AbortError');
+      }
       lastErr =
         err instanceof Error
           ? err
@@ -935,7 +989,17 @@ async function uploadChunkWithRetry(
       }
     }
     if (attempt < MAX_CHUNK_UPLOAD_ATTEMPTS) {
-      await new Promise((r) => window.setTimeout(r, 600 * attempt));
+      await new Promise<void>((resolve, reject) => {
+        const waitTimer = window.setTimeout(resolve, 600 * attempt);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            window.clearTimeout(waitTimer);
+            reject(new DOMException('Transfer cancelled.', 'AbortError'));
+          },
+          {once: true}
+        );
+      });
     }
   }
   throw lastErr || new Error(`Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks}.`);
@@ -948,7 +1012,7 @@ async function uploadChunkWithRetry(
  */
 export async function sendSessionsToTransferRelay(
   sessionIds: string[],
-  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void}
+  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void; signal?: AbortSignal}
 ): Promise<{
   code: string;
   expiresAt: number;
@@ -988,17 +1052,22 @@ export async function sendSessionsToTransferRelay(
   // Chunked path for large trips with video clips
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
     const totalChunks = Math.ceil(encryptedBlob.size / UPLOAD_CHUNK_BYTES);
-    const initRes = await fetch(resolveApiUrl('/api/sync-relay/init'), {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        totalBytes: encryptedBlob.size,
-        totalChunks,
-        encrypted: true,
-        uploadTokenHash,
-        pickupTokenHash,
-      }),
-    });
+    const initRes = await fetchWithTimeout(
+      resolveApiUrl('/api/sync-relay/init'),
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          totalBytes: encryptedBlob.size,
+          totalChunks,
+          encrypted: true,
+          uploadTokenHash,
+          pickupTokenHash,
+        }),
+      },
+      DEFAULT_CONTROL_TIMEOUT_MS,
+      options?.signal
+    );
     const initBody = (await initRes.json().catch(() => ({}))) as {
       code?: string;
       expiresAt?: number;
@@ -1011,59 +1080,77 @@ export async function sendSessionsToTransferRelay(
     }
 
     const code = initBody.code;
-    for (let i = 0; i < totalChunks; i++) {
-      const start = i * UPLOAD_CHUNK_BYTES;
-      const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
-      const chunk = encryptedBlob.slice(start, end);
-      await uploadChunkWithRetry(
-        resolveApiUrl(`/api/sync-relay/${code}/chunk?index=${i}`),
-        chunk,
-        uploadToken,
-        i,
-        totalChunks
-      );
-      options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
-    }
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * UPLOAD_CHUNK_BYTES;
+        const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
+        const chunk = encryptedBlob.slice(start, end);
+        await uploadChunkWithRetry(
+          resolveApiUrl(`/api/sync-relay/${code}/chunk?index=${i}`),
+          chunk,
+          uploadToken,
+          i,
+          totalChunks,
+          options?.signal
+        );
+        options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
+      }
 
-    const doneRes = await fetch(resolveApiUrl(`/api/sync-relay/${code}/complete`), {
-      method: 'POST',
-      headers: {'X-Upload-Token': uploadToken},
-    });
-    const doneBody = (await doneRes.json().catch(() => ({}))) as {
-      code?: string;
-      expiresAt?: number;
-      bytes?: number;
-      error?: string;
-    };
-    if (!doneRes.ok || !doneBody.code) {
-      throw new Error(doneBody.error || 'Failed finalizing encrypted transfer.');
+      const doneRes = await fetchWithTimeout(
+        resolveApiUrl(`/api/sync-relay/${code}/complete`),
+        {
+          method: 'POST',
+          headers: {'X-Upload-Token': uploadToken},
+        },
+        DEFAULT_TRANSFER_TIMEOUT_MS,
+        options?.signal
+      );
+      const doneBody = (await doneRes.json().catch(() => ({}))) as {
+        code?: string;
+        expiresAt?: number;
+        bytes?: number;
+        error?: string;
+      };
+      if (!doneRes.ok || !doneBody.code) {
+        throw new Error(doneBody.error || 'Failed finalizing encrypted transfer.');
+      }
+      options?.onProgress?.(100);
+      recordBackupTimestamp('relay', sessionIds.length);
+      if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
+      return {
+        code: doneBody.code,
+        expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
+        bytes: doneBody.bytes ?? encryptedBlob.size,
+        fileName: exported.fileName,
+        totalFiles: exported.totalFiles,
+        encryptionKey,
+        pickupToken,
+        uploadToken,
+        encrypted: true,
+      };
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        void cancelSendRelayTransfer(code, uploadToken);
+      }
+      throw err;
     }
-    options?.onProgress?.(100);
-    recordBackupTimestamp('relay', sessionIds.length);
-    if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
-    return {
-      code: doneBody.code,
-      expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
-      bytes: doneBody.bytes ?? encryptedBlob.size,
-      fileName: exported.fileName,
-      totalFiles: exported.totalFiles,
-      encryptionKey,
-      pickupToken,
-      uploadToken,
-      encrypted: true,
-    };
   }
 
   // Fast single-POST path for smaller encrypted archives
-  const res = await fetch(resolveApiUrl('/api/sync-relay'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Pickup-Token-Hash': pickupTokenHash,
-      'X-Upload-Token-Hash': uploadTokenHash,
+  const res = await fetchWithTimeout(
+    resolveApiUrl('/api/sync-relay'),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Pickup-Token-Hash': pickupTokenHash,
+        'X-Upload-Token-Hash': uploadTokenHash,
+      },
+      body: encryptedBlob,
     },
-    body: encryptedBlob,
-  });
+    DEFAULT_TRANSFER_TIMEOUT_MS,
+    options?.signal
+  );
 
   const payload = (await res.json().catch(() => ({}))) as {
     code?: string;
@@ -1129,7 +1216,11 @@ export async function receiveSessionsFromTransferRelay(
     headers['X-Pickup-Token'] = security.pickupToken;
   }
 
-  const res = await fetch(resolveApiUrl(`/api/sync-relay/${code}`), {headers});
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-relay/${code}`),
+    {headers},
+    DEFAULT_TRANSFER_TIMEOUT_MS
+  );
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as {error?: string};
     throw new Error(errBody.error || `Unable to retrieve transfer ${code}.`);
@@ -1184,7 +1275,7 @@ export async function createReceivePairingSession(): Promise<ReceivePairingSessi
     sha256Hex(receiveToken),
   ]);
 
-  const res = await fetch(resolveApiUrl('/api/sync-pair'), {
+  const res = await fetchWithTimeout(resolveApiUrl('/api/sync-pair'), {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({uploadTokenHash, pickupTokenHash}),
@@ -1211,9 +1302,12 @@ export async function getPairingSessionStatus(
   pairId: string,
   receiveToken: string
 ): Promise<PairingStatusResponse> {
-  const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/status`), {
-    headers: {'X-Pickup-Token': receiveToken},
-  });
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/status`),
+    {
+      headers: {'X-Pickup-Token': receiveToken},
+    }
+  );
   const body = (await res.json().catch(() => ({}))) as Partial<PairingStatusResponse> & {
     error?: string;
   };
@@ -1252,9 +1346,13 @@ export async function downloadAndImportPairedTransfer(
   newCount: number;
   updatedCount: number;
 }> {
-  const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`), {
-    headers: {'X-Pickup-Token': receiveToken},
-  });
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`),
+    {
+      headers: {'X-Pickup-Token': receiveToken},
+    },
+    DEFAULT_TRANSFER_TIMEOUT_MS
+  );
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as {error?: string};
     throw new Error(errBody.error || 'Failed downloading encrypted transfer.');
@@ -1271,9 +1369,12 @@ export async function checkPairingReadyForSend(
   pairId: string,
   uploadToken: string
 ): Promise<{status: 'waiting' | 'uploading' | 'ready'; expiresAt: number}> {
-  const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/info`), {
-    headers: {'X-Upload-Token': uploadToken},
-  });
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/info`),
+    {
+      headers: {'X-Upload-Token': uploadToken},
+    }
+  );
   const body = (await res.json().catch(() => ({}))) as {
     status?: 'waiting' | 'uploading' | 'ready';
     expiresAt?: number;
@@ -1293,7 +1394,7 @@ export async function sendSessionsToPairing(
   uploadToken: string,
   encryptionKey: string,
   sessionIds: string[],
-  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void}
+  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void; signal?: AbortSignal}
 ): Promise<{bytes: number; totalFiles: number}> {
   if (sessionIds.length === 0 && !options?.includeSettings) {
     throw new Error('Select at least one trip (or include settings) to send.');
@@ -1315,14 +1416,19 @@ export async function sendSessionsToPairing(
 
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
     const totalChunks = Math.ceil(encryptedBlob.size / UPLOAD_CHUNK_BYTES);
-    const initRes = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/init`), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Upload-Token': uploadToken,
+    const initRes = await fetchWithTimeout(
+      resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/init`),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Upload-Token': uploadToken,
+        },
+        body: JSON.stringify({totalBytes: encryptedBlob.size, totalChunks}),
       },
-      body: JSON.stringify({totalBytes: encryptedBlob.size, totalChunks}),
-    });
+      DEFAULT_CONTROL_TIMEOUT_MS,
+      options?.signal
+    );
     const initBody = (await initRes.json().catch(() => ({}))) as {error?: string};
     if (!initRes.ok) {
       throw new Error(initBody.error || 'Could not start encrypted upload.');
@@ -1337,17 +1443,20 @@ export async function sendSessionsToPairing(
         chunk,
         uploadToken,
         i,
-        totalChunks
+        totalChunks,
+        options?.signal
       );
       options?.onProgress?.(15 + Math.round(((i + 1) / totalChunks) * 80));
     }
 
-    const doneRes = await fetch(
+    const doneRes = await fetchWithTimeout(
       resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/complete`),
       {
         method: 'POST',
         headers: {'X-Upload-Token': uploadToken},
-      }
+      },
+      DEFAULT_TRANSFER_TIMEOUT_MS,
+      options?.signal
     );
     const doneBody = (await doneRes.json().catch(() => ({}))) as {bytes?: number; error?: string};
     if (!doneRes.ok) {
@@ -1359,14 +1468,19 @@ export async function sendSessionsToPairing(
     return {bytes: doneBody.bytes ?? encryptedBlob.size, totalFiles: exported.totalFiles};
   }
 
-  const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/upload`), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Upload-Token': uploadToken,
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/upload`),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Token': uploadToken,
+      },
+      body: encryptedBlob,
     },
-    body: encryptedBlob,
-  });
+    DEFAULT_TRANSFER_TIMEOUT_MS,
+    options?.signal
+  );
   const payload = (await res.json().catch(() => ({}))) as {bytes?: number; error?: string};
   if (!res.ok) {
     throw new Error(payload.error || 'Encrypted upload failed.');

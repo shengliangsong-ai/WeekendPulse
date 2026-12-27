@@ -157,7 +157,7 @@ sequenceDiagram
 | `weekend_pulse_camera_grid_v1` | `localStorage` | Rule-of-thirds camera viewfinder grid overlay toggle on `TrackScreen` |
 | `weekend_pulse_auto_start_countdown` | `localStorage` | Auto-start tracker toggle when a Live Room synchronized countdown hits zero |
 
-> **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), unified E2EE **`Sync Devices`** (bidirectional QR pairing, in-app `jsQR` scanner, optional settings sync, unsynced filtering), grouped **`Files & Backup ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
+> **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), unified E2EE **`Sync Devices`** (bidirectional QR pairing, native `BarcodeDetector` + `jsQR` scanner with camera flip & photo scan, optional settings sync, `Synced`/`Edited`/`Unsynced` tracking across trip and media edits, chunk retries, Wake Lock, early 250 MB size estimate with one-tap retry without videos, and streaming async server assembly with safe one-time auto-delete), grouped **`Files & Backup ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
 
 > **Chain Mesh Safety & Multi-Room Virtual Safe Teams:** `meshChainSafety.ts` computes connected peer-to-peer chains (`p1 ↔ p2 ↔ … ↔ p20`) from Haversine distances, flags bridge cut-edges (Tarjan's algorithm) and stretching links (`≥80%` range), and alerts isolated hikers with exact distance and compass bearing back to the nearest main-group member (haptic + optional voice alert). `multiRoomPool.ts` maintains up to `5` concurrent `/ws/live-room` WebSocket connections so users can join, leave, and switch across multiple Virtual Safe Team rooms simultaneously while keeping GPS sharing, unread badges, and separation alerts live in every room. `MeshRelayRouter` + `getNativeMeshRelayPlugin()` define the drop-in contract for zero-LTE native Capacitor builds (Apple Multipeer Connectivity / Google Nearby Connections).
 
@@ -180,10 +180,21 @@ sequenceDiagram
 | **Closed-App Safety Alerts** | Parent monitor tab must stay open or allow browser notifications | Add Web Push (VAPID) + SMS provider (e.g., Twilio), or APNs Critical Alerts on native iOS |
 | **Storage Eviction (Safari ITP)** | `Protect Data` (`navigator.storage.persist()`) reduces risk, but Safari can still evict under low-disk pressure | Native SQLite / Documents directory + optional **iCloud/CloudKit** backup |
 | **Video Recap Encoding & Camera** | Browser Canvas + `MediaRecorder` (slower, 6–180s clamp, pauses on lock); WebRTC camera can drop in background | Native **AVFoundation / Metal** (5–10× faster 1080p/4K H.264/HEVC) & `AVCaptureSession` (multi-lens/HEIC/60fps) |
-| **Cross-Device Auto-Sync** | Manual 6-digit relay, ZIP file, or Settings JSON between devices | Add opt-in encrypted cloud backup (e.g., iCloud/CloudKit, Firestore, or Drive) |
+| **Cross-Device Sync Transport** | Uses an **E2EE one-time HTTPS relay** (`/api/sync-pair`, `/api/sync-relay`) + offline **ZIP/AirDrop**, not BLE or Wi-Fi Direct | Optional **WebRTC DataChannel** (same-Wi-Fi browser-to-browser, QR for handshake only) or native **Multipeer Connectivity / Nearby Connections** via Capacitor `MeshRelay` for zero-internet transfers; opt-in encrypted cloud backup for auto-sync |
 | **Large Live Video Rooms (>10 viewers)** | P2P WebRTC uploads 1 copy per viewer | Integrate an SFU/relay (LiveKit, Cloudflare Calls, or Mux) |
 | **Wearable Ecosystem** | Manual `.FIT`/`TCX`/`GPX` import + Web Bluetooth HR (`0x180D`), Power (`0x1818`) & Cadence (`0x1816`) (unsupported on iOS Safari) | Add native **CoreBluetooth** (`@capacitor-community/bluetooth-le`) + **HealthKit / Apple Watch** companion app or Garmin/Coros/Strava cloud bridge |
 | **Multi-User Segments & Clubs** | Solo local PRs + Crew Hub feed/route cloning only | Add opt-in shared room/club segment store on a hosted DB |
+
+### Why E2EE HTTPS Relay Instead of BLE or Wi-Fi Direct?
+
+| Transport | Status in Weekend Pulse | Trade-Offs |
+| :--- | :--- | :--- |
+| **E2EE HTTPS Relay + QR (`WPENC1`)** | **Active default** (`Sync Devices`) | Works across all 4 directions (`Phone ↔ Computer`, `Phone ↔ Phone`, `Computer ↔ Computer`) and different networks with zero router setup. Data is encrypted client-side with AES-256-GCM; the key stays in the QR `#fragment` so the server never sees plaintext. Temp blobs auto-delete after one complete download (or expiry). |
+| **Offline ZIP / AirDrop** | **Active offline option** (`Export ZIP` / `Share Backup ZIP`) | Zero server or internet required. Best for Apple-to-Apple (AirDrop), Files, USB, or archival backups. |
+| **BLE (Bluetooth Low Energy)** | Used for sensors only (HR / Power / Cadence), **not** trip sync | Too slow for photos and videos (a 50 MB trip would take 10–40+ minutes), and iOS Safari blocks Web Bluetooth. |
+| **Wi-Fi Direct / Local LAN** | **Not used** in web app | Browsers (especially iOS Safari) do not expose Wi-Fi Direct APIs, and isolated hotel/office Wi-Fi networks frequently block direct device-to-device discovery. |
+| **WebRTC DataChannel** | *Possible browser upgrade* | Streams trips directly between browsers on the same Wi-Fi without uploading the archive to the server; still uses a quick QR/server handshake. |
+| **Multipeer Connectivity / Nearby Connections** | *Planned native option* (`MeshRelay` hook in `nativeBridge.ts`) | True zero-internet peer-to-peer transfer inside a compiled Capacitor iOS/Android app (`IOS_BUILD.md` §8). |
 
 ---
 

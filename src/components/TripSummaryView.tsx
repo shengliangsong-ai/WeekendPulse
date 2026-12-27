@@ -909,6 +909,14 @@ export function TripSummaryView({
     }
   };
 
+  const bumpSessionLastUpdated = async () => {
+    if (!session) return;
+    const updated: TrackingSession = {...session, lastUpdated: Date.now()};
+    await idbCache.saveTrackingSession(updated).catch(() => {});
+    setSession(updated);
+    onSessionUpdated(updated);
+  };
+
   const handleAddExternalMedia = async (files: FileList | null) => {
     if (!files || files.length === 0 || !session) return;
     const saved = await importExternalMediaFiles({
@@ -924,6 +932,7 @@ export function TripSummaryView({
         for (const item of saved) next.add(item.id);
         return next;
       });
+      await bumpSessionLastUpdated();
       setStatusNotice(`Added ${saved.length} photo/video file(s) to this trip.`);
       window.setTimeout(() => setStatusNotice(null), 3000);
     }
@@ -937,6 +946,7 @@ export function TripSummaryView({
       next.delete(mediaId);
       return next;
     });
+    await bumpSessionLastUpdated();
   };
 
   const handleClearTripVideos = async () => {
@@ -952,6 +962,7 @@ export function TripSummaryView({
       removedIds.forEach((id) => next.delete(id));
       return next;
     });
+    await bumpSessionLastUpdated();
     setConfirmClearVideos(false);
     setStatusNotice(`Cleared ${videos.length} video clip(s) to free storage.`);
     window.setTimeout(() => setStatusNotice(null), 3500);
@@ -1190,6 +1201,7 @@ export function TripSummaryView({
           isMp4: result.isMp4,
         });
         setVideoSavedLocally(true);
+        await bumpSessionLastUpdated();
       } catch {
         setVideoSavedLocally(false);
       }
@@ -1223,6 +1235,7 @@ export function TripSummaryView({
     setGeneratedVideo(null);
     setGeneratedVideoUrl(null);
     setVideoSavedLocally(false);
+    await bumpSessionLastUpdated();
   };
 
   const handleDownloadGeneratedVideo = () => {

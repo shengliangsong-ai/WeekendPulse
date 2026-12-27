@@ -80,6 +80,19 @@ export function MediaGalleryScreen() {
     }
   };
 
+  const touchTripTimestamps = useCallback(async (tripIds: Iterable<string>) => {
+    const uniqueIds = Array.from(new Set(tripIds)).filter(Boolean);
+    const now = Date.now();
+    await Promise.all(
+      uniqueIds.map(async (tid) => {
+        const s = await idbCache.getTrackingSession(tid).catch(() => null);
+        if (s) {
+          await idbCache.saveTrackingSession({...s, lastUpdated: now}).catch(() => {});
+        }
+      })
+    );
+  }, []);
+
   const commitPendingDelete = useCallback(async () => {
     if (pendingDeleteTimerRef.current !== null) {
       window.clearTimeout(pendingDeleteTimerRef.current);
@@ -90,7 +103,8 @@ export function MediaGalleryScreen() {
     setPendingDelete(null);
     if (!items || items.length === 0) return;
     await Promise.all(items.map((r) => idbCache.deleteMediaRecord(r.id).catch(() => {})));
-  }, []);
+    await touchTripTimestamps(items.map((r) => r.trackingId));
+  }, [touchTripTimestamps]);
 
   useEffect(() => {
     return () => {
@@ -104,9 +118,10 @@ export function MediaGalleryScreen() {
         for (const r of items) {
           void idbCache.deleteMediaRecord(r.id).catch(() => {});
         }
+        void touchTripTimestamps(items.map((r) => r.trackingId));
       }
     };
-  }, []);
+  }, [touchTripTimestamps]);
 
   const loadAll = useCallback(async () => {
     const [allMedia, allSessions] = await Promise.all([
@@ -318,9 +333,11 @@ export function MediaGalleryScreen() {
       return;
     }
     const targetIds = new Set(targets.map((m) => m.id));
+    const affectedTrips = [targetTripId, ...targets.map((m) => m.trackingId)];
     await Promise.all(
       targets.map((m) => idbCache.saveMediaRecord({...m, trackingId: targetTripId}))
     );
+    await touchTripTimestamps(affectedTrips);
     setMedia((prev) =>
       prev.map((m) => (targetIds.has(m.id) ? {...m, trackingId: targetTripId} : m))
     );
@@ -341,6 +358,7 @@ export function MediaGalleryScreen() {
       caption: draftCaption.trim() || undefined,
     };
     await idbCache.saveMediaRecord(updated);
+    await touchTripTimestamps([updated.trackingId]);
     setActivePreview(updated);
     setMedia((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     setEditingCaption(false);
@@ -352,7 +370,9 @@ export function MediaGalleryScreen() {
       ...activePreview,
       trackingId: targetTripId,
     };
+    const prevTripId = activePreview.trackingId;
     await idbCache.saveMediaRecord(updated);
+    await touchTripTimestamps([prevTripId, targetTripId]);
     setMedia((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     const targetTitle = sessionMap.get(targetTripId) || 'selected trip';
     if (tripFilter !== 'all' && tripFilter !== targetTripId) {
