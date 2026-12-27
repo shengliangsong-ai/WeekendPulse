@@ -37,6 +37,7 @@ import {
 } from './services/pwaUpdate';
 import {safetyClient} from './services/safetyClient';
 import {trackingSessionController} from './services/sessionManager';
+import {parseSyncLinkInput, type ParsedSyncLink} from './services/syncCrypto';
 import {initYouTubeAuth} from './services/youtubeAuth';
 import type {LiveRoomStateSnapshot} from './types/liveRoom';
 import type {SafetyClientSnapshot, SafetyRole} from './types/safety';
@@ -58,11 +59,11 @@ const DEFAULT_PREFS: UserPreferences = {
 };
 
 export default function App() {
-  const [initialSyncCode, setInitialSyncCode] = useState<string | null>(() => {
+  const [initialSyncLink, setInitialSyncLink] = useState<ParsedSyncLink | null>(() => {
     if (typeof window === 'undefined') return null;
-    const raw = new URLSearchParams(window.location.search).get('sync') ?? '';
-    const digits = raw.replace(/\D/g, '').slice(0, 6);
-    return /^\d{6}$/.test(digits) ? digits : null;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has('sync') && !params.has('pair')) return null;
+    return parseSyncLinkInput(window.location.href);
   });
   const [initialTripParam] = useState<{id: string; focus: 'video' | 'showcase' | null} | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -118,7 +119,7 @@ export default function App() {
       ? 'safety'
       : initialRoomCode
         ? 'live'
-        : initialSyncCode || initialTripParam
+        : initialSyncLink || initialTripParam
           ? 'trips'
           : initialTabParam ?? 'track'
   );
@@ -166,18 +167,26 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if ((initialSyncCode || initialRoomCode || initialSafetyParams || initialTabParam) && typeof window !== 'undefined') {
+    if (
+      (initialSyncLink || initialRoomCode || initialSafetyParams || initialTabParam) &&
+      typeof window !== 'undefined'
+    ) {
       const url = new URL(window.location.href);
-      if (initialSyncCode) url.searchParams.delete('sync');
+      let scrubHash = false;
+      if (initialSyncLink) {
+        url.searchParams.delete('sync');
+        url.searchParams.delete('pair');
+        scrubHash = true;
+      }
       if (initialRoomCode) url.searchParams.delete('room');
       if (initialTabParam) url.searchParams.delete('tab');
       if (initialSafetyParams) {
         url.searchParams.delete('safety');
         url.searchParams.delete('sos');
       }
-      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      window.history.replaceState({}, '', url.pathname + url.search + (scrubHash ? '' : url.hash));
     }
-  }, [initialSyncCode, initialRoomCode, initialSafetyParams, initialTabParam]);
+  }, [initialSyncLink, initialRoomCode, initialSafetyParams, initialTabParam]);
 
   useEffect(() => {
     liveRoomClient.setChatViewed(activeTab === 'live');
@@ -730,8 +739,8 @@ export default function App() {
               onSelectSession={setSelectedTripId}
               onStartNewTrip={() => setActiveTab('track')}
               onFollowCourse={() => setActiveTab('track')}
-              initialSyncCode={initialSyncCode}
-              onConsumeSyncCode={() => setInitialSyncCode(null)}
+              initialSyncLink={initialSyncLink}
+              onConsumeSyncLink={() => setInitialSyncLink(null)}
               initialTripFocus={initialTripFocus}
               onConsumeTripFocus={() => setInitialTripFocus(null)}
             />

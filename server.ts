@@ -43,10 +43,16 @@ try {
 }
 
 const RELAY_TTL_MS = 30 * 60 * 1000;
-const MAX_RELAY_SLOTS = 15;
+const PAIR_TTL_MS = 15 * 60 * 1000;
+const MAX_RELAY_SLOTS = 20;
+const MAX_FAILED_AUTH_ATTEMPTS = 5;
 const MAX_RELAY_SINGLE_LIMIT = '60mb';
 const MAX_RELAY_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per chunk ceiling
 const MAX_RELAY_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB total archive ceiling
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const PAIR_ID_RE = /^[a-f0-9]{16}$/;
+const RELAY_CODE_RE = /^\d{6}$/;
 
 function resolveInside(baseDir: string, fileName: string): string | null {
   const resolved = path.resolve(baseDir, fileName);
@@ -66,15 +72,67 @@ function isZipMagicBytes(buf: Buffer): boolean {
   );
 }
 
+// WPENC1 envelope header: 6-byte ASCII magic + 12-byte IV + AES-256-GCM ciphertext + 16-byte tag
+function isEncryptedEnvelope(buf: Buffer): boolean {
+  return (
+    buf.length >= 34 &&
+    buf[0] === 0x57 && // W
+    buf[1] === 0x50 && // P
+    buf[2] === 0x45 && // E
+    buf[3] === 0x4e && // N
+    buf[4] === 0x43 && // C
+    buf[5] === 0x31 // 1
+  );
+}
+
+function isValidRelayPayloadHeader(buf: Buffer): boolean {
+  return isEncryptedEnvelope(buf) || isZipMagicBytes(buf);
+}
+
+function hashRelayToken(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function verifyRelayToken(expectedHash: string | undefined, providedRaw: string): boolean {
+  if (!expectedHash) return true;
+  if (!providedRaw || providedRaw.length > 256 || !SHA256_HEX_RE.test(expectedHash)) {
+    return false;
+  }
+  const actualBuf = Buffer.from(hashRelayToken(providedRaw), 'hex');
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
 interface RelayMeta {
   code: string;
+  kind?: 'send' | 'pair';
   createdAt: number;
   expiresAt: number;
   bytes: number;
-  status: 'ready' | 'uploading';
+  status: 'waiting' | 'uploading' | 'ready';
+  encrypted?: boolean;
+  uploadTokenHash?: string;
+  pickupTokenHash?: string;
+  failedAttempts?: number;
   totalChunks?: number;
   expectedBytes?: number;
   receivedChunks?: number[];
+}
+
+function deleteRelaySlot(id: string): void {
+  const m = resolveInside(SYNC_RELAY_DIR, `${id}.json`);
+  const z = resolveInside(SYNC_RELAY_DIR, `${id}.zip`);
+  const e = resolveInside(SYNC_RELAY_DIR, `${id}.enc`);
+  const p = resolveInside(SYNC_RELAY_DIR, `${id}.parts`);
+  if (m) fs.rmSync(m, {force: true});
+  if (z) fs.rmSync(z, {force: true});
+  if (e) fs.rmSync(e, {force: true});
+  if (p) fs.rmSync(p, {recursive: true, force: true});
+}
+
+function getRelayBlobPath(id: string, meta: RelayMeta): string | null {
+  return resolveInside(SYNC_RELAY_DIR, meta.encrypted ? `${id}.enc` : `${id}.zip`);
 }
 
 function pruneExpiredRelays(): void {
@@ -86,42 +144,45 @@ function pruneExpiredRelays(): void {
   for (const mf of entries) {
     const code = mf.replace(/\.json$/, '');
     const metaPath = resolveInside(SYNC_RELAY_DIR, mf);
-    const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
-    const partDir = resolveInside(SYNC_RELAY_DIR, `${code}.parts`);
-    if (!metaPath || !zipPath || !partDir) continue;
+    if (!metaPath) continue;
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<RelayMeta>;
-      const missingZip = meta.status !== 'uploading' && !fs.existsSync(zipPath);
-      if (!meta.expiresAt || meta.expiresAt <= now || missingZip) {
-        fs.rmSync(metaPath, {force: true});
-        fs.rmSync(zipPath, {force: true});
-        fs.rmSync(partDir, {recursive: true, force: true});
+      const blobPath = meta.encrypted
+        ? resolveInside(SYNC_RELAY_DIR, `${code}.enc`)
+        : resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
+      const missingBlob = meta.status === 'ready' && (!blobPath || !fs.existsSync(blobPath));
+      if (!meta.expiresAt || meta.expiresAt <= now || missingBlob) {
+        deleteRelaySlot(code);
       } else {
         active.push({code, createdAt: meta.createdAt ?? 0});
       }
     } catch {
-      fs.rmSync(metaPath, {force: true});
-      fs.rmSync(zipPath, {force: true});
-      fs.rmSync(partDir, {recursive: true, force: true});
+      deleteRelaySlot(code);
     }
   }
 
   if (active.length > MAX_RELAY_SLOTS) {
     active.sort((a, b) => a.createdAt - b.createdAt);
     for (const stale of active.slice(0, active.length - MAX_RELAY_SLOTS)) {
-      const m = resolveInside(SYNC_RELAY_DIR, `${stale.code}.json`);
-      const z = resolveInside(SYNC_RELAY_DIR, `${stale.code}.zip`);
-      const p = resolveInside(SYNC_RELAY_DIR, `${stale.code}.parts`);
-      if (m) fs.rmSync(m, {force: true});
-      if (z) fs.rmSync(z, {force: true});
-      if (p) fs.rmSync(p, {recursive: true, force: true});
+      deleteRelaySlot(stale.code);
     }
   }
 }
 
 function generateRelayCode(): string {
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 16; attempt++) {
     const candidate = String(crypto.randomInt(100_000, 999_999));
+    const metaCheck = resolveInside(SYNC_RELAY_DIR, `${candidate}.json`);
+    if (metaCheck && !fs.existsSync(metaCheck)) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function generatePairId(): string {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = crypto.randomBytes(8).toString('hex');
     const metaCheck = resolveInside(SYNC_RELAY_DIR, `${candidate}.json`);
     if (metaCheck && !fs.existsSync(metaCheck)) {
       return candidate;
@@ -147,8 +208,11 @@ async function startServer() {
     if (origin && CAPACITOR_ORIGINS.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, X-Upload-Token, X-Pickup-Token, X-Pickup-Token-Hash'
+      );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -316,23 +380,52 @@ async function startServer() {
     }
   });
 
-  // Phone -> Computer 6-digit Transfer Relay (rate-limited, temporary 30-min verified ZIP storage)
+  // Hardened Device-to-Device Encrypted Transfer Relay (rate-limited, one-time auto-delete)
   const relayUploadHits = new Map<string, number[]>();
-  const isRelayRateLimited = (ipKey: string, maxPerWindow: number): boolean => {
+  const relayDownloadHits = new Map<string, number[]>();
+  const relayPollHits = new Map<string, number[]>();
+  const isRateLimited = (
+    bucket: Map<string, number[]>,
+    ipKey: string,
+    maxPerWindow: number,
+    windowMs = 15 * 60 * 1000
+  ): boolean => {
     const now = Date.now();
-    const recent = (relayUploadHits.get(ipKey) ?? []).filter(
-      (t) => now - t < 15 * 60 * 1000
-    );
+    const recent = (bucket.get(ipKey) ?? []).filter((t) => now - t < windowMs);
     if (recent.length >= maxPerWindow) {
-      relayUploadHits.set(ipKey, recent);
+      bucket.set(ipKey, recent);
       return true;
     }
     recent.push(now);
-    relayUploadHits.set(ipKey, recent);
+    bucket.set(ipKey, recent);
     return false;
   };
 
-  // Single-request upload (fast path for archives <= 60 MB)
+  const getHeaderString = (req: express.Request, name: string): string => {
+    const raw = req.headers[name.toLowerCase()];
+    return typeof raw === 'string' ? raw.trim() : '';
+  };
+
+  const recordFailedAuthAndCheckLockout = (
+    id: string,
+    metaPath: string,
+    meta: RelayMeta
+  ): boolean => {
+    const nextCount = (meta.failedAttempts ?? 0) + 1;
+    if (nextCount >= MAX_FAILED_AUTH_ATTEMPTS) {
+      deleteRelaySlot(id);
+      return true;
+    }
+    meta.failedAttempts = nextCount;
+    try {
+      fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+    } catch {
+      // Ignore write errors
+    }
+    return false;
+  };
+
+  // Single-request upload (fast path for archives <= 60 MB; supports E2EE WPENC1 or legacy ZIP)
   app.post(
     '/api/sync-relay',
     express.raw({
@@ -341,7 +434,7 @@ async function startServer() {
     }),
     (req, res) => {
       const ipKey = req.ip || req.socket.remoteAddress || 'local';
-      if (isRelayRateLimited(ipKey, 30)) {
+      if (isRateLimited(relayUploadHits, ipKey, 30)) {
         res.status(429).json({
           error: 'Too many transfer uploads. Please wait a few minutes and try again.',
         });
@@ -349,10 +442,14 @@ async function startServer() {
       }
 
       const buf = Buffer.isBuffer(req.body) ? req.body : null;
-      if (!buf || buf.length < 30 || !isZipMagicBytes(buf)) {
-        res.status(400).json({error: 'Valid trip ZIP archive binary is required.'});
+      if (!buf || buf.length < 30 || !isValidRelayPayloadHeader(buf)) {
+        res.status(400).json({error: 'Valid encrypted or ZIP trip archive binary is required.'});
         return;
       }
+
+      const encrypted = isEncryptedEnvelope(buf);
+      const rawPickupHash = getHeaderString(req, 'x-pickup-token-hash').toLowerCase();
+      const pickupTokenHash = rawPickupHash && SHA256_HEX_RE.test(rawPickupHash) ? rawPickupHash : undefined;
 
       pruneExpiredRelays();
       const code = generateRelayCode();
@@ -361,29 +458,35 @@ async function startServer() {
         return;
       }
 
-      const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
+      const blobPath = resolveInside(SYNC_RELAY_DIR, encrypted ? `${code}.enc` : `${code}.zip`);
       const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
-      if (!zipPath || !metaPath) {
+      if (!blobPath || !metaPath) {
         res.status(500).json({error: 'Invalid transfer relay path.'});
         return;
       }
 
       const now = Date.now();
       const expiresAt = now + RELAY_TTL_MS;
-      fs.writeFileSync(zipPath, buf);
+      fs.writeFileSync(blobPath, buf);
       const meta: RelayMeta = {
         code,
+        kind: 'send',
         createdAt: now,
         expiresAt,
         bytes: buf.length,
         status: 'ready',
+        encrypted,
+        pickupTokenHash,
+        failedAttempts: 0,
       };
       fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
 
+      res.setHeader('Cache-Control', 'no-store');
       res.status(201).json({
         code,
         expiresAt,
         bytes: buf.length,
+        encrypted,
       });
     }
   );
@@ -391,16 +494,25 @@ async function startServer() {
   // Chunked upload endpoints (supports large video archives up to 250 MB)
   app.post('/api/sync-relay/init', (req, res) => {
     const ipKey = req.ip || req.socket.remoteAddress || 'local';
-    if (isRelayRateLimited(ipKey, 30)) {
+    if (isRateLimited(relayUploadHits, ipKey, 30)) {
       res.status(429).json({
         error: 'Too many transfer sessions. Please wait a few minutes and try again.',
       });
       return;
     }
 
-    const body = req.body as {totalBytes?: number; totalChunks?: number};
+    const body = req.body as {
+      totalBytes?: number;
+      totalChunks?: number;
+      encrypted?: boolean;
+      uploadTokenHash?: string;
+      pickupTokenHash?: string;
+    };
     const totalBytes = Number(body?.totalBytes);
     const totalChunks = Number(body?.totalChunks);
+    const encrypted = Boolean(body?.encrypted);
+    const rawUploadHash = typeof body?.uploadTokenHash === 'string' ? body.uploadTokenHash.trim().toLowerCase() : '';
+    const rawPickupHash = typeof body?.pickupTokenHash === 'string' ? body.pickupTokenHash.trim().toLowerCase() : '';
 
     if (
       !Number.isFinite(totalBytes) ||
@@ -418,6 +530,9 @@ async function startServer() {
       res.status(400).json({error: 'Invalid chunk count.'});
       return;
     }
+
+    const uploadTokenHash = rawUploadHash && SHA256_HEX_RE.test(rawUploadHash) ? rawUploadHash : undefined;
+    const pickupTokenHash = rawPickupHash && SHA256_HEX_RE.test(rawPickupHash) ? rawPickupHash : undefined;
 
     pruneExpiredRelays();
     const code = generateRelayCode();
@@ -438,16 +553,22 @@ async function startServer() {
     const expiresAt = now + RELAY_TTL_MS;
     const meta: RelayMeta = {
       code,
+      kind: 'send',
       createdAt: now,
       expiresAt,
       bytes: 0,
       status: 'uploading',
+      encrypted,
+      uploadTokenHash,
+      pickupTokenHash,
+      failedAttempts: 0,
       totalChunks,
       expectedBytes: totalBytes,
       receivedChunks: [],
     };
     fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
 
+    res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({code, expiresAt});
   });
 
@@ -457,7 +578,7 @@ async function startServer() {
     (req, res) => {
       const code = String(req.params.code ?? '').trim();
       const index = Number(req.query.index);
-      if (!/^\d{6}$/.test(code)) {
+      if (!RELAY_CODE_RE.test(code)) {
         res.status(400).json({error: 'Invalid transfer code.'});
         return;
       }
@@ -470,8 +591,17 @@ async function startServer() {
       }
 
       const meta = readRelayMeta(metaPath);
-      if (!meta) {
+      if (!meta || meta.kind === 'pair') {
         res.status(404).json({error: 'Upload session metadata is missing or corrupted.'});
+        return;
+      }
+      if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+        const locked = recordFailedAuthAndCheckLockout(code, metaPath, meta);
+        res.status(locked ? 410 : 403).json({
+          error: locked
+            ? 'Upload cancelled after repeated invalid security tokens.'
+            : 'Invalid upload security token.',
+        });
         return;
       }
       if (meta.status !== 'uploading' || !meta.totalChunks) {
@@ -488,9 +618,12 @@ async function startServer() {
         res.status(400).json({error: 'Invalid chunk payload.'});
         return;
       }
-      if (index === 0 && !isZipMagicBytes(buf)) {
-        res.status(400).json({error: 'Uploaded data is not a valid ZIP archive.'});
-        return;
+      if (index === 0) {
+        const valid = meta.encrypted ? isEncryptedEnvelope(buf) : isValidRelayPayloadHeader(buf);
+        if (!valid) {
+          res.status(400).json({error: 'Uploaded data is not a valid archive.'});
+          return;
+        }
       }
 
       const chunkPath = resolveInside(partDir, `chunk-${String(index).padStart(4, '0')}.part`);
@@ -514,24 +647,38 @@ async function startServer() {
 
   app.post('/api/sync-relay/:code/complete', (req, res) => {
     const code = String(req.params.code ?? '').trim();
-    if (!/^\d{6}$/.test(code)) {
+    if (!RELAY_CODE_RE.test(code)) {
       res.status(400).json({error: 'Invalid transfer code.'});
       return;
     }
 
     const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
     const partDir = resolveInside(SYNC_RELAY_DIR, `${code}.parts`);
-    const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
-    if (!metaPath || !partDir || !zipPath || !fs.existsSync(metaPath)) {
+    if (!metaPath || !partDir || !fs.existsSync(metaPath)) {
       res.status(404).json({error: 'Upload session not found or expired.'});
       return;
     }
 
     const meta = readRelayMeta(metaPath);
-    if (!meta) {
+    if (!meta || meta.kind === 'pair') {
       res.status(404).json({error: 'Upload session metadata is missing or corrupted.'});
       return;
     }
+    if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(code, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked
+          ? 'Upload cancelled after repeated invalid security tokens.'
+          : 'Invalid upload security token.',
+      });
+      return;
+    }
+    const blobPath = getRelayBlobPath(code, meta);
+    if (!blobPath) {
+      res.status(500).json({error: 'Invalid relay path.'});
+      return;
+    }
+
     const totalChunks = meta.totalChunks ?? 0;
     const received = new Set(listReceivedChunkIndices(partDir));
     if (meta.status !== 'uploading' || totalChunks < 1 || received.size !== totalChunks) {
@@ -539,7 +686,7 @@ async function startServer() {
       return;
     }
 
-    const outFd = fs.openSync(zipPath, 'w');
+    const outFd = fs.openSync(blobPath, 'w');
     let totalBytes = 0;
     try {
       for (let i = 0; i < totalChunks; i++) {
@@ -556,7 +703,7 @@ async function startServer() {
       }
     } catch (err) {
       fs.closeSync(outFd);
-      fs.rmSync(zipPath, {force: true});
+      fs.rmSync(blobPath, {force: true});
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed assembling archive.',
       });
@@ -568,58 +715,555 @@ async function startServer() {
     const now = Date.now();
     const updated: RelayMeta = {
       code,
+      kind: 'send',
       createdAt: meta.createdAt,
       expiresAt: now + RELAY_TTL_MS,
       bytes: totalBytes,
       status: 'ready',
+      encrypted: meta.encrypted,
+      pickupTokenHash: meta.pickupTokenHash,
+      failedAttempts: 0,
     };
     fs.writeFileSync(metaPath, JSON.stringify(updated), 'utf8');
 
+    res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       code,
       expiresAt: updated.expiresAt,
       bytes: totalBytes,
+      encrypted: Boolean(meta.encrypted),
     });
   });
 
   app.get('/api/sync-relay/:code', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayDownloadHits, ipKey, 25)) {
+      res.status(429).json({
+        error: 'Too many transfer download attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
     const code = String(req.params.code ?? '').trim();
-    if (!/^\d{6}$/.test(code)) {
+    if (!RELAY_CODE_RE.test(code)) {
       res.status(400).json({error: 'Transfer code must be 6 digits.'});
       return;
     }
 
     pruneExpiredRelays();
 
-    const zipPath = resolveInside(SYNC_RELAY_DIR, `${code}.zip`);
     const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
-    if (!zipPath || !metaPath || !fs.existsSync(zipPath) || !fs.existsSync(metaPath)) {
+    if (!metaPath || !fs.existsSync(metaPath)) {
       res.status(404).json({
-        error: 'Transfer code not found or expired. Generate a new code on your phone.',
+        error: 'Transfer code not found, already picked up, or expired. Generate a new code on the sending device.',
       });
       return;
     }
 
     const meta = readRelayMeta(metaPath);
-    if (!meta) {
+    if (!meta || meta.kind === 'pair') {
       res.status(404).json({
-        error: 'Transfer code metadata is missing or corrupted. Generate a new code on your phone.',
+        error: 'Transfer code not found or expired.',
+      });
+      return;
+    }
+    if (!verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(code, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked
+          ? 'Transfer deleted after too many incorrect security keys. Start a new sync.'
+          : 'Incorrect security key for this transfer.',
       });
       return;
     }
     if (meta.status === 'uploading') {
       res.status(409).json({
-        error: 'Upload is still in progress on your phone. Try again in a moment.',
+        error: 'Upload is still in progress on the sending device. Try again in a moment.',
       });
       return;
     }
 
-    res.setHeader('Content-Type', 'application/zip');
+    const blobPath = getRelayBlobPath(code, meta);
+    if (!blobPath || !fs.existsSync(blobPath)) {
+      deleteRelaySlot(code);
+      res.status(404).json({error: 'Transfer payload missing or already deleted.'});
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Content-Type',
+      meta.encrypted ? 'application/octet-stream' : 'application/zip'
+    );
+    res.setHeader('X-WP-Encrypted', meta.encrypted ? '1' : '0');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="weekend-pulse-sync-${code}.zip"`
+      `attachment; filename="weekend-pulse-sync-${code}.${meta.encrypted ? 'wpenc' : 'zip'}"`
     );
-    res.sendFile(zipPath);
+    res.on('finish', () => {
+      if (res.statusCode === 200) {
+        deleteRelaySlot(code);
+      }
+    });
+    res.sendFile(blobPath);
+  });
+
+  // === Receiver-Shows-QR Bidirectional Pairing (E2EE one-time relay for all 4 directions) ===
+  app.post('/api/sync-pair', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayUploadHits, ipKey, 30)) {
+      res.status(429).json({
+        error: 'Too many pairing sessions. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const body = req.body as {uploadTokenHash?: string; pickupTokenHash?: string};
+    const uploadTokenHash =
+      typeof body?.uploadTokenHash === 'string' ? body.uploadTokenHash.trim().toLowerCase() : '';
+    const pickupTokenHash =
+      typeof body?.pickupTokenHash === 'string' ? body.pickupTokenHash.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(uploadTokenHash) || !SHA256_HEX_RE.test(pickupTokenHash)) {
+      res.status(400).json({error: 'Valid SHA-256 pairing token hashes are required.'});
+      return;
+    }
+
+    pruneExpiredRelays();
+    const pairId = generatePairId();
+    if (!pairId) {
+      res.status(503).json({error: 'Pairing relay busy. Please retry.'});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath) {
+      res.status(500).json({error: 'Invalid pairing path.'});
+      return;
+    }
+
+    const now = Date.now();
+    const expiresAt = now + PAIR_TTL_MS;
+    const meta: RelayMeta = {
+      code: pairId,
+      kind: 'pair',
+      createdAt: now,
+      expiresAt,
+      bytes: 0,
+      status: 'waiting',
+      encrypted: true,
+      uploadTokenHash,
+      pickupTokenHash,
+      failedAttempts: 0,
+    };
+    fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({pairId, expiresAt});
+  });
+
+  app.get('/api/sync-pair/:pairId/info', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayPollHits, ipKey, 180)) {
+      res.status(429).json({error: 'Too many requests.'});
+      return;
+    }
+
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+
+    pruneExpiredRelays();
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({error: 'Pairing session expired or cancelled. Show a fresh QR code on the receiving device.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked ? 'Pairing cancelled after repeated invalid tokens.' : 'Invalid pairing upload token.',
+      });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({status: meta.status, expiresAt: meta.expiresAt});
+  });
+
+  app.post(
+    '/api/sync-pair/:pairId/upload',
+    express.raw({
+      type: ['application/octet-stream'],
+      limit: MAX_RELAY_SINGLE_LIMIT,
+    }),
+    (req, res) => {
+      const ipKey = req.ip || req.socket.remoteAddress || 'local';
+      if (isRateLimited(relayUploadHits, ipKey, 30)) {
+        res.status(429).json({error: 'Too many transfer uploads. Please wait and retry.'});
+        return;
+      }
+
+      const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+      if (!PAIR_ID_RE.test(pairId)) {
+        res.status(400).json({error: 'Invalid pairing ID.'});
+        return;
+      }
+
+      pruneExpiredRelays();
+      const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+      const blobPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.enc`);
+      if (!metaPath || !blobPath || !fs.existsSync(metaPath)) {
+        res.status(404).json({error: 'Pairing session expired or cancelled.'});
+        return;
+      }
+      const meta = readRelayMeta(metaPath);
+      if (!meta || meta.kind !== 'pair') {
+        res.status(404).json({error: 'Pairing session not found.'});
+        return;
+      }
+      if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+        const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+        res.status(locked ? 410 : 403).json({
+          error: locked ? 'Pairing cancelled after repeated invalid tokens.' : 'Invalid pairing upload token.',
+        });
+        return;
+      }
+      if (meta.status !== 'waiting') {
+        res.status(409).json({error: 'This pairing session already received a transfer.'});
+        return;
+      }
+
+      const buf = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buf || !isEncryptedEnvelope(buf)) {
+        res.status(400).json({error: 'Encrypted WPENC1 payload is required.'});
+        return;
+      }
+
+      fs.writeFileSync(blobPath, buf);
+      meta.status = 'ready';
+      meta.bytes = buf.length;
+      meta.encrypted = true;
+      meta.expiresAt = Date.now() + PAIR_TTL_MS;
+      fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({ok: true, bytes: buf.length, expiresAt: meta.expiresAt});
+    }
+  );
+
+  app.post('/api/sync-pair/:pairId/init', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayUploadHits, ipKey, 30)) {
+      res.status(429).json({error: 'Too many transfer uploads. Please wait and retry.'});
+      return;
+    }
+
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    const partDir = resolveInside(SYNC_RELAY_DIR, `${pairId}.parts`);
+    if (!metaPath || !partDir || !fs.existsSync(metaPath)) {
+      res.status(404).json({error: 'Pairing session expired or cancelled.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked ? 'Pairing cancelled after repeated invalid tokens.' : 'Invalid pairing upload token.',
+      });
+      return;
+    }
+    if (meta.status !== 'waiting') {
+      res.status(409).json({error: 'Pairing session is already uploading or ready.'});
+      return;
+    }
+
+    const body = req.body as {totalBytes?: number; totalChunks?: number};
+    const totalBytes = Number(body?.totalBytes);
+    const totalChunks = Number(body?.totalChunks);
+    if (!Number.isFinite(totalBytes) || totalBytes < 34 || totalBytes > MAX_RELAY_TOTAL_BYTES) {
+      res.status(400).json({error: 'Archive size exceeds allowed limits.'});
+      return;
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 128) {
+      res.status(400).json({error: 'Invalid chunk count.'});
+      return;
+    }
+
+    fs.mkdirSync(partDir, {recursive: true});
+    meta.status = 'uploading';
+    meta.expectedBytes = totalBytes;
+    meta.totalChunks = totalChunks;
+    meta.receivedChunks = [];
+    meta.encrypted = true;
+    meta.expiresAt = Date.now() + PAIR_TTL_MS;
+    fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ok: true, pairId, expiresAt: meta.expiresAt});
+  });
+
+  app.post(
+    '/api/sync-pair/:pairId/chunk',
+    express.raw({type: ['application/octet-stream'], limit: '8mb'}),
+    (req, res) => {
+      const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+      const index = Number(req.query.index);
+      if (!PAIR_ID_RE.test(pairId)) {
+        res.status(400).json({error: 'Invalid pairing ID.'});
+        return;
+      }
+
+      const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+      const partDir = resolveInside(SYNC_RELAY_DIR, `${pairId}.parts`);
+      if (!metaPath || !partDir || !fs.existsSync(metaPath)) {
+        res.status(404).json({error: 'Pairing session expired or cancelled.'});
+        return;
+      }
+      const meta = readRelayMeta(metaPath);
+      if (!meta || meta.kind !== 'pair') {
+        res.status(404).json({error: 'Pairing session not found.'});
+        return;
+      }
+      if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+        const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+        res.status(locked ? 410 : 403).json({
+          error: locked ? 'Pairing cancelled after repeated invalid tokens.' : 'Invalid pairing upload token.',
+        });
+        return;
+      }
+      if (meta.status !== 'uploading' || !meta.totalChunks) {
+        res.status(409).json({error: 'Pairing session is not accepting chunks.'});
+        return;
+      }
+      if (!Number.isInteger(index) || index < 0 || index >= meta.totalChunks) {
+        res.status(400).json({error: 'Invalid chunk index.'});
+        return;
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buf || buf.length === 0 || buf.length > MAX_RELAY_CHUNK_BYTES) {
+        res.status(400).json({error: 'Invalid chunk payload.'});
+        return;
+      }
+      if (index === 0 && !isEncryptedEnvelope(buf)) {
+        res.status(400).json({error: 'Encrypted WPENC1 payload is required.'});
+        return;
+      }
+
+      const chunkPath = resolveInside(partDir, `chunk-${String(index).padStart(4, '0')}.part`);
+      if (!chunkPath) {
+        res.status(500).json({error: 'Invalid chunk path.'});
+        return;
+      }
+      fs.writeFileSync(chunkPath, buf);
+      const receivedChunks = listReceivedChunkIndices(partDir);
+      meta.receivedChunks = receivedChunks;
+      fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+
+      res.json({ok: true, receivedCount: receivedChunks.length, totalChunks: meta.totalChunks});
+    }
+  );
+
+  app.post('/api/sync-pair/:pairId/complete', (req, res) => {
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    const partDir = resolveInside(SYNC_RELAY_DIR, `${pairId}.parts`);
+    const blobPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.enc`);
+    if (!metaPath || !partDir || !blobPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({error: 'Pairing session expired or cancelled.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked ? 'Pairing cancelled after repeated invalid tokens.' : 'Invalid pairing upload token.',
+      });
+      return;
+    }
+    const totalChunks = meta.totalChunks ?? 0;
+    const received = new Set(listReceivedChunkIndices(partDir));
+    if (meta.status !== 'uploading' || totalChunks < 1 || received.size !== totalChunks) {
+      res.status(400).json({error: 'Upload is missing one or more chunks.'});
+      return;
+    }
+
+    const outFd = fs.openSync(blobPath, 'w');
+    let totalBytes = 0;
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkPath = resolveInside(partDir, `chunk-${String(i).padStart(4, '0')}.part`);
+        if (!chunkPath || !fs.existsSync(chunkPath)) {
+          throw new Error(`Missing chunk ${i}.`);
+        }
+        const chunkBuf = fs.readFileSync(chunkPath);
+        totalBytes += chunkBuf.length;
+        if (totalBytes > MAX_RELAY_TOTAL_BYTES) {
+          throw new Error('Archive exceeds maximum allowed size.');
+        }
+        fs.writeSync(outFd, chunkBuf);
+      }
+    } catch (err) {
+      fs.closeSync(outFd);
+      fs.rmSync(blobPath, {force: true});
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed assembling encrypted archive.',
+      });
+      return;
+    }
+    fs.closeSync(outFd);
+    fs.rmSync(partDir, {recursive: true, force: true});
+
+    meta.status = 'ready';
+    meta.bytes = totalBytes;
+    meta.expiresAt = Date.now() + PAIR_TTL_MS;
+    fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({ok: true, bytes: totalBytes, expiresAt: meta.expiresAt});
+  });
+
+  app.get('/api/sync-pair/:pairId/status', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayPollHits, ipKey, 180)) {
+      res.status(429).json({error: 'Too many status requests.'});
+      return;
+    }
+
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+
+    pruneExpiredRelays();
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({error: 'Pairing session expired or deleted.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked ? 'Pairing deleted after invalid token attempts.' : 'Invalid receiver token.',
+      });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      status: meta.status,
+      bytes: meta.bytes,
+      expectedBytes: meta.expectedBytes ?? 0,
+      receivedCount: meta.receivedChunks?.length ?? 0,
+      totalChunks: meta.totalChunks ?? 0,
+      expiresAt: meta.expiresAt,
+    });
+  });
+
+  app.get('/api/sync-pair/:pairId/download', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayDownloadHits, ipKey, 25)) {
+      res.status(429).json({error: 'Too many download attempts.'});
+      return;
+    }
+
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+
+    pruneExpiredRelays();
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    const blobPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.enc`);
+    if (!metaPath || !blobPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({error: 'Pairing transfer not found or already picked up.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      const locked = recordFailedAuthAndCheckLockout(pairId, metaPath, meta);
+      res.status(locked ? 410 : 403).json({
+        error: locked ? 'Pairing deleted after invalid token attempts.' : 'Invalid receiver token.',
+      });
+      return;
+    }
+    if (meta.status !== 'ready' || !fs.existsSync(blobPath)) {
+      res.status(409).json({error: 'Transfer is not ready yet.'});
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('X-WP-Encrypted', '1');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="weekend-pulse-pair-${pairId}.wpenc"`
+    );
+    res.on('finish', () => {
+      if (res.statusCode === 200) {
+        deleteRelaySlot(pairId);
+      }
+    });
+    res.sendFile(blobPath);
+  });
+
+  app.delete('/api/sync-pair/:pairId', (req, res) => {
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.json({ok: true});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.pickupTokenHash, getHeaderString(req, 'x-pickup-token'))) {
+      res.status(403).json({error: 'Invalid receiver token.'});
+      return;
+    }
+    deleteRelaySlot(pairId);
+    res.json({ok: true});
   });
 
   // === BayPeloton / Weekend Pulse Crew Federation (Read-Only + Safe Outbound Proxy) ===
