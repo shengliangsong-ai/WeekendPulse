@@ -1458,15 +1458,13 @@ export function TripsScreen({
         includeVideos={includeVideosInTransfer}
         onToggleIncludeVideos={setIncludeVideosInTransfer}
         onClose={() => setSyncModalOpen(false)}
-        onImportSuccess={async (res) => {
+        onImportSuccess={async () => {
           await loadTrips();
-          if (res.importedSessions.length === 1) {
-            onSelectSession(res.importedSessions[0].id);
-          }
         }}
+        onOpenSession={(tripId) => onSelectSession(tripId)}
         onNotice={(text) => {
           setSyncNotice(text);
-          window.setTimeout(() => setSyncNotice(null), 6000);
+          window.setTimeout(() => setSyncNotice(null), 8000);
         }}
         onVideosCleared={async (removedClips, removedRecaps) => {
           const remainingKeys = await idbCache.getVideoKeys().catch(() => [] as string[]);

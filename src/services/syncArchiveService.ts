@@ -897,6 +897,105 @@ export async function estimateArchiveBytes(
 const DEFAULT_CONTROL_TIMEOUT_MS = 25_000;
 const DEFAULT_TRANSFER_TIMEOUT_MS = 90_000;
 
+export interface SyncUploadProgress {
+  pct: number;
+  phase: 'preparing' | 'encrypting' | 'uploading' | 'finalizing' | 'done';
+  bytesSent: number;
+  totalBytes: number;
+}
+
+interface XhrUploadResponse {
+  ok: boolean;
+  status: number;
+  json: <T>() => Promise<T>;
+}
+
+function uploadBinaryWithProgress(
+  url: string,
+  body: Blob,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  onBytes: (loaded: number, total: number) => void
+): Promise<XhrUploadResponse> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Transfer cancelled.', 'AbortError'));
+  }
+  // Fall back to fetch in non-browser environments where XMLHttpRequest is absent
+  if (typeof XMLHttpRequest === 'undefined') {
+    return fetchWithTimeout(
+      url,
+      {method: 'POST', headers, body},
+      timeoutMs,
+      signal
+    ).then((res) => ({
+      ok: res.ok,
+      status: res.status,
+      json: <T>() => res.json() as Promise<T>,
+    }));
+  }
+
+  return new Promise<XhrUploadResponse>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      xhr.abort();
+      cleanup();
+      reject(new DOMException('Transfer cancelled.', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, {once: true});
+
+    xhr.open('POST', url, true);
+    xhr.timeout = timeoutMs;
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onBytes(ev.loaded, ev.total);
+      } else {
+        onBytes(ev.loaded, body.size);
+      }
+    };
+
+    xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const text = xhr.responseText || '';
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        json: async <T>() => JSON.parse(text) as T,
+      });
+    };
+
+    xhr.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Network connection interrupted during upload.'));
+    };
+
+    xhr.ontimeout = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Upload timed out on this connection. Check your network and retry.'));
+    };
+
+    xhr.send(body);
+  });
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
@@ -941,7 +1040,8 @@ async function uploadChunkWithRetry(
   uploadToken: string,
   chunkIndex: number,
   totalChunks: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onChunkBytes?: (loaded: number) => void
 ): Promise<void> {
   let lastErr: Error | null = null;
   for (let attempt = 1; attempt <= MAX_CHUNK_UPLOAD_ATTEMPTS; attempt++) {
@@ -949,21 +1049,22 @@ async function uploadChunkWithRetry(
       throw new DOMException('Transfer cancelled.', 'AbortError');
     }
     try {
-      const chunkRes = await fetchWithTimeout(
+      const chunkRes = await uploadBinaryWithProgress(
         url,
+        chunk,
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Upload-Token': uploadToken,
-          },
-          body: chunk,
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Token': uploadToken,
         },
         DEFAULT_TRANSFER_TIMEOUT_MS,
-        signal
+        signal,
+        (loaded) => onChunkBytes?.(Math.min(loaded, chunk.size))
       );
-      if (chunkRes.ok) return;
-      const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
+      if (chunkRes.ok) {
+        onChunkBytes?.(chunk.size);
+        return;
+      }
+      const err = (await chunkRes.json<{error?: string}>().catch(() => ({}))) as {error?: string};
       // Don't retry client auth/validation errors (4xx except 408/429)
       if (
         chunkRes.status >= 400 &&
@@ -989,6 +1090,7 @@ async function uploadChunkWithRetry(
       }
     }
     if (attempt < MAX_CHUNK_UPLOAD_ATTEMPTS) {
+      onChunkBytes?.(0);
       await new Promise<void>((resolve, reject) => {
         const waitTimer = window.setTimeout(resolve, 600 * attempt);
         signal?.addEventListener(
@@ -1012,7 +1114,11 @@ async function uploadChunkWithRetry(
  */
 export async function sendSessionsToTransferRelay(
   sessionIds: string[],
-  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void; signal?: AbortSignal}
+  options?: ExportArchiveOptions & {
+    onProgress?: (pct: number) => void;
+    onStatus?: (info: SyncUploadProgress) => void;
+    signal?: AbortSignal;
+  }
 ): Promise<{
   code: string;
   expiresAt: number;
@@ -1027,14 +1133,21 @@ export async function sendSessionsToTransferRelay(
   if (sessionIds.length === 0 && !options?.includeSettings) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
+  const emit = (info: SyncUploadProgress) => {
+    options?.onProgress?.(info.pct);
+    options?.onStatus?.(info);
+  };
+
   const estimate = await estimateArchiveBytes(sessionIds, options);
   if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
   }
+  emit({pct: 5, phase: 'preparing', bytesSent: 0, totalBytes: estimate.totalBytes});
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
   });
+  emit({pct: 12, phase: 'encrypting', bytesSent: 0, totalBytes: exported.blob.size});
 
   const encryptionKey = generateTransferKeyBase64Url();
   const pickupToken = generateRandomTokenHex(16);
@@ -1048,6 +1161,8 @@ export async function sendSessionsToTransferRelay(
   if (encryptedBlob.size > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(encryptedBlob.size, estimate.hasVideos);
   }
+  const totalBytes = encryptedBlob.size;
+  emit({pct: 15, phase: 'uploading', bytesSent: 0, totalBytes});
 
   // Chunked path for large trips with video clips
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
@@ -1081,6 +1196,7 @@ export async function sendSessionsToTransferRelay(
 
     const code = initBody.code;
     try {
+      let committedBytes = 0;
       for (let i = 0; i < totalChunks; i++) {
         const start = i * UPLOAD_CHUNK_BYTES;
         const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
@@ -1091,11 +1207,17 @@ export async function sendSessionsToTransferRelay(
           uploadToken,
           i,
           totalChunks,
-          options?.signal
+          options?.signal,
+          (loaded) => {
+            const bytesSent = Math.min(totalBytes, committedBytes + loaded);
+            const pct = Math.min(95, 15 + Math.round((bytesSent / Math.max(1, totalBytes)) * 80));
+            emit({pct, phase: 'uploading', bytesSent, totalBytes});
+          }
         );
-        options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
+        committedBytes += chunk.size;
       }
 
+      emit({pct: 96, phase: 'finalizing', bytesSent: totalBytes, totalBytes});
       const doneRes = await fetchWithTimeout(
         resolveApiUrl(`/api/sync-relay/${code}/complete`),
         {
@@ -1114,13 +1236,14 @@ export async function sendSessionsToTransferRelay(
       if (!doneRes.ok || !doneBody.code) {
         throw new Error(doneBody.error || 'Failed finalizing encrypted transfer.');
       }
-      options?.onProgress?.(100);
+      const finalBytes = doneBody.bytes ?? encryptedBlob.size;
+      emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
       recordBackupTimestamp('relay', sessionIds.length);
       if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
       return {
         code: doneBody.code,
         expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
-        bytes: doneBody.bytes ?? encryptedBlob.size,
+        bytes: finalBytes,
         fileName: exported.fileName,
         totalFiles: exported.totalFiles,
         encryptionKey,
@@ -1136,23 +1259,30 @@ export async function sendSessionsToTransferRelay(
     }
   }
 
-  // Fast single-POST path for smaller encrypted archives
-  const res = await fetchWithTimeout(
+  // Fast single-POST path for smaller encrypted archives (with live XHR byte progress)
+  const res = await uploadBinaryWithProgress(
     resolveApiUrl('/api/sync-relay'),
+    encryptedBlob,
     {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Pickup-Token-Hash': pickupTokenHash,
-        'X-Upload-Token-Hash': uploadTokenHash,
-      },
-      body: encryptedBlob,
+      'Content-Type': 'application/octet-stream',
+      'X-Pickup-Token-Hash': pickupTokenHash,
+      'X-Upload-Token-Hash': uploadTokenHash,
     },
     DEFAULT_TRANSFER_TIMEOUT_MS,
-    options?.signal
+    options?.signal,
+    (loaded, total) => {
+      const denom = Math.max(1, total || totalBytes);
+      const pct = Math.min(98, 15 + Math.round((loaded / denom) * 83));
+      emit({pct, phase: 'uploading', bytesSent: Math.min(loaded, denom), totalBytes: denom});
+    }
   );
 
-  const payload = (await res.json().catch(() => ({}))) as {
+  const payload = (await res.json<{
+    code?: string;
+    expiresAt?: number;
+    bytes?: number;
+    error?: string;
+  }>().catch(() => ({}))) as {
     code?: string;
     expiresAt?: number;
     bytes?: number;
@@ -1163,14 +1293,15 @@ export async function sendSessionsToTransferRelay(
       payload.error || `Transfer upload failed (${res.status}). Use Export ZIP instead.`
     );
   }
-  options?.onProgress?.(100);
+  const finalBytes = payload.bytes ?? encryptedBlob.size;
+  emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
   recordBackupTimestamp('relay', sessionIds.length);
   if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
 
   return {
     code: payload.code,
     expiresAt: payload.expiresAt ?? Date.now() + 30 * 60 * 1000,
-    bytes: payload.bytes ?? encryptedBlob.size,
+    bytes: finalBytes,
     fileName: exported.fileName,
     totalFiles: exported.totalFiles,
     encryptionKey,
@@ -1205,6 +1336,7 @@ export async function receiveSessionsFromTransferRelay(
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  transferredBytes: number;
 }> {
   const code = rawCode.replace(/\D/g, '').slice(0, 6);
   if (!/^\d{6}$/.test(code)) {
@@ -1227,6 +1359,7 @@ export async function receiveSessionsFromTransferRelay(
   }
 
   const rawBlob = await res.blob();
+  const transferredBytes = rawBlob.size;
   const serverFlag = res.headers.get('X-WP-Encrypted') === '1';
   const headBytes = new Uint8Array(await rawBlob.slice(0, 48).arrayBuffer());
   const isEnc = serverFlag || isEncryptedPayloadBytes(headBytes);
@@ -1244,7 +1377,8 @@ export async function receiveSessionsFromTransferRelay(
   const file = new File([zipBlob], `weekend-pulse-sync-${code}.zip`, {
     type: 'application/zip',
   });
-  return importSessionsFromZipArchive(file);
+  const imported = await importSessionsFromZipArchive(file);
+  return {...imported, transferredBytes};
 }
 
 // === Receiver-Shows-QR Bidirectional Pairing (E2EE one-time relay) ===
@@ -1345,6 +1479,7 @@ export async function downloadAndImportPairedTransfer(
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  transferredBytes: number;
 }> {
   const res = await fetchWithTimeout(
     resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`),
@@ -1358,11 +1493,13 @@ export async function downloadAndImportPairedTransfer(
     throw new Error(errBody.error || 'Failed downloading encrypted transfer.');
   }
   const encryptedBlob = await res.blob();
+  const transferredBytes = encryptedBlob.size;
   const zipBlob = await decryptTransferBlob(encryptedBlob, encryptionKey);
   const file = new File([zipBlob], `weekend-pulse-pair-${pairId.slice(0, 8)}.zip`, {
     type: 'application/zip',
   });
-  return importSessionsFromZipArchive(file);
+  const imported = await importSessionsFromZipArchive(file);
+  return {...imported, transferredBytes};
 }
 
 export async function checkPairingReadyForSend(
@@ -1394,25 +1531,36 @@ export async function sendSessionsToPairing(
   uploadToken: string,
   encryptionKey: string,
   sessionIds: string[],
-  options?: ExportArchiveOptions & {onProgress?: (pct: number) => void; signal?: AbortSignal}
+  options?: ExportArchiveOptions & {
+    onProgress?: (pct: number) => void;
+    onStatus?: (info: SyncUploadProgress) => void;
+    signal?: AbortSignal;
+  }
 ): Promise<{bytes: number; totalFiles: number}> {
   if (sessionIds.length === 0 && !options?.includeSettings) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
+  const emit = (info: SyncUploadProgress) => {
+    options?.onProgress?.(info.pct);
+    options?.onStatus?.(info);
+  };
+
   const estimate = await estimateArchiveBytes(sessionIds, options);
   if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
   }
+  emit({pct: 5, phase: 'preparing', bytesSent: 0, totalBytes: estimate.totalBytes});
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
   });
-  options?.onProgress?.(8);
+  emit({pct: 12, phase: 'encrypting', bytesSent: 0, totalBytes: exported.blob.size});
   const encryptedBlob = await encryptBlobForTransfer(exported.blob, encryptionKey);
   if (encryptedBlob.size > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(encryptedBlob.size, estimate.hasVideos);
   }
-  options?.onProgress?.(15);
+  const totalBytes = encryptedBlob.size;
+  emit({pct: 15, phase: 'uploading', bytesSent: 0, totalBytes});
 
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
     const totalChunks = Math.ceil(encryptedBlob.size / UPLOAD_CHUNK_BYTES);
@@ -1434,6 +1582,7 @@ export async function sendSessionsToPairing(
       throw new Error(initBody.error || 'Could not start encrypted upload.');
     }
 
+    let committedBytes = 0;
     for (let i = 0; i < totalChunks; i++) {
       const start = i * UPLOAD_CHUNK_BYTES;
       const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
@@ -1444,11 +1593,17 @@ export async function sendSessionsToPairing(
         uploadToken,
         i,
         totalChunks,
-        options?.signal
+        options?.signal,
+        (loaded) => {
+          const bytesSent = Math.min(totalBytes, committedBytes + loaded);
+          const pct = Math.min(95, 15 + Math.round((bytesSent / Math.max(1, totalBytes)) * 80));
+          emit({pct, phase: 'uploading', bytesSent, totalBytes});
+        }
       );
-      options?.onProgress?.(15 + Math.round(((i + 1) / totalChunks) * 80));
+      committedBytes += chunk.size;
     }
 
+    emit({pct: 96, phase: 'finalizing', bytesSent: totalBytes, totalBytes});
     const doneRes = await fetchWithTimeout(
       resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/complete`),
       {
@@ -1462,33 +1617,40 @@ export async function sendSessionsToPairing(
     if (!doneRes.ok) {
       throw new Error(doneBody.error || 'Failed finalizing encrypted upload.');
     }
-    options?.onProgress?.(100);
+    const finalBytes = doneBody.bytes ?? encryptedBlob.size;
+    emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
     recordBackupTimestamp('relay', sessionIds.length);
     if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
-    return {bytes: doneBody.bytes ?? encryptedBlob.size, totalFiles: exported.totalFiles};
+    return {bytes: finalBytes, totalFiles: exported.totalFiles};
   }
 
-  const res = await fetchWithTimeout(
+  const res = await uploadBinaryWithProgress(
     resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/upload`),
+    encryptedBlob,
     {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Upload-Token': uploadToken,
-      },
-      body: encryptedBlob,
+      'Content-Type': 'application/octet-stream',
+      'X-Upload-Token': uploadToken,
     },
     DEFAULT_TRANSFER_TIMEOUT_MS,
-    options?.signal
+    options?.signal,
+    (loaded, total) => {
+      const denom = Math.max(1, total || totalBytes);
+      const pct = Math.min(98, 15 + Math.round((loaded / denom) * 83));
+      emit({pct, phase: 'uploading', bytesSent: Math.min(loaded, denom), totalBytes: denom});
+    }
   );
-  const payload = (await res.json().catch(() => ({}))) as {bytes?: number; error?: string};
+  const payload = (await res.json<{bytes?: number; error?: string}>().catch(() => ({}))) as {
+    bytes?: number;
+    error?: string;
+  };
   if (!res.ok) {
     throw new Error(payload.error || 'Encrypted upload failed.');
   }
-  options?.onProgress?.(100);
+  const finalBytes = payload.bytes ?? encryptedBlob.size;
+  emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
   recordBackupTimestamp('relay', sessionIds.length);
   if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
-  return {bytes: payload.bytes ?? encryptedBlob.size, totalFiles: exported.totalFiles};
+  return {bytes: finalBytes, totalFiles: exported.totalFiles};
 }
 
 

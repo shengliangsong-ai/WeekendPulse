@@ -36,6 +36,7 @@ import {
   sendSessionsToPairing,
   sendSessionsToTransferRelay,
   type ReceivePairingSession,
+  type SyncUploadProgress,
 } from '../services/syncArchiveService';
 import {parseSyncLinkInput, type ParsedSyncLink} from '../services/syncCrypto';
 import {getUnsyncedSessions} from '../services/syncSettingsBundle';
@@ -43,6 +44,16 @@ import type {TrackingSession} from '../types/tracking';
 import {SyncQrScanner} from './SyncQrScanner';
 
 export type SyncModalTab = 'receive' | 'send';
+
+export interface SyncImportResult {
+  importedSessions: TrackingSession[];
+  totalPoints: number;
+  totalMedia: number;
+  restoredSettings: string[];
+  newCount: number;
+  updatedCount: number;
+  transferredBytes?: number;
+}
 
 export interface SyncDevicesModalProps {
   open: boolean;
@@ -55,14 +66,8 @@ export interface SyncDevicesModalProps {
   includeVideos: boolean;
   onToggleIncludeVideos: (next: boolean) => void;
   onClose: () => void;
-  onImportSuccess: (info: {
-    importedSessions: TrackingSession[];
-    totalPoints: number;
-    totalMedia: number;
-    restoredSettings: string[];
-    newCount: number;
-    updatedCount: number;
-  }) => Promise<void> | void;
+  onImportSuccess: (info: SyncImportResult) => Promise<void> | void;
+  onOpenSession?: (sessionId: string) => void;
   onNotice: (text: string) => void;
   onVideosCleared: (removedClips: number, removedRecaps: number) => Promise<void> | void;
 }
@@ -72,6 +77,35 @@ function formatCountdown(expiresAt: number, nowMs: number): string {
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatTransferSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const rounded = Math.round(bytes);
+  if (rounded < 1024) return `${rounded.toLocaleString()} B`;
+  return `${formatBytes(rounded)} (${rounded.toLocaleString()} bytes)`;
+}
+
+function formatSendPhaseLabel(status: SyncUploadProgress): string {
+  switch (status.phase) {
+    case 'preparing':
+      return 'Preparing archive…';
+    case 'encrypting':
+      return 'Encrypting locally…';
+    case 'uploading':
+      return `Uploading… ${status.pct}%`;
+    case 'finalizing':
+      return 'Finalizing transfer…';
+    case 'done':
+      return 'Transfer complete';
+  }
 }
 
 export function SyncDevicesModal({
@@ -86,6 +120,7 @@ export function SyncDevicesModal({
   onToggleIncludeVideos,
   onClose,
   onImportSuccess,
+  onOpenSession,
   onNotice,
   onVideosCleared,
 }: SyncDevicesModalProps) {
@@ -93,6 +128,7 @@ export function SyncDevicesModal({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
+  const [sendStatus, setSendStatus] = useState<SyncUploadProgress | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [scannerOpen, setScannerOpen] = useState(false);
   const [includeSettings, setIncludeSettings] = useState(true);
@@ -107,6 +143,7 @@ export function SyncDevicesModal({
   >('creating');
   const [pairUploadPct, setPairUploadPct] = useState<number>(0);
   const [copiedPairLink, setCopiedPairLink] = useState(false);
+  const [receiveCompleted, setReceiveCompleted] = useState<SyncImportResult | null>(null);
   const pairSessionRef = useRef<ReceivePairingSession | null>(null);
   const importedPairRef = useRef<string | null>(null);
 
@@ -246,7 +283,9 @@ export function SyncDevicesModal({
     if (!open) return;
     setError(null);
     setProgress(null);
+    setSendStatus(null);
     setPairSentDone(null);
+    setReceiveCompleted(null);
     setConfirmClearVideos(false);
     setScannerOpen(false);
     setSendScope('default');
@@ -293,6 +332,7 @@ export function SyncDevicesModal({
   const startReceivePairing = useCallback(async () => {
     cleanupActivePairing();
     setError(null);
+    setReceiveCompleted(null);
     setPairStatus('creating');
     setPairUploadPct(0);
     setCopiedPairLink(false);
@@ -324,6 +364,7 @@ export function SyncDevicesModal({
     if (
       tab === 'receive' &&
       !pendingSendPickup &&
+      !receiveCompleted &&
       !scannerOpen &&
       !pairSession &&
       pairStatus !== 'done' &&
@@ -335,6 +376,7 @@ export function SyncDevicesModal({
     open,
     tab,
     pendingSendPickup,
+    receiveCompleted,
     scannerOpen,
     pairSession,
     pairStatus,
@@ -353,6 +395,9 @@ export function SyncDevicesModal({
       setPastePairInput('');
       setRelayResult(null);
       setPairSentDone(null);
+      setReceiveCompleted(null);
+      setSendStatus(null);
+      setProgress(null);
       setConfirmClearVideos(false);
       setScannerOpen(false);
       setSendScope('default');
@@ -367,6 +412,7 @@ export function SyncDevicesModal({
     restoredSettings: string[];
     newCount: number;
     updatedCount: number;
+    transferredBytes?: number;
   }): string => {
     const parts: string[] = [];
     if (res.importedSessions.length > 0) {
@@ -381,9 +427,13 @@ export function SyncDevicesModal({
     if (res.restoredSettings.length > 0) {
       parts.push(`settings (${res.restoredSettings.join(', ')})`);
     }
+    const bytesSuffix =
+      res.transferredBytes && res.transferredBytes > 0
+        ? ` · ${formatTransferSize(res.transferredBytes)} received`
+        : '';
     return parts.length > 0
-      ? `Synced ${parts.join(' + ')} securely.`
-      : 'Sync complete (no new items found).';
+      ? `Synced ${parts.join(' + ')} securely${bytesSuffix}.`
+      : `Sync complete (no new items found)${bytesSuffix}.`;
   };
 
   // Poll active pairing session while waiting for the other device to push
@@ -418,9 +468,9 @@ export function SyncDevicesModal({
             if (cancelled) return;
             pairSessionRef.current = null;
             setPairStatus('done');
+            setReceiveCompleted(imported);
             await onImportSuccess(imported);
             onNotice(formatImportSummary(imported));
-            onClose();
           } catch (importErr) {
             if (!cancelled) {
               setPairStatus('error');
@@ -447,7 +497,7 @@ export function SyncDevicesModal({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [open, tab, pairSession, pairStatus, pendingSendPickup, onImportSuccess, onNotice, onClose]);
+  }, [open, tab, pairSession, pairStatus, pendingSendPickup, onImportSuccess, onNotice]);
 
   // Verify scanned/pasted target pairing slot on Send tab
   useEffect(() => {
@@ -508,10 +558,12 @@ export function SyncDevicesModal({
         key: pendingSendPickup.key,
         pickupToken: pendingSendPickup.pickupToken,
       });
+      cleanupActivePairing();
+      setPairStatus('done');
+      setPendingSendPickup(null);
+      setReceiveCompleted(res);
       await onImportSuccess(res);
       onNotice(formatImportSummary(res));
-      setPendingSendPickup(null);
-      onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import failed.');
     } finally {
@@ -539,10 +591,12 @@ export function SyncDevicesModal({
         key: parsed.key,
         pickupToken: parsed.pickupToken,
       });
+      cleanupActivePairing();
+      setPairStatus('done');
+      setManualReceiveInput('');
+      setReceiveCompleted(res);
       await onImportSuccess(res);
       onNotice(formatImportSummary(res));
-      setManualReceiveInput('');
-      onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to receive transfer.');
     } finally {
@@ -572,6 +626,7 @@ export function SyncDevicesModal({
     uploadAbortRef.current = controller;
     setBusy(true);
     setProgress(0);
+    setSendStatus({pct: 0, phase: 'preparing', bytesSent: 0, totalBytes: 0});
     setError(null);
     setOversizedRetryKind(null);
     try {
@@ -584,6 +639,7 @@ export function SyncDevicesModal({
           excludeVideos,
           includeSettings,
           onProgress: setProgress,
+          onStatus: setSendStatus,
           signal: controller.signal,
         }
       );
@@ -593,7 +649,7 @@ export function SyncDevicesModal({
       onNotice(
         `Encrypted & sent ${targetSessionIds.length} trip(s)${
           includeSettings ? ' + settings' : ''
-        } (${(res.bytes / (1024 * 1024)).toFixed(2)} MB).`
+        } · ${formatTransferSize(res.bytes)}.`
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -608,6 +664,7 @@ export function SyncDevicesModal({
       uploadAbortRef.current = null;
       setBusy(false);
       setProgress(null);
+      setSendStatus(null);
     }
   };
 
@@ -621,6 +678,7 @@ export function SyncDevicesModal({
     uploadAbortRef.current = controller;
     setBusy(true);
     setProgress(0);
+    setSendStatus({pct: 0, phase: 'preparing', bytesSent: 0, totalBytes: 0});
     setError(null);
     setOversizedRetryKind(null);
     setConfirmClearVideos(false);
@@ -629,6 +687,7 @@ export function SyncDevicesModal({
         excludeVideos,
         includeSettings,
         onProgress: setProgress,
+        onStatus: setSendStatus,
         signal: controller.signal,
       });
       const shareUrl = `${getShareOrigin()}/?sync=${res.code}#k=${encodeURIComponent(
@@ -662,6 +721,7 @@ export function SyncDevicesModal({
       uploadAbortRef.current = null;
       setBusy(false);
       setProgress(null);
+      setSendStatus(null);
     }
   };
 
@@ -709,6 +769,52 @@ export function SyncDevicesModal({
 
   const pairCountdown = pairSession ? formatCountdown(pairSession.expiresAt, nowMs) : null;
   const sendCountdown = relayResult ? formatCountdown(relayResult.expiresAt, nowMs) : null;
+
+  const activeSendProgress =
+    sendStatus ??
+    (progress !== null
+      ? {pct: progress, phase: 'uploading' as const, bytesSent: 0, totalBytes: 0}
+      : {pct: 0, phase: 'preparing' as const, bytesSent: 0, totalBytes: 0});
+  const sendProgressLabel = formatSendPhaseLabel(activeSendProgress);
+  const sendProgressBytesLabel =
+    activeSendProgress.totalBytes > 0
+      ? activeSendProgress.phase === 'uploading'
+        ? `${formatBytes(activeSendProgress.bytesSent)} / ${formatBytes(activeSendProgress.totalBytes)}`
+        : formatBytes(activeSendProgress.totalBytes)
+      : `${activeSendProgress.pct}%`;
+
+  const renderSendProgressBar = () => (
+    <div
+      className="rounded-xl border border-emerald-200 bg-white p-3 space-y-2"
+      aria-live="polite"
+    >
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5 min-w-0">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
+          <span className="truncate">{sendProgressLabel}</span>
+        </span>
+        <span className="font-mono text-[11px] font-semibold text-slate-600 tabular-nums shrink-0">
+          {sendProgressBytesLabel}
+        </span>
+      </div>
+      <div
+        className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden"
+        role="progressbar"
+        aria-label={sendProgressLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.max(0, Math.min(100, activeSendProgress.pct))}
+      >
+        <div
+          className="h-full rounded-full bg-emerald-600 transition-all duration-150"
+          style={{width: `${Math.max(4, Math.min(100, activeSendProgress.pct))}%`}}
+        />
+      </div>
+      <p className="text-[11px] text-slate-500">
+        Keep this screen open until the encrypted transfer finishes.
+      </p>
+    </div>
+  );
 
   return (
     <div
@@ -845,7 +951,99 @@ export function SyncDevicesModal({
         )}
 
         {/* === RECEIVE TAB === */}
-        {!scannerOpen && tab === 'receive' && pendingSendPickup && (
+        {!scannerOpen && tab === 'receive' && receiveCompleted && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-2xl border border-emerald-300 bg-emerald-50 p-5 flex flex-col items-center text-center gap-3.5"
+          >
+            <div className="w-12 h-12 rounded-full bg-emerald-100 border border-emerald-300 flex items-center justify-center">
+              <CheckCircle2 className="w-7 h-7 text-emerald-700" />
+            </div>
+            <div className="space-y-1">
+              <h4 className="text-base font-bold text-slate-900">Sync Complete!</h4>
+              <p className="text-xs text-emerald-900 flex items-center justify-center gap-1 font-medium">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                Decrypted locally &amp; SHA-256 verified
+              </p>
+            </div>
+            <div className="w-full max-w-sm rounded-xl border border-emerald-200 bg-white px-4 py-3 space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Total Received &amp; Verified
+              </div>
+              <div className="text-lg font-bold font-mono text-slate-900 tabular-nums">
+                {receiveCompleted.transferredBytes && receiveCompleted.transferredBytes > 0
+                  ? formatBytes(receiveCompleted.transferredBytes)
+                  : '0 B'}
+              </div>
+              {receiveCompleted.transferredBytes && receiveCompleted.transferredBytes >= 1024 ? (
+                <div className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  {Math.round(receiveCompleted.transferredBytes).toLocaleString()} bytes
+                </div>
+              ) : null}
+              <div className="pt-1.5 border-t border-slate-100 text-xs text-slate-700 space-y-0.5">
+                {receiveCompleted.importedSessions.length > 0 && (
+                  <div>
+                    <strong>{receiveCompleted.importedSessions.length}</strong> trip(s)
+                    {receiveCompleted.updatedCount > 0
+                      ? ` (${receiveCompleted.newCount} new, ${receiveCompleted.updatedCount} updated)`
+                      : ''}{' '}
+                    · <strong>{receiveCompleted.totalPoints.toLocaleString()}</strong> GPS pts ·{' '}
+                    <strong>{receiveCompleted.totalMedia}</strong> media file(s)
+                  </div>
+                )}
+                {receiveCompleted.restoredSettings.length > 0 && (
+                  <div>
+                    Restored settings: <strong>{receiveCompleted.restoredSettings.join(', ')}</strong>
+                  </div>
+                )}
+                {receiveCompleted.importedSessions.length === 0 &&
+                  receiveCompleted.restoredSettings.length === 0 && (
+                    <div>No new items were found in this transfer.</div>
+                  )}
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-600 max-w-sm">
+              The temporary encrypted copy has been deleted from the relay server.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {receiveCompleted.importedSessions.length === 1 && onOpenSession && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tripId = receiveCompleted.importedSessions[0].id;
+                    handleCloseClick();
+                    onOpenSession(tripId);
+                  }}
+                  className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  Open Trip
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleCloseClick}
+                className={
+                  receiveCompleted.importedSessions.length === 1 && onOpenSession
+                    ? 'min-h-[42px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold'
+                    : 'min-h-[42px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold'
+                }
+              >
+                Done
+              </button>
+              <button
+                type="button"
+                onClick={() => void startReceivePairing()}
+                className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Receive Another
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!scannerOpen && tab === 'receive' && !receiveCompleted && pendingSendPickup && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
@@ -892,7 +1090,7 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {!scannerOpen && tab === 'receive' && !pendingSendPickup && (
+        {!scannerOpen && tab === 'receive' && !receiveCompleted && !pendingSendPickup && (
           <div className="space-y-4">
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col items-center text-center gap-3">
               {pairStatus === 'creating' && (
@@ -1097,9 +1295,9 @@ export function SyncDevicesModal({
                 <div>
                   <div className="font-bold">Encrypted transfer sent!</div>
                   <p className="text-emerald-900 mt-0.5">
-                    Sent {(pairSentDone.bytes / (1024 * 1024)).toFixed(2)} MB ({pairSentDone.totalFiles}{' '}
-                    file(s)). Your other device will import it automatically and delete the temporary
-                    copy from the server.
+                    Sent <strong>{formatTransferSize(pairSentDone.bytes)}</strong> (
+                    {pairSentDone.totalFiles} file(s)). Your other device will import it
+                    automatically and delete the temporary copy from the server.
                   </p>
                 </div>
               </div>
@@ -1126,6 +1324,7 @@ export function SyncDevicesModal({
                     )}
                   </div>
                 </div>
+                {busy && renderSendProgressBar()}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -1194,14 +1393,17 @@ export function SyncDevicesModal({
                 </div>
 
                 {busy && (
-                  <button
-                    type="button"
-                    onClick={() => uploadAbortRef.current?.abort()}
-                    className="w-full min-h-[38px] px-3 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    Cancel Upload
-                  </button>
+                  <div className="space-y-2">
+                    {renderSendProgressBar()}
+                    <button
+                      type="button"
+                      onClick={() => uploadAbortRef.current?.abort()}
+                      className="w-full min-h-[38px] px-3 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Cancel Upload
+                    </button>
+                  </div>
                 )}
 
                 <div className="rounded-xl border border-slate-200 p-3 space-y-2">
@@ -1280,7 +1482,7 @@ export function SyncDevicesModal({
                       <p className="text-xs text-slate-600 max-w-sm">
                         Scan this QR on the receiving device (or copy the full encrypted link). It
                         self-destructs right after one download (
-                        {(relayResult.bytes / (1024 * 1024)).toFixed(2)} MB).
+                        <strong>{formatTransferSize(relayResult.bytes)}</strong>).
                       </p>
                     </div>
                   </>
