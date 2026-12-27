@@ -11,6 +11,11 @@ import {
   isEncryptedPayloadBytes,
   sha256Hex,
 } from './syncCrypto';
+import {
+  applySettingsSyncPayload,
+  buildSettingsSyncPayload,
+  markTripIdsSynced,
+} from './syncSettingsBundle';
 import type {
   ActivityType,
   GpsPointRecord,
@@ -102,6 +107,7 @@ function extensionFromMime(mimeType: string, fallbackType: 'photo' | 'video'): s
 
 export interface ExportArchiveOptions {
   excludeVideos?: boolean;
+  includeSettings?: boolean;
 }
 
 /**
@@ -195,6 +201,11 @@ export async function exportSessionsToZipArchive(
     }
   }
 
+  if (options?.includeSettings) {
+    const settingsPayload = await buildSettingsSyncPayload();
+    await addFileWithChecksum('settings.json', JSON.stringify(settingsPayload, null, 2));
+  }
+
   const manifest: PortableArchiveManifest = {
     schema: 'weekend-pulse-archive-v3',
     exportedAt: new Date().toISOString(),
@@ -252,6 +263,7 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
   importedSessions: TrackingSession[];
   totalPoints: number;
   totalMedia: number;
+  restoredSettings: string[];
 }> {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const manifestEntry = zip.file('manifest.json');
@@ -376,7 +388,22 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
     totalMedia += mediaRecords.length;
   }
 
-  return {importedSessions, totalPoints, totalMedia};
+  let restoredSettings: string[] = [];
+  const settingsEntry = zip.file('settings.json');
+  if (settingsEntry) {
+    try {
+      const settingsRaw = JSON.parse(await settingsEntry.async('string')) as unknown;
+      restoredSettings = await applySettingsSyncPayload(settingsRaw);
+    } catch {
+      // Keep trip import intact if optional settings payload is unreadable
+    }
+  }
+
+  if (importedSessions.length > 0) {
+    markTripIdsSynced(importedSessions.map((s) => s.id));
+  }
+
+  return {importedSessions, totalPoints, totalMedia, restoredSettings};
 }
 
 /**
@@ -789,13 +816,15 @@ export async function sendSessionsToTransferRelay(
   totalFiles: number;
   encryptionKey: string;
   pickupToken: string;
+  uploadToken: string;
   encrypted: boolean;
 }> {
-  if (sessionIds.length === 0) {
-    throw new Error('Select at least one trip to send.');
+  if (sessionIds.length === 0 && !options?.includeSettings) {
+    throw new Error('Select at least one trip (or include settings) to send.');
   }
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
+    includeSettings: options?.includeSettings,
   });
 
   const encryptionKey = generateTransferKeyBase64Url();
@@ -868,6 +897,7 @@ export async function sendSessionsToTransferRelay(
     }
     options?.onProgress?.(100);
     recordBackupTimestamp('relay', sessionIds.length);
+    if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
     return {
       code: doneBody.code,
       expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
@@ -876,6 +906,7 @@ export async function sendSessionsToTransferRelay(
       totalFiles: exported.totalFiles,
       encryptionKey,
       pickupToken,
+      uploadToken,
       encrypted: true,
     };
   }
@@ -886,6 +917,7 @@ export async function sendSessionsToTransferRelay(
     headers: {
       'Content-Type': 'application/octet-stream',
       'X-Pickup-Token-Hash': pickupTokenHash,
+      'X-Upload-Token-Hash': uploadTokenHash,
     },
     body: encryptedBlob,
   });
@@ -903,6 +935,7 @@ export async function sendSessionsToTransferRelay(
   }
   options?.onProgress?.(100);
   recordBackupTimestamp('relay', sessionIds.length);
+  if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
 
   return {
     code: payload.code,
@@ -912,8 +945,19 @@ export async function sendSessionsToTransferRelay(
     totalFiles: exported.totalFiles,
     encryptionKey,
     pickupToken,
+    uploadToken,
     encrypted: true,
   };
+}
+
+export async function cancelSendRelayTransfer(
+  code: string,
+  uploadToken: string
+): Promise<void> {
+  await fetch(resolveApiUrl(`/api/sync-relay/${encodeURIComponent(code)}`), {
+    method: 'DELETE',
+    headers: {'X-Upload-Token': uploadToken},
+  }).catch(() => {});
 }
 
 /**
@@ -928,6 +972,7 @@ export async function receiveSessionsFromTransferRelay(
   importedSessions: TrackingSession[];
   totalPoints: number;
   totalMedia: number;
+  restoredSettings: string[];
 }> {
   const code = rawCode.replace(/\D/g, '').slice(0, 6);
   if (!/^\d{6}$/.test(code)) {
@@ -1058,6 +1103,7 @@ export async function downloadAndImportPairedTransfer(
   importedSessions: TrackingSession[];
   totalPoints: number;
   totalMedia: number;
+  restoredSettings: string[];
 }> {
   const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`), {
     headers: {'X-Pickup-Token': receiveToken},
@@ -1102,11 +1148,12 @@ export async function sendSessionsToPairing(
   sessionIds: string[],
   options?: ExportArchiveOptions & {onProgress?: (pct: number) => void}
 ): Promise<{bytes: number; totalFiles: number}> {
-  if (sessionIds.length === 0) {
-    throw new Error('Select at least one trip to send.');
+  if (sessionIds.length === 0 && !options?.includeSettings) {
+    throw new Error('Select at least one trip (or include settings) to send.');
   }
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
+    includeSettings: options?.includeSettings,
   });
   options?.onProgress?.(8);
   const encryptedBlob = await encryptBlobForTransfer(exported.blob, encryptionKey);
@@ -1162,6 +1209,7 @@ export async function sendSessionsToPairing(
     }
     options?.onProgress?.(100);
     recordBackupTimestamp('relay', sessionIds.length);
+    if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
     return {bytes: doneBody.bytes ?? encryptedBlob.size, totalFiles: exported.totalFiles};
   }
 
@@ -1179,6 +1227,7 @@ export async function sendSessionsToPairing(
   }
   options?.onProgress?.(100);
   recordBackupTimestamp('relay', sessionIds.length);
+  if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
   return {bytes: payload.bytes ?? encryptedBlob.size, totalFiles: exported.totalFiles};
 }
 

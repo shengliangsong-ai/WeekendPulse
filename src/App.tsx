@@ -13,15 +13,24 @@ import {
   VolumeX,
   WifiOff,
 } from 'lucide-react';
-import {useEffect, useRef, useState} from 'react';
+import {lazy, Suspense, useEffect, useRef, useState} from 'react';
 import {ErrorBoundary} from './components/ErrorBoundary';
-import {LiveRoomScreen} from './components/LiveRoomScreen';
-import {MediaGalleryScreen} from './components/MediaGalleryScreen';
 import {PWAInstallButton} from './components/PWAInstallButton';
-import {SafetyModeScreen} from './components/SafetyModeScreen';
-import {SettingsScreen} from './components/SettingsScreen';
 import {TrackScreen} from './components/TrackScreen';
 import {TripsScreen} from './components/TripsScreen';
+
+const LiveRoomScreen = lazy(() =>
+  import('./components/LiveRoomScreen').then((m) => ({default: m.LiveRoomScreen}))
+);
+const MediaGalleryScreen = lazy(() =>
+  import('./components/MediaGalleryScreen').then((m) => ({default: m.MediaGalleryScreen}))
+);
+const SafetyModeScreen = lazy(() =>
+  import('./components/SafetyModeScreen').then((m) => ({default: m.SafetyModeScreen}))
+);
+const SettingsScreen = lazy(() =>
+  import('./components/SettingsScreen').then((m) => ({default: m.SettingsScreen}))
+);
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import {formatElapsedClock} from './services/gpsFilter';
 import {idbCache} from './services/indexedDb';
@@ -158,10 +167,26 @@ export default function App() {
 
   useEffect(() => {
     const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    const onSettingsImported = () => {
+      void idbCache.getPreferences().then((saved) => {
+        if (saved) {
+          setPrefs(saved);
+          trackingSessionController.updatePreferences({
+            allowOnlineGoogleElevation: saved.enableOptionalGoogleElevation,
+            allowOnlineReverseGeocode: saved.enableOptionalReverseGeocode,
+            keepScreenAwake: saved.keepScreenAwake,
+            autoPause: saved.autoPause,
+            maxDurationHours: saved.maxDurationHours ?? 3,
+          });
+        }
+      });
+    };
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    window.addEventListener('wp-settings-imported', onSettingsImported);
     const unsubUpdate = subscribePwaUpdate(setUpdateAvailable);
     return () => {
       window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+      window.removeEventListener('wp-settings-imported', onSettingsImported);
       unsubUpdate();
     };
   }, []);
@@ -746,36 +771,44 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'live' && (
-            <LiveRoomScreen
-              snapshot={liveRoomSnap}
-              trackingSnapshot={snapshot}
-              speedUnit={prefs.unit}
-              autoStartOnCountdown={autoStartOnCountdown}
-              onToggleAutoStart={handleToggleAutoStart}
-              initialRoomCode={initialRoomCode}
-              onConsumeRoomCode={() => setInitialRoomCode(null)}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+                Loading view…
+              </div>
+            }
+          >
+            {activeTab === 'live' && (
+              <LiveRoomScreen
+                snapshot={liveRoomSnap}
+                trackingSnapshot={snapshot}
+                speedUnit={prefs.unit}
+                autoStartOnCountdown={autoStartOnCountdown}
+                onToggleAutoStart={handleToggleAutoStart}
+                initialRoomCode={initialRoomCode}
+                onConsumeRoomCode={() => setInitialRoomCode(null)}
+              />
+            )}
 
-          {activeTab === 'media' && <MediaGalleryScreen />}
+            {activeTab === 'media' && <MediaGalleryScreen />}
 
-          {activeTab === 'settings' && (
-            <SettingsScreen prefs={prefs} onUpdatePrefs={setPrefs} />
-          )}
+            {activeTab === 'settings' && (
+              <SettingsScreen prefs={prefs} onUpdatePrefs={setPrefs} />
+            )}
 
-          {activeTab === 'safety' && (
-            <SafetyModeScreen
-              snapshot={safetySnap}
-              trackingSnapshot={snapshot}
-              speedUnit={prefs.unit}
-              initialCode={initialSafetyParams?.code ?? null}
-              initialRole={initialSafetyParams?.role ?? null}
-              autoTriggerSos={Boolean(initialSafetyParams?.sos)}
-              onConsumeParams={() => setInitialSafetyParams(null)}
-              onOpenLiveRoom={() => setActiveTab('live')}
-            />
-          )}
+            {activeTab === 'safety' && (
+              <SafetyModeScreen
+                snapshot={safetySnap}
+                trackingSnapshot={snapshot}
+                speedUnit={prefs.unit}
+                initialCode={initialSafetyParams?.code ?? null}
+                initialRole={initialSafetyParams?.role ?? null}
+                autoTriggerSos={Boolean(initialSafetyParams?.sos)}
+                onConsumeParams={() => setInitialSafetyParams(null)}
+                onOpenLiveRoom={() => setActiveTab('live')}
+              />
+            )}
+          </Suspense>
           </ErrorBoundary>
         </main>
 

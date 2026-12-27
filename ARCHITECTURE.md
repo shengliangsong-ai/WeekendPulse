@@ -41,10 +41,10 @@ flowchart TB
   end
 
   subgraph Server["server.ts (Express + ws, Stateless / Ephemeral)"]
-    REST["REST Endpoints<br/>GET /api/health<br/>GET /api/elevation<br/>POST/GET /api/sync-relay* (30m TTL, ≤250MB)<br/>GET /api/team/feed (bay-peloton-feed-v1)<br/>POST /api/crew/sync & /clone-route"]
+    REST["REST Endpoints<br/>GET /api/health<br/>GET /api/elevation<br/>POST/GET/DELETE /api/sync-relay* & /api/sync-pair* (E2EE, 1-time pickup, ≤250MB)<br/>GET /api/team/feed (bay-peloton-feed-v1)<br/>POST /api/crew/sync & /clone-route"]
     WSLive["/ws/live-room<br/>In-Memory · ≤40 rooms · PTT · 4-cam signaling"]
     WSSafe["/ws/safety<br/>In-Memory · 2h TTL · Breadcrumbs · 15s audio"]
-    TempDisk[("data/sync-relay/<br/>Auto-pruned temp ZIPs")]
+    TempDisk[("data/sync-relay/<br/>1-time auto-deleted E2EE blobs")]
     REST --> TempDisk
   end
 
@@ -80,11 +80,12 @@ sequenceDiagram
   Track->>IDB: Save session, gpsPoints, media blobs
   Note over Rider,IDB: Analytics, Wellness/BP, PRs & Video render run 100% locally
 
-  Rider->>Relay: Send to Computer (chunked SHA-256 ZIP, 30m TTL)
-  Relay-->>Rider: 6-digit code + QR
-  Desk->>Relay: GET /api/sync-relay/:code
-  Relay-->>Desk: Verified ZIP bundle
-  Desk->>IDB: Import transactionally (record lastBackup)
+  Desk->>Relay: POST /api/sync-pair (hashed upload & pickup tokens)
+  Relay-->>Desk: pairId (Receiver shows QR with AES-256 key in #fragment)
+  Rider->>Relay: Scan QR, confirm & upload E2EE WPENC1 blob (≤250MB)
+  Desk->>Relay: GET /api/sync-pair/:pairId/download (1-time auto-delete)
+  Relay-->>Desk: Encrypted blob (server never sees key)
+  Desk->>IDB: Decrypt locally, verify SHA-256, import trips & optional settings
 
   Desk->>Relay: POST /api/crew/sync (public URL)
   Relay->>Crew: GET /api/team/feed (validated public host)
@@ -156,7 +157,7 @@ sequenceDiagram
 | `weekend_pulse_camera_grid_v1` | `localStorage` | Rule-of-thirds camera viewfinder grid overlay toggle on `TrackScreen` |
 | `weekend_pulse_auto_start_countdown` | `localStorage` | Auto-start tracker toggle when a Live Room synchronized countdown hits zero |
 
-> **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), grouped **`Import / Export ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
+> **Wave 8 Tooling:** `TripsScreen` supports atomic **Merge 2 Trips** (chronological GPS merge, media reassignment, recomputed totals/moving time/elevation/HR/power/cadence), unified E2EE **`Sync Devices`** (bidirectional QR pairing, in-app `jsQR` scanner, optional settings sync, unsynced filtering), grouped **`Files & Backup ▾`** actions, and `TripSummaryView` consolidates secondary exports (`ZIP`, `PDF`, `GPX`, `TCX`, `FIT`, `Story Card`, `JSON`, `Crop`) under a clean **`Export ▾`** menu.
 
 > **Chain Mesh Safety & Multi-Room Virtual Safe Teams:** `meshChainSafety.ts` computes connected peer-to-peer chains (`p1 ↔ p2 ↔ … ↔ p20`) from Haversine distances, flags bridge cut-edges (Tarjan's algorithm) and stretching links (`≥80%` range), and alerts isolated hikers with exact distance and compass bearing back to the nearest main-group member (haptic + optional voice alert). `multiRoomPool.ts` maintains up to `5` concurrent `/ws/live-room` WebSocket connections so users can join, leave, and switch across multiple Virtual Safe Team rooms simultaneously while keeping GPS sharing, unread badges, and separation alerts live in every room. `MeshRelayRouter` + `getNativeMeshRelayPlugin()` define the drop-in contract for zero-LTE native Capacitor builds (Apple Multipeer Connectivity / Google Nearby Connections).
 

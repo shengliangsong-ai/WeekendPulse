@@ -1,5 +1,6 @@
 import {extractExifFromPhotoFile} from './exifGps';
 import {idbCache} from './indexedDb';
+import {getAppPlatform} from './nativeBridge';
 import type {MediaRecord} from '../types/tracking';
 
 export function pickSupportedVideoMimeType(hasAudio: boolean): string {
@@ -212,6 +213,17 @@ export class InTripCameraController {
     facingMode: 'environment' | 'user' = this.facingMode
   ): Promise<MediaStream> {
     if (!this.isSupported()) {
+      const platform = getAppPlatform();
+      if (platform === 'ios') {
+        throw new Error(
+          'Live camera is unavailable in this iOS shell. On a real iPhone, add both NSCameraUsageDescription and NSMicrophoneUsageDescription to ios/App/App/Info.plist and reinstall. Note: the Xcode iOS Simulator has no camera hardware — use Attach from Library to test media there.'
+        );
+      }
+      if (platform === 'android') {
+        throw new Error(
+          'Live camera is unavailable in this Android shell. Confirm camera permissions are granted in app settings. You can still attach photos/videos from your device library.'
+        );
+      }
       throw new Error(
         'Camera API (getUserMedia) is unavailable in this browser. You can still attach photos/videos from your device library.'
       );

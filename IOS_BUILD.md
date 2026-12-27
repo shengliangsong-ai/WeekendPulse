@@ -199,7 +199,7 @@ Verify active plugins inside the running iPhone app under **Settings → Runtime
 
 ---
 
-## 7. Deep Links (Optional — `/?room=CODE`, `/?sync=123456`, `/?safety=CODE`)
+## 7. Deep Links (Optional — `/?room=CODE`, `/?pair=ID`, `/?sync=CODE`, `/?safety=CODE`)
 
 To make invite links or QR codes open straight inside the native app:
 
@@ -397,4 +397,4 @@ Requires a **$99/yr Apple Developer Program** membership:
 | **GPS stops when iPhone screen locks** | Install `@capacitor-community/background-geolocation` (Section 6), add `NSLocationAlwaysAndWhenInUseUsageDescription`, and enable **Location updates** under **Background Modes**. |
 | **Bluetooth HR / Power meter won't pair** | Install `@capacitor-community/bluetooth-le` (Section 6) and add `NSBluetoothAlwaysUsageDescription`. Standard `WKWebView` does not support Web Bluetooth. |
 | **YouTube OAuth popup blocked in native shell** | External Google OAuth redirects inside `capacitor://localhost` require configuring an iOS OAuth client ID / ASWebAuthenticationSession flow, or using manual YouTube link pasting on device. |
-| **Camera/Mic prompt never appears** | Verify `NSCameraUsageDescription` and `NSMicrophoneUsageDescription` are present in `ios/App/App/Info.plist`, then delete & reinstall the app on the iPhone. |
+| **Camera/Mic prompt never appears or shows unavailable** | Verify `NSCameraUsageDescription` and `NSMicrophoneUsageDescription` are present in `ios/App/App/Info.plist`, then delete & reinstall the app on a **physical iPhone**. (The Xcode **iOS Simulator** has no hardware camera and does not pass through your MacBook webcam.) |

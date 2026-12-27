@@ -1,6 +1,8 @@
 import {
   ArrowLeftRight,
+  Camera,
   CheckCircle2,
+  Clock,
   Copy,
   Link2,
   Loader2,
@@ -13,12 +15,13 @@ import {
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {copyTextToClipboard} from '../services/clipboard';
 import {idbCache} from '../services/indexedDb';
 import {getShareOrigin} from '../services/nativeBridge';
 import {
   cancelReceivePairingSession,
+  cancelSendRelayTransfer,
   checkPairingReadyForSend,
   createReceivePairingSession,
   downloadAndImportPairedTransfer,
@@ -29,7 +32,9 @@ import {
   type ReceivePairingSession,
 } from '../services/syncArchiveService';
 import {parseSyncLinkInput, type ParsedSyncLink} from '../services/syncCrypto';
+import {getUnsyncedSessions} from '../services/syncSettingsBundle';
 import type {TrackingSession} from '../types/tracking';
+import {SyncQrScanner} from './SyncQrScanner';
 
 export type SyncModalTab = 'receive' | 'send';
 
@@ -48,9 +53,17 @@ export interface SyncDevicesModalProps {
     importedSessions: TrackingSession[];
     totalPoints: number;
     totalMedia: number;
+    restoredSettings: string[];
   }) => Promise<void> | void;
   onNotice: (text: string) => void;
   onVideosCleared: (removedClips: number, removedRecaps: number) => Promise<void> | void;
+}
+
+function formatCountdown(expiresAt: number, nowMs: number): string {
+  const remainingSec = Math.max(0, Math.floor((expiresAt - nowMs) / 1000));
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function SyncDevicesModal({
@@ -72,6 +85,10 @@ export function SyncDevicesModal({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [includeSettings, setIncludeSettings] = useState(true);
+  const [sendScope, setSendScope] = useState<'default' | 'unsynced'>('default');
 
   // Receive (Show Pairing QR) state
   const [pairSession, setPairSession] = useState<ReceivePairingSession | null>(null);
@@ -87,7 +104,7 @@ export function SyncDevicesModal({
 
   // Manual paste link / code in Receive tab
   const [manualReceiveInput, setManualReceiveInput] = useState('');
-  // Pending confirmation when opening a sender's /?sync=... link
+  // Pending confirmation when opening/scanning a sender's /?sync=... link
   const [pendingSendPickup, setPendingSendPickup] = useState<ParsedSyncLink | null>(null);
 
   // Send tab: active paired receiver (scanned/pasted QR)
@@ -99,6 +116,7 @@ export function SyncDevicesModal({
   // Send tab: sender-created one-time QR/code fallback
   const [relayResult, setRelayResult] = useState<{
     code: string;
+    uploadToken: string;
     expiresAt: number;
     bytes: number;
     totalFiles: number;
@@ -108,9 +126,29 @@ export function SyncDevicesModal({
   } | null>(null);
   const [copiedSendLink, setCopiedSendLink] = useState(false);
   const [confirmClearVideos, setConfirmClearVideos] = useState(false);
+  const [revokingSend, setRevokingSend] = useState(false);
 
-  const targetSessionIds =
-    checkedIds.size > 0 ? Array.from(checkedIds) : sessions.map((s) => s.id);
+  const unsyncedSessions = useMemo(
+    () => (open ? getUnsyncedSessions(sessions) : []),
+    [open, sessions]
+  );
+
+  const targetSessionIds = useMemo(() => {
+    if (sendScope === 'unsynced' && unsyncedSessions.length > 0) {
+      return unsyncedSessions.map((s) => s.id);
+    }
+    return checkedIds.size > 0 ? Array.from(checkedIds) : sessions.map((s) => s.id);
+  }, [sendScope, unsyncedSessions, checkedIds, sessions]);
+
+  const canSendNow = targetSessionIds.length > 0 || includeSettings;
+
+  // Live 1s countdown clock when an active QR code is shown
+  useEffect(() => {
+    if (!open || (!pairSession && !relayResult)) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, pairSession, relayResult]);
 
   // Clean up active pairing session on close/unmount
   const cleanupActivePairing = useCallback(() => {
@@ -131,6 +169,8 @@ export function SyncDevicesModal({
     setProgress(null);
     setPairSentDone(null);
     setConfirmClearVideos(false);
+    setScannerOpen(false);
+    setSendScope('default');
 
     if (incomingLink) {
       if (incomingLink.kind === 'pair') {
@@ -151,18 +191,23 @@ export function SyncDevicesModal({
     setTab(initialTab);
   }, [open, initialTab, incomingLink, onConsumeIncomingLink]);
 
-  // Escape key closes modal
+  // Escape key closes scanner first, then modal
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key !== 'Escape') return;
+      if (scannerOpen) {
+        setScannerOpen(false);
+        return;
+      }
+      if (!busy) {
         cleanupActivePairing();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, cleanupActivePairing, onClose]);
+  }, [open, scannerOpen, busy, cleanupActivePairing, onClose]);
 
   // Create a receiver pairing QR session
   const startReceivePairing = useCallback(async () => {
@@ -196,12 +241,28 @@ export function SyncDevicesModal({
       cleanupActivePairing();
       return;
     }
-    if (tab === 'receive' && !pendingSendPickup && !pairSession && pairStatus !== 'done' && pairStatus !== 'error') {
+    if (
+      tab === 'receive' &&
+      !pendingSendPickup &&
+      !scannerOpen &&
+      !pairSession &&
+      pairStatus !== 'done' &&
+      pairStatus !== 'error'
+    ) {
       void startReceivePairing();
     }
-  }, [open, tab, pendingSendPickup, pairSession, pairStatus, startReceivePairing, cleanupActivePairing]);
+  }, [
+    open,
+    tab,
+    pendingSendPickup,
+    scannerOpen,
+    pairSession,
+    pairStatus,
+    startReceivePairing,
+    cleanupActivePairing,
+  ]);
 
-  // Reset error/done state when switching to Receive after closing
+  // Reset state when modal closes
   useEffect(() => {
     if (!open) {
       setPairStatus('creating');
@@ -213,8 +274,30 @@ export function SyncDevicesModal({
       setRelayResult(null);
       setPairSentDone(null);
       setConfirmClearVideos(false);
+      setScannerOpen(false);
+      setSendScope('default');
     }
   }, [open]);
+
+  const formatImportSummary = (res: {
+    importedSessions: TrackingSession[];
+    totalPoints: number;
+    totalMedia: number;
+    restoredSettings: string[];
+  }): string => {
+    const parts: string[] = [];
+    if (res.importedSessions.length > 0) {
+      parts.push(
+        `${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, ${res.totalMedia} media file(s)`
+      );
+    }
+    if (res.restoredSettings.length > 0) {
+      parts.push(`settings (${res.restoredSettings.join(', ')})`);
+    }
+    return parts.length > 0
+      ? `Synced ${parts.join(' + ')} securely.`
+      : 'Sync complete (no new items found).';
+  };
 
   // Poll active pairing session while waiting for the other device to push
   useEffect(() => {
@@ -249,9 +332,7 @@ export function SyncDevicesModal({
             pairSessionRef.current = null;
             setPairStatus('done');
             await onImportSuccess(imported);
-            onNotice(
-              `Synced ${imported.importedSessions.length} trip(s), ${imported.totalPoints} GPS points, and ${imported.totalMedia} media file(s) securely.`
-            );
+            onNotice(formatImportSummary(imported));
             onClose();
           } catch (importErr) {
             if (!cancelled) {
@@ -310,6 +391,27 @@ export function SyncDevicesModal({
     };
   }, [open, tab, activeTargetPair]);
 
+  const handleScannedQrText = (decoded: string) => {
+    setScannerOpen(false);
+    const parsed = parseSyncLinkInput(decoded);
+    if (!parsed) {
+      setError('That QR code is not a valid Weekend Pulse Sync or Pairing link.');
+      return;
+    }
+    setError(null);
+    if (parsed.kind === 'pair') {
+      cleanupActivePairing();
+      setTab('send');
+      setActiveTargetPair(parsed);
+      setPendingSendPickup(null);
+      setRelayResult(null);
+    } else {
+      setTab('receive');
+      setPendingSendPickup(parsed);
+      setActiveTargetPair(null);
+    }
+  };
+
   const handleConfirmPendingPickup = async () => {
     if (!pendingSendPickup) return;
     setBusy(true);
@@ -320,9 +422,7 @@ export function SyncDevicesModal({
         pickupToken: pendingSendPickup.pickupToken,
       });
       await onImportSuccess(res);
-      onNotice(
-        `Imported ${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s).`
-      );
+      onNotice(formatImportSummary(res));
       setPendingSendPickup(null);
       onClose();
     } catch (err) {
@@ -339,7 +439,7 @@ export function SyncDevicesModal({
       return;
     }
     if (parsed.kind === 'pair') {
-      // User accidentally pasted a receiver pairing link into Receive — guide them straight to Send
+      cleanupActivePairing();
       setTab('send');
       setActiveTargetPair(parsed);
       setManualReceiveInput('');
@@ -353,9 +453,7 @@ export function SyncDevicesModal({
         pickupToken: parsed.pickupToken,
       });
       await onImportSuccess(res);
-      onNotice(
-        `Imported ${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s).`
-      );
+      onNotice(formatImportSummary(res));
       setManualReceiveInput('');
       onClose();
     } catch (err) {
@@ -378,8 +476,8 @@ export function SyncDevicesModal({
 
   const handleSendToPairedReceiver = async () => {
     if (!activeTargetPair || !activeTargetPair.key || !activeTargetPair.uploadToken) return;
-    if (targetSessionIds.length === 0) {
-      setError('You have no saved trips to send yet.');
+    if (!canSendNow) {
+      setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
     setBusy(true);
@@ -393,6 +491,7 @@ export function SyncDevicesModal({
         targetSessionIds,
         {
           excludeVideos: !includeVideos,
+          includeSettings,
           onProgress: setProgress,
         }
       );
@@ -400,10 +499,9 @@ export function SyncDevicesModal({
       setActiveTargetPair(null);
       setPairCheckStatus('idle');
       onNotice(
-        `Encrypted & sent ${targetSessionIds.length} trip(s) (${(
-          res.bytes /
-          (1024 * 1024)
-        ).toFixed(2)} MB).`
+        `Encrypted & sent ${targetSessionIds.length} trip(s)${
+          includeSettings ? ' + settings' : ''
+        } (${(res.bytes / (1024 * 1024)).toFixed(2)} MB).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed sending trips.');
@@ -414,8 +512,8 @@ export function SyncDevicesModal({
   };
 
   const handleCreateOneTimeSendQr = async () => {
-    if (targetSessionIds.length === 0) {
-      setError('Select at least one trip to send.');
+    if (!canSendNow) {
+      setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
     setBusy(true);
@@ -425,6 +523,7 @@ export function SyncDevicesModal({
     try {
       const res = await sendSessionsToTransferRelay(targetSessionIds, {
         excludeVideos: !includeVideos,
+        includeSettings,
         onProgress: setProgress,
       });
       const shareUrl = `${getShareOrigin()}/?sync=${res.code}#k=${encodeURIComponent(
@@ -436,6 +535,7 @@ export function SyncDevicesModal({
       });
       setRelayResult({
         code: res.code,
+        uploadToken: res.uploadToken,
         expiresAt: res.expiresAt,
         bytes: res.bytes,
         totalFiles: res.totalFiles,
@@ -449,6 +549,19 @@ export function SyncDevicesModal({
     } finally {
       setBusy(false);
       setProgress(null);
+    }
+  };
+
+  const handleRevokeSendRelay = async () => {
+    if (!relayResult) return;
+    setRevokingSend(true);
+    try {
+      await cancelSendRelayTransfer(relayResult.code, relayResult.uploadToken);
+      setRelayResult(null);
+      setConfirmClearVideos(false);
+      onNotice('Transfer cancelled and deleted from the relay.');
+    } finally {
+      setRevokingSend(false);
     }
   };
 
@@ -475,10 +588,14 @@ export function SyncDevicesModal({
   if (!open) return null;
 
   const handleCloseClick = () => {
-    if (busy) return;
+    if (busy || revokingSend) return;
+    setScannerOpen(false);
     cleanupActivePairing();
     onClose();
   };
+
+  const pairCountdown = pairSession ? formatCountdown(pairSession.expiresAt, nowMs) : null;
+  const sendCountdown = relayResult ? formatCountdown(relayResult.expiresAt, nowMs) : null;
 
   return (
     <div
@@ -504,12 +621,12 @@ export function SyncDevicesModal({
             </h3>
             <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5 text-emerald-600" />
-              End-to-end encrypted · one-time pickup · works Phone ↔ Computer ↔ Phone
+              End-to-end encrypted · one-time pickup · Phone ↔ Computer ↔ Phone
             </p>
           </div>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || revokingSend}
             onClick={handleCloseClick}
             aria-label="Close Sync Devices"
             className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40"
@@ -525,6 +642,7 @@ export function SyncDevicesModal({
             disabled={busy}
             onClick={() => {
               setError(null);
+              setScannerOpen(false);
               setTab('receive');
             }}
             className={`min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors ${
@@ -541,6 +659,7 @@ export function SyncDevicesModal({
             disabled={busy}
             onClick={() => {
               setError(null);
+              setScannerOpen(false);
               cleanupActivePairing();
               setTab('send');
             }}
@@ -566,14 +685,27 @@ export function SyncDevicesModal({
           </div>
         )}
 
+        {/* In-App QR Scanner Overlay */}
+        {scannerOpen && (
+          <SyncQrScanner
+            label={
+              tab === 'send'
+                ? 'Scan the QR code on the receiving device'
+                : 'Scan the QR code on the sending device'
+            }
+            onScan={handleScannedQrText}
+            onCancel={() => setScannerOpen(false)}
+          />
+        )}
+
         {/* === RECEIVE TAB === */}
-        {tab === 'receive' && pendingSendPickup && (
+        {!scannerOpen && tab === 'receive' && pendingSendPickup && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
               <div className="text-xs text-slate-800 space-y-1">
                 <div className="font-bold text-sm text-slate-900">
-                  Import Encrypted Trips from Another Device?
+                  Import Encrypted Transfer?
                 </div>
                 <p>
                   Transfer <strong className="font-mono">{pendingSendPickup.id}</strong> is ready.
@@ -582,8 +714,8 @@ export function SyncDevicesModal({
                 </p>
                 {!pendingSendPickup.key && (
                   <p className="text-amber-800 font-semibold">
-                    Note: This link did not include an encryption key fragment (#k=…). It will only
-                    work for older unencrypted transfers.
+                    Note: This link did not include an encryption key fragment (#k=…). It only works
+                    for older unencrypted transfers.
                   </p>
                 )}
               </div>
@@ -595,7 +727,11 @@ export function SyncDevicesModal({
                 onClick={() => void handleConfirmPendingPickup()}
                 className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
               >
-                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                {busy ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4" />
+                )}
                 {busy ? 'Decrypting & Importing...' : 'Approve & Import'}
               </button>
               <button
@@ -610,7 +746,7 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {tab === 'receive' && !pendingSendPickup && (
+        {!scannerOpen && tab === 'receive' && !pendingSendPickup && (
           <div className="space-y-4">
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col items-center text-center gap-3">
               {pairStatus === 'creating' && (
@@ -620,7 +756,9 @@ export function SyncDevicesModal({
                 </div>
               )}
 
-              {(pairStatus === 'waiting' || pairStatus === 'uploading' || pairStatus === 'downloading') &&
+              {(pairStatus === 'waiting' ||
+                pairStatus === 'uploading' ||
+                pairStatus === 'downloading') &&
                 pairQrUrl && (
                   <>
                     <img
@@ -636,9 +774,15 @@ export function SyncDevicesModal({
                             ? `Receiving encrypted transfer… ${pairUploadPct}%`
                             : 'Decrypting & verifying SHA-256…'}
                       </div>
+                      {pairCountdown && (
+                        <div className="text-[11px] font-mono font-semibold text-slate-500 inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          Expires in {pairCountdown}
+                        </div>
+                      )}
                       <p className="text-xs text-slate-600 max-w-xs">
                         {pairStatus === 'waiting'
-                          ? 'Open Weekend Pulse on your phone (or another computer) by scanning this QR. You’ll confirm before anything is sent.'
+                          ? 'Scan this QR from your sending device (Camera app or Sync Devices → Scan QR). You’ll confirm before anything is sent.'
                           : 'Keep this window open for a few seconds until import finishes.'}
                       </p>
                     </div>
@@ -696,9 +840,22 @@ export function SyncDevicesModal({
             </div>
 
             <div className="rounded-xl border border-slate-200 p-3 space-y-2">
-              <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
-                <Link2 className="w-3.5 h-3.5 text-slate-500" />
-                Or paste a Sync Link copied from the sending device
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                  <Link2 className="w-3.5 h-3.5 text-slate-500" />
+                  Sender showed a QR or link first?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setScannerOpen(true);
+                  }}
+                  className="min-h-[32px] px-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-amber-100"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Scan QR
+                </button>
               </div>
               <div className="flex gap-2">
                 <input
@@ -722,23 +879,54 @@ export function SyncDevicesModal({
         )}
 
         {/* === SEND TAB === */}
-        {tab === 'send' && (
+        {!scannerOpen && tab === 'send' && (
           <div className="space-y-4">
-            {/* Shared options */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
-              <span className="font-semibold text-slate-800">
-                {checkedIds.size > 0
-                  ? `${checkedIds.size} selected trip(s) ready`
-                  : `All ${sessions.length} saved trip(s) ready`}
-              </span>
-              <label className="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeVideos}
-                  onChange={(e) => onToggleIncludeVideos(e.target.checked)}
-                />
-                Include videos
-              </label>
+            {/* Scope & content options */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-800">
+                  {sendScope === 'unsynced' && unsyncedSessions.length > 0
+                    ? `${unsyncedSessions.length} unsynced trip(s)`
+                    : checkedIds.size > 0
+                      ? `${checkedIds.size} selected trip(s)`
+                      : `${sessions.length} saved trip(s)`}
+                </span>
+                {unsyncedSessions.length > 0 && unsyncedSessions.length < sessions.length && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSendScope((prev) => (prev === 'unsynced' ? 'default' : 'unsynced'))
+                    }
+                    className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      sendScope === 'unsynced'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                    }`}
+                  >
+                    {sendScope === 'unsynced'
+                      ? 'Showing Unsynced Only'
+                      : `Select Unsynced (${unsyncedSessions.length})`}
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-slate-700">
+                <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeVideos}
+                    onChange={(e) => onToggleIncludeVideos(e.target.checked)}
+                  />
+                  Include videos
+                </label>
+                <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeSettings}
+                    onChange={(e) => setIncludeSettings(e.target.checked)}
+                  />
+                  Include settings, gear &amp; goals
+                </label>
+              </div>
             </div>
 
             {pairSentDone && (
@@ -766,7 +954,7 @@ export function SyncDevicesModal({
                     </div>
                     <p>
                       Only continue if you just scanned this QR code on your receiving device. Your
-                      trips will be encrypted on this device before uploading.
+                      data will be encrypted locally before uploading.
                     </p>
                     {pairCheckStatus === 'checking' && (
                       <div className="text-slate-600 inline-flex items-center gap-1.5 pt-0.5">
@@ -779,18 +967,16 @@ export function SyncDevicesModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={
-                      busy ||
-                      pairCheckStatus !== 'ready' ||
-                      targetSessionIds.length === 0
-                    }
+                    disabled={busy || pairCheckStatus !== 'ready' || !canSendNow}
                     onClick={() => void handleSendToPairedReceiver()}
                     className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45"
                   >
                     {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                     {progress !== null
                       ? `Encrypting & Sending ${progress}%…`
-                      : `Encrypt & Send ${targetSessionIds.length} Trip(s)`}
+                      : targetSessionIds.length > 0
+                        ? `Encrypt & Send ${targetSessionIds.length} Trip(s)`
+                        : 'Encrypt & Send Settings'}
                   </button>
                   <button
                     type="button"
@@ -807,27 +993,45 @@ export function SyncDevicesModal({
               </div>
             )}
 
-            {/* Case 2: Standard Send -> create QR/Link OR paste receiver's pairing link */}
+            {/* Case 2: Standard Send -> Scan Receiver QR, Create QR, or Paste Pairing Link */}
             {!activeTargetPair && !relayResult && (
               <div className="space-y-3">
-                <button
-                  type="button"
-                  disabled={busy || targetSessionIds.length === 0}
-                  onClick={() => void handleCreateOneTimeSendQr()}
-                  className="w-full min-h-[46px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45"
-                >
-                  {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <QrCode className="w-4 h-4" />}
-                  {progress !== null
-                    ? `Encrypting & Uploading ${progress}%…`
-                    : `Create Encrypted Sync QR (${targetSessionIds.length} trip${
-                        targetSessionIds.length === 1 ? '' : 's'
-                      })`}
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setError(null);
+                      setScannerOpen(true);
+                    }}
+                    className="min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45"
+                  >
+                    <Camera className="w-4 h-4" />
+                    Scan Receiver QR
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !canSendNow}
+                    onClick={() => void handleCreateOneTimeSendQr()}
+                    className="min-h-[46px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45"
+                  >
+                    {busy ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <QrCode className="w-4 h-4" />
+                    )}
+                    {progress !== null
+                      ? `Uploading ${progress}%…`
+                      : targetSessionIds.length > 0
+                        ? `Create Sync QR (${targetSessionIds.length})`
+                        : 'Create Settings QR'}
+                  </button>
+                </div>
 
                 <div className="rounded-xl border border-slate-200 p-3 space-y-2">
                   <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
                     <Link2 className="w-3.5 h-3.5 text-slate-500" />
-                    Have a Pairing Link from the receiving device?
+                    Or paste a Pairing Link from the receiving device
                   </div>
                   <div className="flex gap-2">
                     <input
@@ -865,9 +1069,15 @@ export function SyncDevicesModal({
                   <div className="text-2xl font-mono font-bold tracking-[0.2em] text-slate-900">
                     {relayResult.code}
                   </div>
+                  {sendCountdown && (
+                    <div className="text-[11px] font-mono font-semibold text-slate-500 inline-flex items-center gap-1">
+                      <Clock className="w-3 h-3" />
+                      Expires in {sendCountdown}
+                    </div>
+                  )}
                   <p className="text-xs text-slate-600 max-w-sm">
                     Scan this QR on the receiving device (or copy the full encrypted link). It
-                    self-destructs right after one download (max 30 min ·{' '}
+                    self-destructs right after one download (
                     {(relayResult.bytes / (1024 * 1024)).toFixed(2)} MB).
                   </p>
                 </div>
@@ -904,24 +1114,29 @@ export function SyncDevicesModal({
                       </button>
                     </>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmClearVideos(true)}
-                      className="min-h-[38px] px-3 rounded-xl border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1.5"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Clear Videos on Device
-                    </button>
+                    relayResult.sessionIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearVideos(true)}
+                        className="min-h-[38px] px-3 rounded-xl border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Clear Videos on Device
+                      </button>
+                    )
                   )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setRelayResult(null);
-                      setConfirmClearVideos(false);
-                    }}
-                    className="min-h-[38px] px-3 rounded-xl text-xs font-semibold text-slate-600 hover:bg-emerald-100"
+                    disabled={revokingSend}
+                    onClick={() => void handleRevokeSendRelay()}
+                    className="min-h-[38px] px-3 rounded-xl border border-rose-300 bg-rose-50 text-xs font-semibold text-rose-800 hover:bg-rose-100 inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    Done
+                    {revokingSend ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <X className="w-3.5 h-3.5" />
+                    )}
+                    Cancel &amp; Delete
                   </button>
                 </div>
               </div>

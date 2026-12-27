@@ -211,7 +211,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, X-Upload-Token, X-Pickup-Token, X-Pickup-Token-Hash'
+        'Content-Type, X-Upload-Token, X-Upload-Token-Hash, X-Pickup-Token, X-Pickup-Token-Hash'
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -449,7 +449,9 @@ async function startServer() {
 
       const encrypted = isEncryptedEnvelope(buf);
       const rawPickupHash = getHeaderString(req, 'x-pickup-token-hash').toLowerCase();
+      const rawUploadHash = getHeaderString(req, 'x-upload-token-hash').toLowerCase();
       const pickupTokenHash = rawPickupHash && SHA256_HEX_RE.test(rawPickupHash) ? rawPickupHash : undefined;
+      const uploadTokenHash = rawUploadHash && SHA256_HEX_RE.test(rawUploadHash) ? rawUploadHash : undefined;
 
       pruneExpiredRelays();
       const code = generateRelayCode();
@@ -476,6 +478,7 @@ async function startServer() {
         bytes: buf.length,
         status: 'ready',
         encrypted,
+        uploadTokenHash,
         pickupTokenHash,
         failedAttempts: 0,
       };
@@ -721,6 +724,7 @@ async function startServer() {
       bytes: totalBytes,
       status: 'ready',
       encrypted: meta.encrypted,
+      uploadTokenHash: meta.uploadTokenHash,
       pickupTokenHash: meta.pickupTokenHash,
       failedAttempts: 0,
     };
@@ -806,6 +810,34 @@ async function startServer() {
       }
     });
     res.sendFile(blobPath);
+  });
+
+  app.delete('/api/sync-relay/:code', (req, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!RELAY_CODE_RE.test(code)) {
+      res.status(400).json({error: 'Invalid transfer code.'});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.json({ok: true});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind === 'pair') {
+      res.status(404).json({error: 'Transfer not found.'});
+      return;
+    }
+    if (!meta.uploadTokenHash) {
+      res.status(403).json({error: 'Transfer cannot be revoked without an upload token.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, getHeaderString(req, 'x-upload-token'))) {
+      res.status(403).json({error: 'Invalid upload security token.'});
+      return;
+    }
+    deleteRelaySlot(code);
+    res.json({ok: true});
   });
 
   // === Receiver-Shows-QR Bidirectional Pairing (E2EE one-time relay for all 4 directions) ===
