@@ -259,17 +259,48 @@ export async function exportSessionsToZipArchive(
 const MAX_ZIP_IMPORT_FILES = 2000;
 const MAX_ZIP_IMPORT_BYTES = 500 * 1024 * 1024; // 500 MB uncompressed ceiling
 
+export interface SyncReceivedFile {
+  path: string;
+  bytes: number;
+  verified: boolean;
+}
+
+export interface SyncReceiveProgress {
+  phase: 'downloading' | 'decrypting' | 'verifying' | 'importing' | 'done';
+  pct: number;
+  bytesReceived: number;
+  totalBytes: number;
+  currentFile?: string;
+  completedFiles: number;
+  totalFiles: number;
+  receivedFiles: SyncReceivedFile[];
+}
+
+export interface ImportZipProgressInfo {
+  phase: 'verifying' | 'importing';
+  currentFile: string;
+  completedFiles: number;
+  totalFiles: number;
+  receivedFiles: SyncReceivedFile[];
+}
+
 /**
  * Validates and imports a portable Weekend Pulse ZIP archive on a target device (e.g. Laptop),
  * verifying size ceilings and SHA-256 checksums for every file before committing to IndexedDB.
  */
-export async function importSessionsFromZipArchive(file: File): Promise<{
+export async function importSessionsFromZipArchive(
+  file: File,
+  options?: {
+    onFileProgress?: (info: ImportZipProgressInfo) => void;
+  }
+): Promise<{
   importedSessions: TrackingSession[];
   totalPoints: number;
   totalMedia: number;
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  receivedFiles: SyncReceivedFile[];
 }> {
   if (file.size > MAX_ZIP_IMPORT_BYTES) {
     throw new Error('Archive exceeds the 500 MB import limit.');
@@ -295,6 +326,8 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
 
   // Verify declared and actual uncompressed bytes + every SHA-256 checksum before mutating IndexedDB
   const fileChecksums = new Map<string, string>();
+  const receivedFiles: SyncReceivedFile[] = [];
+  const totalManifestFiles = manifest.files.length;
   let totalUncompressedBytes = 0;
   for (const entry of manifest.files) {
     if (
@@ -305,6 +338,13 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
     ) {
       throw new Error('Archive contains an invalid file path.');
     }
+    options?.onFileProgress?.({
+      phase: 'verifying',
+      currentFile: entry.path,
+      completedFiles: receivedFiles.length,
+      totalFiles: totalManifestFiles,
+      receivedFiles: receivedFiles.slice(),
+    });
     const zf = zip.file(entry.path);
     if (!zf) {
       throw new Error(`Integrity check failed: missing ${entry.path}`);
@@ -319,6 +359,18 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
       throw new Error(`Checksum mismatch on ${entry.path}. File may be corrupted.`);
     }
     fileChecksums.set(entry.path, actualSha);
+    receivedFiles.push({
+      path: entry.path,
+      bytes: bytes.byteLength,
+      verified: true,
+    });
+    options?.onFileProgress?.({
+      phase: 'verifying',
+      currentFile: entry.path,
+      completedFiles: receivedFiles.length,
+      totalFiles: totalManifestFiles,
+      receivedFiles: receivedFiles.slice(),
+    });
   }
 
   const importedSessions: TrackingSession[] = [];
@@ -387,6 +439,14 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
       fileCount: 3 + mediaRecords.length,
     };
 
+    options?.onFileProgress?.({
+      phase: 'importing',
+      currentFile: session.title ? `${session.title} (${mediaRecords.length} media)` : sid,
+      completedFiles: receivedFiles.length,
+      totalFiles: totalManifestFiles,
+      receivedFiles: receivedFiles.slice(),
+    });
+
     await idbCache.importSessionBundle({
       session,
       points,
@@ -453,7 +513,15 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
     markTripIdsSynced(importedSessions.map((s) => s.id));
   }
 
-  return {importedSessions, totalPoints, totalMedia, restoredSettings, newCount, updatedCount};
+  return {
+    importedSessions,
+    totalPoints,
+    totalMedia,
+    restoredSettings,
+    newCount,
+    updatedCount,
+    receivedFiles,
+  };
 }
 
 /**
@@ -1326,9 +1394,48 @@ export async function cancelSendRelayTransfer(
  * decrypts locally via AES-256-GCM when encrypted, verifies SHA-256 checksums,
  * and commits sessions + media into IndexedDB.
  */
+async function downloadResponseBlobWithProgress(
+  res: Response,
+  onBytes?: (loaded: number, total: number) => void
+): Promise<Blob> {
+  const headerTotal =
+    Number(res.headers.get('X-WP-Bytes') || '') ||
+    Number(res.headers.get('content-length') || '') ||
+    0;
+  const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : 0;
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const blob = await res.blob();
+    onBytes?.(blob.size, totalBytes || blob.size);
+    return blob;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: ArrayBuffer[] = [];
+  let loaded = 0;
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    if (value && value.byteLength > 0) {
+      const buf = new ArrayBuffer(value.byteLength);
+      new Uint8Array(buf).set(value);
+      chunks.push(buf);
+      loaded += value.byteLength;
+      onBytes?.(loaded, totalBytes);
+    }
+  }
+  const blob = new Blob(chunks, {type: 'application/octet-stream'});
+  onBytes?.(blob.size, totalBytes || blob.size);
+  return blob;
+}
+
 export async function receiveSessionsFromTransferRelay(
   rawCode: string,
-  security?: {key?: string | null; pickupToken?: string | null}
+  security?: {
+    key?: string | null;
+    pickupToken?: string | null;
+    onStatus?: (info: SyncReceiveProgress) => void;
+  }
 ): Promise<{
   importedSessions: TrackingSession[];
   totalPoints: number;
@@ -1337,6 +1444,7 @@ export async function receiveSessionsFromTransferRelay(
   newCount: number;
   updatedCount: number;
   transferredBytes: number;
+  receivedFiles: SyncReceivedFile[];
 }> {
   const code = rawCode.replace(/\D/g, '').slice(0, 6);
   if (!/^\d{6}$/.test(code)) {
@@ -1348,6 +1456,17 @@ export async function receiveSessionsFromTransferRelay(
     headers['X-Pickup-Token'] = security.pickupToken;
   }
 
+  const onStatus = security?.onStatus;
+  onStatus?.({
+    phase: 'downloading',
+    pct: 2,
+    bytesReceived: 0,
+    totalBytes: 0,
+    completedFiles: 0,
+    totalFiles: 0,
+    receivedFiles: [],
+  });
+
   const res = await fetchWithTimeout(
     resolveApiUrl(`/api/sync-relay/${code}`),
     {headers},
@@ -1358,7 +1477,18 @@ export async function receiveSessionsFromTransferRelay(
     throw new Error(errBody.error || `Unable to retrieve transfer ${code}.`);
   }
 
-  const rawBlob = await res.blob();
+  const rawBlob = await downloadResponseBlobWithProgress(res, (loaded, total) => {
+    const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
+    onStatus?.({
+      phase: 'downloading',
+      pct,
+      bytesReceived: loaded,
+      totalBytes: total,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
+  });
   const transferredBytes = rawBlob.size;
   const serverFlag = res.headers.get('X-WP-Encrypted') === '1';
   const headBytes = new Uint8Array(await rawBlob.slice(0, 48).arrayBuffer());
@@ -1371,13 +1501,49 @@ export async function receiveSessionsFromTransferRelay(
         'This transfer is end-to-end encrypted. Scan the QR code or paste the full Sync Link (including the # key).'
       );
     }
+    onStatus?.({
+      phase: 'decrypting',
+      pct: 60,
+      bytesReceived: transferredBytes,
+      totalBytes: transferredBytes,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
     zipBlob = await decryptTransferBlob(rawBlob, security.key);
   }
 
   const file = new File([zipBlob], `weekend-pulse-sync-${code}.zip`, {
     type: 'application/zip',
   });
-  const imported = await importSessionsFromZipArchive(file);
+  const imported = await importSessionsFromZipArchive(file, {
+    onFileProgress: (fp) => {
+      const ratio = fp.totalFiles > 0 ? fp.completedFiles / fp.totalFiles : 0;
+      const pct =
+        fp.phase === 'verifying'
+          ? Math.min(90, 62 + Math.round(ratio * 28))
+          : 95;
+      onStatus?.({
+        phase: fp.phase,
+        pct,
+        bytesReceived: transferredBytes,
+        totalBytes: transferredBytes,
+        currentFile: fp.currentFile,
+        completedFiles: fp.completedFiles,
+        totalFiles: fp.totalFiles,
+        receivedFiles: fp.receivedFiles,
+      });
+    },
+  });
+  onStatus?.({
+    phase: 'done',
+    pct: 100,
+    bytesReceived: transferredBytes,
+    totalBytes: transferredBytes,
+    completedFiles: imported.receivedFiles.length,
+    totalFiles: imported.receivedFiles.length,
+    receivedFiles: imported.receivedFiles,
+  });
   return {...imported, transferredBytes};
 }
 
@@ -1471,7 +1637,10 @@ export async function cancelReceivePairingSession(
 export async function downloadAndImportPairedTransfer(
   pairId: string,
   receiveToken: string,
-  encryptionKey: string
+  encryptionKey: string,
+  options?: {
+    onStatus?: (info: SyncReceiveProgress) => void;
+  }
 ): Promise<{
   importedSessions: TrackingSession[];
   totalPoints: number;
@@ -1480,7 +1649,19 @@ export async function downloadAndImportPairedTransfer(
   newCount: number;
   updatedCount: number;
   transferredBytes: number;
+  receivedFiles: SyncReceivedFile[];
 }> {
+  const onStatus = options?.onStatus;
+  onStatus?.({
+    phase: 'downloading',
+    pct: 2,
+    bytesReceived: 0,
+    totalBytes: 0,
+    completedFiles: 0,
+    totalFiles: 0,
+    receivedFiles: [],
+  });
+
   const res = await fetchWithTimeout(
     resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`),
     {
@@ -1492,13 +1673,61 @@ export async function downloadAndImportPairedTransfer(
     const errBody = (await res.json().catch(() => ({}))) as {error?: string};
     throw new Error(errBody.error || 'Failed downloading encrypted transfer.');
   }
-  const encryptedBlob = await res.blob();
+  const encryptedBlob = await downloadResponseBlobWithProgress(res, (loaded, total) => {
+    const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
+    onStatus?.({
+      phase: 'downloading',
+      pct,
+      bytesReceived: loaded,
+      totalBytes: total,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
+  });
   const transferredBytes = encryptedBlob.size;
+
+  onStatus?.({
+    phase: 'decrypting',
+    pct: 60,
+    bytesReceived: transferredBytes,
+    totalBytes: transferredBytes,
+    completedFiles: 0,
+    totalFiles: 0,
+    receivedFiles: [],
+  });
   const zipBlob = await decryptTransferBlob(encryptedBlob, encryptionKey);
   const file = new File([zipBlob], `weekend-pulse-pair-${pairId.slice(0, 8)}.zip`, {
     type: 'application/zip',
   });
-  const imported = await importSessionsFromZipArchive(file);
+  const imported = await importSessionsFromZipArchive(file, {
+    onFileProgress: (fp) => {
+      const ratio = fp.totalFiles > 0 ? fp.completedFiles / fp.totalFiles : 0;
+      const pct =
+        fp.phase === 'verifying'
+          ? Math.min(90, 62 + Math.round(ratio * 28))
+          : 95;
+      onStatus?.({
+        phase: fp.phase,
+        pct,
+        bytesReceived: transferredBytes,
+        totalBytes: transferredBytes,
+        currentFile: fp.currentFile,
+        completedFiles: fp.completedFiles,
+        totalFiles: fp.totalFiles,
+        receivedFiles: fp.receivedFiles,
+      });
+    },
+  });
+  onStatus?.({
+    phase: 'done',
+    pct: 100,
+    bytesReceived: transferredBytes,
+    totalBytes: transferredBytes,
+    completedFiles: imported.receivedFiles.length,
+    totalFiles: imported.receivedFiles.length,
+    receivedFiles: imported.receivedFiles,
+  });
   return {...imported, transferredBytes};
 }
 

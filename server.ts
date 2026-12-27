@@ -864,6 +864,9 @@ async function startServer() {
       meta.encrypted ? 'application/octet-stream' : 'application/zip'
     );
     res.setHeader('X-WP-Encrypted', meta.encrypted ? '1' : '0');
+    if (meta.bytes > 0) {
+      res.setHeader('X-WP-Bytes', String(meta.bytes));
+    }
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="weekend-pulse-sync-${code}.${meta.encrypted ? 'wpenc' : 'zip'}"`
@@ -1310,6 +1313,9 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('X-WP-Encrypted', '1');
+    if (meta.bytes > 0) {
+      res.setHeader('X-WP-Bytes', String(meta.bytes));
+    }
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="weekend-pulse-pair-${pairId}.wpenc"`

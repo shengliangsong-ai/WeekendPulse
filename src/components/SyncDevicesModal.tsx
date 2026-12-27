@@ -2,8 +2,11 @@ import {
   ArrowLeftRight,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
+  FileCheck2,
   Link2,
   Loader2,
   Lock,
@@ -36,6 +39,8 @@ import {
   sendSessionsToPairing,
   sendSessionsToTransferRelay,
   type ReceivePairingSession,
+  type SyncReceivedFile,
+  type SyncReceiveProgress,
   type SyncUploadProgress,
 } from '../services/syncArchiveService';
 import {parseSyncLinkInput, type ParsedSyncLink} from '../services/syncCrypto';
@@ -53,6 +58,7 @@ export interface SyncImportResult {
   newCount: number;
   updatedCount: number;
   transferredBytes?: number;
+  receivedFiles?: SyncReceivedFile[];
 }
 
 export interface SyncDevicesModalProps {
@@ -108,6 +114,31 @@ function formatSendPhaseLabel(status: SyncUploadProgress): string {
   }
 }
 
+function formatReceivePhaseLabel(status: SyncReceiveProgress): string {
+  switch (status.phase) {
+    case 'downloading':
+      return status.totalBytes > 0
+        ? `Downloading… ${status.pct}%`
+        : 'Downloading encrypted transfer…';
+    case 'decrypting':
+      return 'Decrypting locally…';
+    case 'verifying':
+      return status.totalFiles > 0
+        ? `Verifying file ${Math.min(status.completedFiles + 1, status.totalFiles)} / ${status.totalFiles}…`
+        : 'Verifying files…';
+    case 'importing':
+      return 'Saving trips & media…';
+    case 'done':
+      return 'Transfer verified & saved';
+  }
+}
+
+function formatArchiveEntryName(filePath: string): string {
+  const parts = filePath.split('/').filter(Boolean);
+  if (parts.length <= 2) return filePath;
+  return parts.slice(-2).join('/');
+}
+
 export function SyncDevicesModal({
   open,
   initialTab,
@@ -144,8 +175,22 @@ export function SyncDevicesModal({
   const [pairUploadPct, setPairUploadPct] = useState<number>(0);
   const [copiedPairLink, setCopiedPairLink] = useState(false);
   const [receiveCompleted, setReceiveCompleted] = useState<SyncImportResult | null>(null);
+  const [receiveProgress, setReceiveProgress] = useState<SyncReceiveProgress | null>(null);
+  const [showReceivedFiles, setShowReceivedFiles] = useState(false);
   const pairSessionRef = useRef<ReceivePairingSession | null>(null);
   const importedPairRef = useRef<string | null>(null);
+  const isOpenRef = useRef(open);
+  const onImportSuccessRef = useRef(onImportSuccess);
+  const onNoticeRef = useRef(onNotice);
+  useEffect(() => {
+    isOpenRef.current = open;
+  }, [open]);
+  useEffect(() => {
+    onImportSuccessRef.current = onImportSuccess;
+  }, [onImportSuccess]);
+  useEffect(() => {
+    onNoticeRef.current = onNotice;
+  }, [onNotice]);
 
   // Manual paste link / code in Receive tab
   const [manualReceiveInput, setManualReceiveInput] = useState('');
@@ -286,6 +331,8 @@ export function SyncDevicesModal({
     setSendStatus(null);
     setPairSentDone(null);
     setReceiveCompleted(null);
+    setReceiveProgress(null);
+    setShowReceivedFiles(false);
     setConfirmClearVideos(false);
     setScannerOpen(false);
     setSendScope('default');
@@ -319,20 +366,22 @@ export function SyncDevicesModal({
         setScannerOpen(false);
         return;
       }
-      if (!busy) {
+      if (!busy && pairStatus !== 'downloading') {
         cleanupActivePairing();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, scannerOpen, busy, cleanupActivePairing, onClose]);
+  }, [open, scannerOpen, busy, pairStatus, cleanupActivePairing, onClose]);
 
   // Create a receiver pairing QR session
   const startReceivePairing = useCallback(async () => {
     cleanupActivePairing();
     setError(null);
     setReceiveCompleted(null);
+    setReceiveProgress(null);
+    setShowReceivedFiles(false);
     setPairStatus('creating');
     setPairUploadPct(0);
     setCopiedPairLink(false);
@@ -396,6 +445,9 @@ export function SyncDevicesModal({
       setRelayResult(null);
       setPairSentDone(null);
       setReceiveCompleted(null);
+      setReceiveProgress(null);
+      setShowReceivedFiles(false);
+      importedPairRef.current = null;
       setSendStatus(null);
       setProgress(null);
       setConfirmClearVideos(false);
@@ -441,63 +493,95 @@ export function SyncDevicesModal({
     if (!open || tab !== 'receive' || !pairSession || pendingSendPickup) return;
     if (pairStatus !== 'waiting' && pairStatus !== 'uploading') return;
 
-    let cancelled = false;
+    const currentPair = pairSession;
+    let pollStopped = false;
+    let timer = 0;
+
+    const runPairedImport = async () => {
+      const isStillActive = () =>
+        isOpenRef.current && importedPairRef.current === currentPair.pairId;
+
+      setPairStatus('downloading');
+      setReceiveProgress({
+        phase: 'downloading',
+        pct: 2,
+        bytesReceived: 0,
+        totalBytes: 0,
+        completedFiles: 0,
+        totalFiles: 0,
+        receivedFiles: [],
+      });
+      setError(null);
+      try {
+        const imported = await downloadAndImportPairedTransfer(
+          currentPair.pairId,
+          currentPair.receiveToken,
+          currentPair.encryptionKey,
+          {
+            onStatus: (info) => {
+              if (isStillActive()) setReceiveProgress(info);
+            },
+          }
+        );
+        if (!isStillActive()) return;
+        pairSessionRef.current = null;
+        setPairStatus('done');
+        setReceiveCompleted(imported);
+        setShowReceivedFiles((imported.receivedFiles?.length ?? 0) <= 8);
+        setReceiveProgress(null);
+        await onImportSuccessRef.current(imported);
+        onNoticeRef.current(formatImportSummary(imported));
+      } catch (importErr) {
+        if (!isStillActive()) return;
+        setReceiveProgress(null);
+        setPairStatus('error');
+        setError(
+          importErr instanceof Error
+            ? importErr.message
+            : 'Failed decrypting or importing transfer.'
+        );
+      }
+    };
+
     const poll = async () => {
+      if (pollStopped) return;
       try {
         const status = await getPairingSessionStatus(
-          pairSession.pairId,
-          pairSession.receiveToken
+          currentPair.pairId,
+          currentPair.receiveToken
         );
-        if (cancelled) return;
+        if (pollStopped) return;
 
         if (status.status === 'uploading') {
           setPairStatus('uploading');
           if (status.totalChunks > 0) {
             setPairUploadPct(Math.round((status.receivedCount / status.totalChunks) * 100));
           }
-        } else if (status.status === 'ready' && importedPairRef.current !== pairSession.pairId) {
-          importedPairRef.current = pairSession.pairId;
-          setPairStatus('downloading');
-          setError(null);
-          try {
-            const imported = await downloadAndImportPairedTransfer(
-              pairSession.pairId,
-              pairSession.receiveToken,
-              pairSession.encryptionKey
-            );
-            if (cancelled) return;
-            pairSessionRef.current = null;
-            setPairStatus('done');
-            setReceiveCompleted(imported);
-            await onImportSuccess(imported);
-            onNotice(formatImportSummary(imported));
-          } catch (importErr) {
-            if (!cancelled) {
-              setPairStatus('error');
-              setError(
-                importErr instanceof Error
-                  ? importErr.message
-                  : 'Failed decrypting or importing transfer.'
-              );
-            }
-          }
+        } else if (status.status === 'ready' && importedPairRef.current !== currentPair.pairId) {
+          importedPairRef.current = currentPair.pairId;
+          pollStopped = true;
+          window.clearInterval(timer);
+          void runPairedImport();
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!pollStopped) {
+          pollStopped = true;
+          window.clearInterval(timer);
           setPairStatus('error');
           setError(err instanceof Error ? err.message : 'Pairing session expired.');
         }
       }
     };
 
-    const timer = window.setInterval(() => {
+    void poll();
+    timer = window.setInterval(() => {
       void poll();
     }, 2200);
     return () => {
-      cancelled = true;
+      pollStopped = true;
       window.clearInterval(timer);
     };
-  }, [open, tab, pairSession, pairStatus, pendingSendPickup, onImportSuccess, onNotice]);
+  }, [open, tab, pairSession, pairStatus, pendingSendPickup]);
 
   // Verify scanned/pasted target pairing slot on Send tab
   useEffect(() => {
@@ -552,19 +636,32 @@ export function SyncDevicesModal({
   const handleConfirmPendingPickup = async () => {
     if (!pendingSendPickup) return;
     setBusy(true);
+    setReceiveProgress({
+      phase: 'downloading',
+      pct: 2,
+      bytesReceived: 0,
+      totalBytes: 0,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
     setError(null);
     try {
       const res = await receiveSessionsFromTransferRelay(pendingSendPickup.id, {
         key: pendingSendPickup.key,
         pickupToken: pendingSendPickup.pickupToken,
+        onStatus: setReceiveProgress,
       });
       cleanupActivePairing();
       setPairStatus('done');
       setPendingSendPickup(null);
       setReceiveCompleted(res);
+      setShowReceivedFiles((res.receivedFiles?.length ?? 0) <= 8);
+      setReceiveProgress(null);
       await onImportSuccess(res);
       onNotice(formatImportSummary(res));
     } catch (err) {
+      setReceiveProgress(null);
       setError(err instanceof Error ? err.message : 'Import failed.');
     } finally {
       setBusy(false);
@@ -585,19 +682,32 @@ export function SyncDevicesModal({
       return;
     }
     setBusy(true);
+    setReceiveProgress({
+      phase: 'downloading',
+      pct: 2,
+      bytesReceived: 0,
+      totalBytes: 0,
+      completedFiles: 0,
+      totalFiles: 0,
+      receivedFiles: [],
+    });
     setError(null);
     try {
       const res = await receiveSessionsFromTransferRelay(parsed.id, {
         key: parsed.key,
         pickupToken: parsed.pickupToken,
+        onStatus: setReceiveProgress,
       });
       cleanupActivePairing();
       setPairStatus('done');
       setManualReceiveInput('');
       setReceiveCompleted(res);
+      setShowReceivedFiles((res.receivedFiles?.length ?? 0) <= 8);
+      setReceiveProgress(null);
       await onImportSuccess(res);
       onNotice(formatImportSummary(res));
     } catch (err) {
+      setReceiveProgress(null);
       setError(err instanceof Error ? err.message : 'Unable to receive transfer.');
     } finally {
       setBusy(false);
@@ -761,7 +871,7 @@ export function SyncDevicesModal({
   if (!open) return null;
 
   const handleCloseClick = () => {
-    if (busy || revokingSend) return;
+    if (busy || revokingSend || pairStatus === 'downloading') return;
     setScannerOpen(false);
     cleanupActivePairing();
     onClose();
@@ -816,6 +926,84 @@ export function SyncDevicesModal({
     </div>
   );
 
+  const renderReceiveProgressPanel = (status: SyncReceiveProgress) => {
+    const phaseLabel = formatReceivePhaseLabel(status);
+    const metricLabel =
+      status.phase === 'downloading'
+        ? status.totalBytes > 0
+          ? `${formatBytes(status.bytesReceived)} / ${formatBytes(status.totalBytes)}`
+          : status.bytesReceived > 0
+            ? formatBytes(status.bytesReceived)
+            : `${status.pct}%`
+        : status.totalFiles > 0
+          ? `${status.completedFiles} / ${status.totalFiles} files`
+          : status.totalBytes > 0
+            ? formatBytes(status.totalBytes)
+            : `${status.pct}%`;
+    const recentFiles = status.receivedFiles.slice().reverse();
+
+    return (
+      <div
+        className="w-full rounded-xl border border-emerald-200 bg-white p-3 space-y-2.5 text-left"
+        aria-live="polite"
+      >
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5 min-w-0">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
+            <span className="truncate">{phaseLabel}</span>
+          </span>
+          <span className="font-mono text-[11px] font-semibold text-slate-600 tabular-nums shrink-0">
+            {metricLabel}
+          </span>
+        </div>
+        <div
+          className="w-full h-2.5 rounded-full bg-slate-200 overflow-hidden"
+          role="progressbar"
+          aria-label={phaseLabel}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.max(0, Math.min(100, status.pct))}
+        >
+          <div
+            className="h-full rounded-full bg-emerald-600 transition-all duration-150"
+            style={{width: `${Math.max(4, Math.min(100, status.pct))}%`}}
+          />
+        </div>
+        {status.currentFile && (
+          <div className="text-[11px] text-slate-600 truncate">
+            <span className="font-semibold text-slate-700">
+              {status.phase === 'importing' ? 'Importing: ' : 'Checking: '}
+            </span>
+            <span className="font-mono" title={status.currentFile}>
+              {status.phase === 'importing'
+                ? status.currentFile
+                : formatArchiveEntryName(status.currentFile)}
+            </span>
+          </div>
+        )}
+        {recentFiles.length > 0 && (
+          <div className="rounded-lg border border-slate-100 bg-slate-50/80 divide-y divide-slate-100 max-h-36 overflow-y-auto">
+            {recentFiles.map((f) => (
+              <div
+                key={f.path}
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                title={f.path}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0 text-slate-800">
+                  <FileCheck2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="font-mono truncate">{formatArchiveEntryName(f.path)}</span>
+                </span>
+                <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                  {formatBytes(f.bytes)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
@@ -845,7 +1033,7 @@ export function SyncDevicesModal({
           </div>
           <button
             type="button"
-            disabled={busy || revokingSend}
+            disabled={busy || revokingSend || pairStatus === 'downloading'}
             onClick={handleCloseClick}
             aria-label="Close Sync Devices"
             className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40"
@@ -858,7 +1046,7 @@ export function SyncDevicesModal({
         <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || pairStatus === 'downloading'}
             onClick={() => {
               setError(null);
               setScannerOpen(false);
@@ -875,7 +1063,7 @@ export function SyncDevicesModal({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || pairStatus === 'downloading'}
             onClick={() => {
               setError(null);
               setScannerOpen(false);
@@ -1003,6 +1191,46 @@ export function SyncDevicesModal({
                   )}
               </div>
             </div>
+            {receiveCompleted.receivedFiles && receiveCompleted.receivedFiles.length > 0 && (
+              <div className="w-full max-w-sm text-left space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowReceivedFiles((prev) => !prev)}
+                  className="w-full min-h-[34px] px-3 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-50/60 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <FileCheck2 className="w-3.5 h-3.5 text-emerald-700" />
+                    Verified files ({receiveCompleted.receivedFiles.length})
+                  </span>
+                  {showReceivedFiles ? (
+                    <ChevronUp className="w-4 h-4 text-emerald-700" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-emerald-700" />
+                  )}
+                </button>
+                {showReceivedFiles && (
+                  <div className="rounded-xl border border-emerald-200 bg-white divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                    {receiveCompleted.receivedFiles.map((f) => (
+                      <div
+                        key={f.path}
+                        className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
+                        title={f.path}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0 text-slate-800">
+                          <FileCheck2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span className="font-mono truncate">
+                            {formatArchiveEntryName(f.path)}
+                          </span>
+                        </span>
+                        <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                          {formatBytes(f.bytes)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <p className="text-[11px] text-slate-600 max-w-sm">
               The temporary encrypted copy has been deleted from the relay server.
             </p>
@@ -1064,6 +1292,7 @@ export function SyncDevicesModal({
                 )}
               </div>
             </div>
+            {busy && receiveProgress && renderReceiveProgressPanel(receiveProgress)}
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
@@ -1118,7 +1347,7 @@ export function SyncDevicesModal({
                             ? `Receiving encrypted transfer… ${pairUploadPct}%`
                             : 'Decrypting & verifying SHA-256…'}
                       </div>
-                      {pairCountdown && (
+                      {pairCountdown && pairStatus !== 'downloading' && (
                         <div className="text-[11px] font-mono font-semibold text-slate-500 inline-flex items-center gap-1">
                           <Clock className="w-3 h-3" />
                           Expires in {pairCountdown}
@@ -1127,7 +1356,9 @@ export function SyncDevicesModal({
                       <p className="text-xs text-slate-600 max-w-xs">
                         {pairStatus === 'waiting'
                           ? 'Scan this QR from your sending device (Camera app or Sync Devices → Scan QR). You’ll confirm before anything is sent.'
-                          : 'Keep this window open for a few seconds until import finishes.'}
+                          : pairStatus === 'uploading'
+                            ? 'Receiving encrypted transfer from your other device…'
+                            : 'Transfer received — decrypting, verifying SHA-256, and saving locally…'}
                       </p>
                     </div>
                     {pairStatus === 'uploading' && (
@@ -1138,9 +1369,12 @@ export function SyncDevicesModal({
                         />
                       </div>
                     )}
-                    {pairStatus === 'downloading' && (
-                      <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
-                    )}
+                    {pairStatus === 'downloading' &&
+                      (receiveProgress ? (
+                        renderReceiveProgressPanel(receiveProgress)
+                      ) : (
+                        <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
+                      ))}
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <button
                         type="button"
@@ -1234,6 +1468,7 @@ export function SyncDevicesModal({
                   {busy ? 'Syncing…' : 'Import'}
                 </button>
               </div>
+              {busy && receiveProgress && renderReceiveProgressPanel(receiveProgress)}
             </div>
           </div>
         )}
