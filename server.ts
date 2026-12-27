@@ -124,10 +124,14 @@ function deleteRelaySlot(id: string): void {
   const m = resolveInside(SYNC_RELAY_DIR, `${id}.json`);
   const z = resolveInside(SYNC_RELAY_DIR, `${id}.zip`);
   const e = resolveInside(SYNC_RELAY_DIR, `${id}.enc`);
+  const t = resolveInside(SYNC_RELAY_DIR, `${id}.enc.tmp`);
+  const zt = resolveInside(SYNC_RELAY_DIR, `${id}.zip.tmp`);
   const p = resolveInside(SYNC_RELAY_DIR, `${id}.parts`);
   if (m) fs.rmSync(m, {force: true});
   if (z) fs.rmSync(z, {force: true});
   if (e) fs.rmSync(e, {force: true});
+  if (t) fs.rmSync(t, {force: true});
+  if (zt) fs.rmSync(zt, {force: true});
   if (p) fs.rmSync(p, {recursive: true, force: true});
 }
 
@@ -384,11 +388,12 @@ async function startServer() {
   const relayUploadHits = new Map<string, number[]>();
   const relayDownloadHits = new Map<string, number[]>();
   const relayPollHits = new Map<string, number[]>();
+  const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
   const isRateLimited = (
     bucket: Map<string, number[]>,
     ipKey: string,
     maxPerWindow: number,
-    windowMs = 15 * 60 * 1000
+    windowMs = RATE_LIMIT_WINDOW_MS
   ): boolean => {
     const now = Date.now();
     const recent = (bucket.get(ipKey) ?? []).filter((t) => now - t < windowMs);
@@ -399,6 +404,80 @@ async function startServer() {
     recent.push(now);
     bucket.set(ipKey, recent);
     return false;
+  };
+
+  const pruneRateLimitBuckets = () => {
+    const now = Date.now();
+    for (const bucket of [relayUploadHits, relayDownloadHits, relayPollHits]) {
+      for (const [ip, hits] of bucket.entries()) {
+        const fresh = hits.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+        if (fresh.length === 0) {
+          bucket.delete(ip);
+        } else if (fresh.length !== hits.length) {
+          bucket.set(ip, fresh);
+        }
+      }
+    }
+  };
+  const ratePruneTimer = setInterval(pruneRateLimitBuckets, 10 * 60 * 1000);
+  ratePruneTimer.unref?.();
+
+  const assembleChunkedArchive = async (
+    partDir: string,
+    blobPath: string,
+    totalChunks: number
+  ): Promise<number> => {
+    const tmpPath = `${blobPath}.tmp`;
+    const outStream = fs.createWriteStream(tmpPath);
+    let totalBytes = 0;
+
+    const cleanupTmp = () => {
+      outStream.destroy();
+      try {
+        fs.rmSync(tmpPath, {force: true});
+      } catch {
+        // Ignore cleanup failure
+      }
+    };
+
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkPath = resolveInside(partDir, `chunk-${String(i).padStart(4, '0')}.part`);
+        if (!chunkPath || !fs.existsSync(chunkPath)) {
+          throw new Error(`Missing chunk ${i}.`);
+        }
+        const stat = await fs.promises.stat(chunkPath);
+        totalBytes += stat.size;
+        if (totalBytes > MAX_RELAY_TOTAL_BYTES) {
+          throw new Error('Archive exceeds maximum allowed size.');
+        }
+        await new Promise<void>((resolve, reject) => {
+          const rs = fs.createReadStream(chunkPath);
+          const onError = (err: Error) => {
+            rs.destroy();
+            reject(err);
+          };
+          const onEnd = () => {
+            outStream.removeListener('error', onError);
+            resolve();
+          };
+          outStream.once('error', onError);
+          rs.once('error', onError);
+          rs.once('end', onEnd);
+          rs.pipe(outStream, {end: false});
+        });
+      }
+      await new Promise<void>((resolve, reject) => {
+        outStream.once('error', reject);
+        outStream.once('finish', resolve);
+        outStream.end();
+      });
+      await fs.promises.rename(tmpPath, blobPath);
+      return totalBytes;
+    } catch (err) {
+      cleanupTmp();
+      throw err;
+    }
   };
 
   const getHeaderString = (req: express.Request, name: string): string => {
@@ -648,7 +727,7 @@ async function startServer() {
     }
   );
 
-  app.post('/api/sync-relay/:code/complete', (req, res) => {
+  app.post('/api/sync-relay/:code/complete', async (req, res) => {
     const code = String(req.params.code ?? '').trim();
     if (!RELAY_CODE_RE.test(code)) {
       res.status(400).json({error: 'Invalid transfer code.'});
@@ -689,31 +768,16 @@ async function startServer() {
       return;
     }
 
-    const outFd = fs.openSync(blobPath, 'w');
     let totalBytes = 0;
     try {
-      for (let i = 0; i < totalChunks; i++) {
-        const chunkPath = resolveInside(partDir, `chunk-${String(i).padStart(4, '0')}.part`);
-        if (!chunkPath || !fs.existsSync(chunkPath)) {
-          throw new Error(`Missing chunk ${i}.`);
-        }
-        const chunkBuf = fs.readFileSync(chunkPath);
-        totalBytes += chunkBuf.length;
-        if (totalBytes > MAX_RELAY_TOTAL_BYTES) {
-          throw new Error('Archive exceeds maximum allowed size.');
-        }
-        fs.writeSync(outFd, chunkBuf);
-      }
+      totalBytes = await assembleChunkedArchive(partDir, blobPath, totalChunks);
     } catch (err) {
-      fs.closeSync(outFd);
-      fs.rmSync(blobPath, {force: true});
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed assembling archive.',
       });
       return;
     }
-    fs.closeSync(outFd);
-    fs.rmSync(partDir, {recursive: true, force: true});
+    await fs.promises.rm(partDir, {recursive: true, force: true}).catch(() => {});
 
     const now = Date.now();
     const updated: RelayMeta = {
@@ -804,12 +868,11 @@ async function startServer() {
       'Content-Disposition',
       `attachment; filename="weekend-pulse-sync-${code}.${meta.encrypted ? 'wpenc' : 'zip'}"`
     );
-    res.on('finish', () => {
-      if (res.statusCode === 200) {
+    res.sendFile(blobPath, (sendErr) => {
+      if (!sendErr && res.statusCode === 200 && res.writableFinished && !req.aborted) {
         deleteRelaySlot(code);
       }
     });
-    res.sendFile(blobPath);
   });
 
   app.delete('/api/sync-relay/:code', (req, res) => {
@@ -1111,7 +1174,7 @@ async function startServer() {
     }
   );
 
-  app.post('/api/sync-pair/:pairId/complete', (req, res) => {
+  app.post('/api/sync-pair/:pairId/complete', async (req, res) => {
     const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
     if (!PAIR_ID_RE.test(pairId)) {
       res.status(400).json({error: 'Invalid pairing ID.'});
@@ -1144,31 +1207,16 @@ async function startServer() {
       return;
     }
 
-    const outFd = fs.openSync(blobPath, 'w');
     let totalBytes = 0;
     try {
-      for (let i = 0; i < totalChunks; i++) {
-        const chunkPath = resolveInside(partDir, `chunk-${String(i).padStart(4, '0')}.part`);
-        if (!chunkPath || !fs.existsSync(chunkPath)) {
-          throw new Error(`Missing chunk ${i}.`);
-        }
-        const chunkBuf = fs.readFileSync(chunkPath);
-        totalBytes += chunkBuf.length;
-        if (totalBytes > MAX_RELAY_TOTAL_BYTES) {
-          throw new Error('Archive exceeds maximum allowed size.');
-        }
-        fs.writeSync(outFd, chunkBuf);
-      }
+      totalBytes = await assembleChunkedArchive(partDir, blobPath, totalChunks);
     } catch (err) {
-      fs.closeSync(outFd);
-      fs.rmSync(blobPath, {force: true});
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed assembling encrypted archive.',
       });
       return;
     }
-    fs.closeSync(outFd);
-    fs.rmSync(partDir, {recursive: true, force: true});
+    await fs.promises.rm(partDir, {recursive: true, force: true}).catch(() => {});
 
     meta.status = 'ready';
     meta.bytes = totalBytes;
@@ -1266,12 +1314,11 @@ async function startServer() {
       'Content-Disposition',
       `attachment; filename="weekend-pulse-pair-${pairId}.wpenc"`
     );
-    res.on('finish', () => {
-      if (res.statusCode === 200) {
+    res.sendFile(blobPath, (sendErr) => {
+      if (!sendErr && res.statusCode === 200 && res.writableFinished && !req.aborted) {
         deleteRelaySlot(pairId);
       }
     });
-    res.sendFile(blobPath);
   });
 
   app.delete('/api/sync-pair/:pairId', (req, res) => {

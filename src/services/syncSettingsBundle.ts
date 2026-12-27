@@ -184,7 +184,20 @@ export function markTripIdsSynced(sessionIds: string[]): void {
   }
 }
 
+export function isTripSynced(
+  session: TrackingSession,
+  syncedMap: Record<string, number>
+): boolean {
+  const syncedAt = syncedMap[session.id];
+  if (!syncedAt) return false;
+  if (typeof session.lastUpdated === 'number' && session.lastUpdated > syncedAt + 2000) {
+    return false;
+  }
+  return true;
+}
+
 export function getUnsyncedSessions(sessions: TrackingSession[]): TrackingSession[] {
   const syncedMap = loadSyncedTripTimestamps();
-  return sessions.filter((s) => !syncedMap[s.id]);
+  return sessions.filter((s) => !isTripSynced(s, syncedMap));
 }
+

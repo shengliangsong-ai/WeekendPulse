@@ -18,8 +18,13 @@ import QRCode from 'qrcode';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {copyTextToClipboard} from '../services/clipboard';
 import {idbCache} from '../services/indexedDb';
-import {getShareOrigin} from '../services/nativeBridge';
 import {
+  getConfiguredApiBaseUrl,
+  getShareOrigin,
+  isNativeApp,
+} from '../services/nativeBridge';
+import {
+  ArchiveTooLargeError,
   cancelReceivePairingSession,
   cancelSendRelayTransfer,
   checkPairingReadyForSend,
@@ -54,6 +59,8 @@ export interface SyncDevicesModalProps {
     totalPoints: number;
     totalMedia: number;
     restoredSettings: string[];
+    newCount: number;
+    updatedCount: number;
   }) => Promise<void> | void;
   onNotice: (text: string) => void;
   onVideosCleared: (removedClips: number, removedRecaps: number) => Promise<void> | void;
@@ -127,6 +134,7 @@ export function SyncDevicesModal({
   const [copiedSendLink, setCopiedSendLink] = useState(false);
   const [confirmClearVideos, setConfirmClearVideos] = useState(false);
   const [revokingSend, setRevokingSend] = useState(false);
+  const [oversizedRetryKind, setOversizedRetryKind] = useState<'pair' | 'relay' | null>(null);
 
   const unsyncedSessions = useMemo(
     () => (open ? getUnsyncedSessions(sessions) : []),
@@ -141,14 +149,60 @@ export function SyncDevicesModal({
   }, [sendScope, unsyncedSessions, checkedIds, sessions]);
 
   const canSendNow = targetSessionIds.length > 0 || includeSettings;
+  const missingNativeApiUrl = isNativeApp() && !getConfiguredApiBaseUrl();
 
-  // Live 1s countdown clock when an active QR code is shown
+  // Live 1s countdown clock when an active QR code is shown + auto-expire at 00:00
   useEffect(() => {
     if (!open || (!pairSession && !relayResult)) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [open, pairSession, relayResult]);
+
+  // Keep the screen awake during active uploads, downloads, or pairing waits
+  const shouldHoldWakeLock =
+    open &&
+    (busy ||
+      pairStatus === 'uploading' ||
+      pairStatus === 'downloading' ||
+      (tab === 'receive' && pairStatus === 'waiting'));
+  useEffect(() => {
+    if (!shouldHoldWakeLock) return;
+    const wakeLockApi = (navigator as Navigator & {
+      wakeLock?: {request: (type: 'screen') => Promise<{release: () => Promise<void>}>};
+    }).wakeLock;
+    if (!wakeLockApi) return;
+
+    let released = false;
+    let sentinel: {release: () => Promise<void>} | null = null;
+    const acquire = async () => {
+      try {
+        const lock = await wakeLockApi.request('screen');
+        if (released) {
+          void lock.release().catch(() => {});
+        } else {
+          sentinel = lock;
+        }
+      } catch {
+        // Ignore wake lock denials (low battery / unsupported webview)
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !released && !sentinel) {
+        void acquire();
+      }
+    };
+    void acquire();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      released = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+        sentinel = null;
+      }
+    };
+  }, [shouldHoldWakeLock]);
 
   // Clean up active pairing session on close/unmount
   const cleanupActivePairing = useCallback(() => {
@@ -162,6 +216,19 @@ export function SyncDevicesModal({
     setPairLink('');
   }, []);
 
+  const pairExpired = Boolean(
+    pairSession && pairStatus === 'waiting' && nowMs >= pairSession.expiresAt
+  );
+  const sendExpired = Boolean(relayResult && nowMs >= relayResult.expiresAt);
+
+  useEffect(() => {
+    if (pairExpired && pairSession) {
+      cleanupActivePairing();
+      setPairStatus('error');
+      setError('Pairing QR code expired. Generate a fresh QR code to continue.');
+    }
+  }, [pairExpired, pairSession, cleanupActivePairing]);
+
   // Initialize modal state when opened or when an incoming QR link arrives
   useEffect(() => {
     if (!open) return;
@@ -171,6 +238,7 @@ export function SyncDevicesModal({
     setConfirmClearVideos(false);
     setScannerOpen(false);
     setSendScope('default');
+    setOversizedRetryKind(null);
 
     if (incomingLink) {
       if (incomingLink.kind === 'pair') {
@@ -276,6 +344,7 @@ export function SyncDevicesModal({
       setConfirmClearVideos(false);
       setScannerOpen(false);
       setSendScope('default');
+      setOversizedRetryKind(null);
     }
   }, [open]);
 
@@ -284,11 +353,17 @@ export function SyncDevicesModal({
     totalPoints: number;
     totalMedia: number;
     restoredSettings: string[];
+    newCount: number;
+    updatedCount: number;
   }): string => {
     const parts: string[] = [];
     if (res.importedSessions.length > 0) {
+      const dupeLabel =
+        res.updatedCount > 0
+          ? ` (${res.newCount} new, ${res.updatedCount} updated)`
+          : '';
       parts.push(
-        `${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, ${res.totalMedia} media file(s)`
+        `${res.importedSessions.length} trip(s)${dupeLabel}, ${res.totalPoints} GPS points, ${res.totalMedia} media file(s)`
       );
     }
     if (res.restoredSettings.length > 0) {
@@ -474,15 +549,17 @@ export function SyncDevicesModal({
     setPastePairInput('');
   };
 
-  const handleSendToPairedReceiver = async () => {
+  const handleSendToPairedReceiver = async (overrideExcludeVideos?: boolean) => {
     if (!activeTargetPair || !activeTargetPair.key || !activeTargetPair.uploadToken) return;
     if (!canSendNow) {
       setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
+    const excludeVideos = overrideExcludeVideos ?? !includeVideos;
     setBusy(true);
     setProgress(0);
     setError(null);
+    setOversizedRetryKind(null);
     try {
       const res = await sendSessionsToPairing(
         activeTargetPair.id,
@@ -490,7 +567,7 @@ export function SyncDevicesModal({
         activeTargetPair.key,
         targetSessionIds,
         {
-          excludeVideos: !includeVideos,
+          excludeVideos,
           includeSettings,
           onProgress: setProgress,
         }
@@ -504,6 +581,9 @@ export function SyncDevicesModal({
         } (${(res.bytes / (1024 * 1024)).toFixed(2)} MB).`
       );
     } catch (err) {
+      if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
+        setOversizedRetryKind('pair');
+      }
       setError(err instanceof Error ? err.message : 'Failed sending trips.');
     } finally {
       setBusy(false);
@@ -511,18 +591,20 @@ export function SyncDevicesModal({
     }
   };
 
-  const handleCreateOneTimeSendQr = async () => {
+  const handleCreateOneTimeSendQr = async (overrideExcludeVideos?: boolean) => {
     if (!canSendNow) {
       setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
+    const excludeVideos = overrideExcludeVideos ?? !includeVideos;
     setBusy(true);
     setProgress(0);
     setError(null);
+    setOversizedRetryKind(null);
     setConfirmClearVideos(false);
     try {
       const res = await sendSessionsToTransferRelay(targetSessionIds, {
-        excludeVideos: !includeVideos,
+        excludeVideos,
         includeSettings,
         onProgress: setProgress,
       });
@@ -545,6 +627,9 @@ export function SyncDevicesModal({
       });
       setCopiedSendLink(false);
     } catch (err) {
+      if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
+        setOversizedRetryKind('relay');
+      }
       setError(err instanceof Error ? err.message : 'Unable to create encrypted transfer.');
     } finally {
       setBusy(false);
@@ -674,14 +759,47 @@ export function SyncDevicesModal({
           </button>
         </div>
 
+        {/* Native iOS Missing Server URL Notice */}
+        {missingNativeApiUrl && (
+          <div
+            role="alert"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+          >
+            <strong className="font-bold">Relay server URL not configured:</strong> Set{' '}
+            <code className="font-mono bg-amber-100 px-1 rounded">VITE_API_BASE_URL</code> before
+            running <code className="font-mono bg-amber-100 px-1 rounded">npm run cap:sync</code>{' '}
+            to use wireless QR sync. Meanwhile, use{' '}
+            <strong>Files &amp; Backup → Share Backup ZIP (AirDrop)</strong> offline.
+          </div>
+        )}
+
         {/* Error Alert */}
         {error && (
           <div
             role="alert"
             aria-live="assertive"
-            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800 space-y-2"
           >
-            {error}
+            <div>{error}</div>
+            {oversizedRetryKind && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const kind = oversizedRetryKind;
+                  onToggleIncludeVideos(false);
+                  setOversizedRetryKind(null);
+                  if (kind === 'pair') {
+                    void handleSendToPairedReceiver(true);
+                  } else {
+                    void handleCreateOneTimeSendQr(true);
+                  }
+                }}
+                className="min-h-[34px] px-3 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold disabled:opacity-50"
+              >
+                Retry without videos
+              </button>
+            )}
           </div>
         )}
 
@@ -1057,45 +1175,69 @@ export function SyncDevicesModal({
             {/* Case 3: Created one-time encrypted QR/Link for receiver to scan */}
             {relayResult && (
               <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex flex-col items-center text-center gap-3">
-                <img
-                  src={relayResult.qrDataUrl}
-                  alt={`Encrypted sync QR code ${relayResult.code}`}
-                  className="w-44 h-44 rounded-xl border border-slate-200 bg-white p-2 shadow-xs"
-                />
-                <div className="space-y-1">
-                  <div className="text-xs font-bold uppercase tracking-wider text-emerald-800">
-                    One-Time Encrypted Sync Ready
+                {sendExpired ? (
+                  <div className="py-4 space-y-2">
+                    <div className="text-sm font-bold text-rose-800">Sync QR Expired</div>
+                    <p className="text-xs text-slate-600 max-w-sm">
+                      This one-time transfer link expired after 30 minutes. Generate a fresh QR to
+                      send again.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRelayResult(null);
+                        setConfirmClearVideos(false);
+                      }}
+                      className="min-h-[38px] px-4 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                    >
+                      Generate Fresh QR
+                    </button>
                   </div>
-                  <div className="text-2xl font-mono font-bold tracking-[0.2em] text-slate-900">
-                    {relayResult.code}
-                  </div>
-                  {sendCountdown && (
-                    <div className="text-[11px] font-mono font-semibold text-slate-500 inline-flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      Expires in {sendCountdown}
+                ) : (
+                  <>
+                    <img
+                      src={relayResult.qrDataUrl}
+                      alt={`Encrypted sync QR code ${relayResult.code}`}
+                      className="w-44 h-44 rounded-xl border border-slate-200 bg-white p-2 shadow-xs"
+                    />
+                    <div className="space-y-1">
+                      <div className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                        One-Time Encrypted Sync Ready
+                      </div>
+                      <div className="text-2xl font-mono font-bold tracking-[0.2em] text-slate-900">
+                        {relayResult.code}
+                      </div>
+                      {sendCountdown && (
+                        <div className="text-[11px] font-mono font-semibold text-slate-500 inline-flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          Expires in {sendCountdown}
+                        </div>
+                      )}
+                      <p className="text-xs text-slate-600 max-w-sm">
+                        Scan this QR on the receiving device (or copy the full encrypted link). It
+                        self-destructs right after one download (
+                        {(relayResult.bytes / (1024 * 1024)).toFixed(2)} MB).
+                      </p>
                     </div>
-                  )}
-                  <p className="text-xs text-slate-600 max-w-sm">
-                    Scan this QR on the receiving device (or copy the full encrypted link). It
-                    self-destructs right after one download (
-                    {(relayResult.bytes / (1024 * 1024)).toFixed(2)} MB).
-                  </p>
-                </div>
+                  </>
+                )}
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const ok = await copyTextToClipboard(relayResult.shareUrl);
-                      if (ok) {
-                        setCopiedSendLink(true);
-                        window.setTimeout(() => setCopiedSendLink(false), 2000);
-                      }
-                    }}
-                    className="min-h-[38px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    {copiedSendLink ? 'Copied Link' : 'Copy Encrypted Sync Link'}
-                  </button>
+                  {!sendExpired && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(relayResult.shareUrl);
+                        if (ok) {
+                          setCopiedSendLink(true);
+                          window.setTimeout(() => setCopiedSendLink(false), 2000);
+                        }
+                      }}
+                      className="min-h-[38px] px-3.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedSendLink ? 'Copied Link' : 'Copy Encrypted Sync Link'}
+                    </button>
+                  )}
                   {confirmClearVideos ? (
                     <>
                       <button

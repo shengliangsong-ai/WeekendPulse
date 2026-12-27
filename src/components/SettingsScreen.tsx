@@ -43,6 +43,10 @@ import {
 } from '../services/pwaUpdate';
 import {getNativeCapabilities} from '../services/nativeBridge';
 import {trackingSessionController} from '../services/sessionManager';
+import {
+  applySettingsSyncPayload,
+  buildSettingsSyncPayload,
+} from '../services/syncSettingsBundle';
 import {shareFileBlob, triggerBlobDownload} from '../services/shareHelper';
 import {
   loadPrivacyZones,
@@ -174,38 +178,17 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
     }
   };
 
+  useEffect(() => {
+    const onImported = () => {
+      setPrivacyZones(loadPrivacyZones());
+    };
+    window.addEventListener('wp-settings-imported', onImported);
+    return () => window.removeEventListener('wp-settings-imported', onImported);
+  }, []);
+
   const handleExportSettingsJson = async (preferShare = false) => {
-    const readJsonKey = (key: string): unknown => {
-      try {
-        const raw = localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : null;
-      } catch {
-        return null;
-      }
-    };
-    const readRawKey = (key: string): string | null => {
-      try {
-        return localStorage.getItem(key);
-      } catch {
-        return null;
-      }
-    };
-    const payload = {
-      version: 2,
-      exportedAt: new Date().toISOString(),
-      preferences: prefs,
-      goals: readJsonKey('weekend_pulse_goals_v1'),
-      gear: readJsonKey('weekend_pulse_gear_v1'),
-      privacyZones: readJsonKey('weekend_pulse_privacy_zones_v1'),
-      segments: readJsonKey('weekend_pulse_segments_v1'),
-      crew: readJsonKey('weekend_pulse_crew_v1'),
-      uiPrefs: {
-        autoDimSec: readRawKey('weekend_pulse_auto_dim_sec_v1'),
-        dimGpsAlert: readRawKey('weekend_pulse_dim_gps_alert_v1'),
-        cameraGrid: readRawKey('weekend_pulse_camera_grid_v1'),
-        autoStartCountdown: readRawKey('weekend_pulse_auto_start_countdown'),
-      },
-    };
+    const payload = await buildSettingsSyncPayload();
+    payload.preferences = prefs;
     const stamp = new Date().toISOString().slice(0, 10);
     const fileName = `weekend-pulse-settings-${stamp}.json`;
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -230,81 +213,23 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
   const handleImportSettingsJson = async (file: File) => {
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const parsed = JSON.parse(text) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('Invalid settings backup format.');
       }
-      const restored: string[] = [];
-
-      if (
-        parsed.preferences &&
-        typeof parsed.preferences === 'object' &&
-        !Array.isArray(parsed.preferences)
-      ) {
-        const nextPrefs: UserPreferences = {
-          ...prefs,
-          ...(parsed.preferences as Partial<UserPreferences>),
-        };
-        await idbCache.savePreferences(nextPrefs);
+      const restored = await applySettingsSyncPayload(parsed);
+      const updatedPrefs = await idbCache.getPreferences().catch(() => null);
+      if (updatedPrefs) {
         trackingSessionController.updatePreferences({
-          allowOnlineGoogleElevation: nextPrefs.enableOptionalGoogleElevation,
-          allowOnlineReverseGeocode: nextPrefs.enableOptionalReverseGeocode,
-          keepScreenAwake: nextPrefs.keepScreenAwake,
-          autoPause: nextPrefs.autoPause,
-          maxDurationHours: nextPrefs.maxDurationHours ?? 3,
+          allowOnlineGoogleElevation: updatedPrefs.enableOptionalGoogleElevation,
+          allowOnlineReverseGeocode: updatedPrefs.enableOptionalReverseGeocode,
+          keepScreenAwake: updatedPrefs.keepScreenAwake,
+          autoPause: updatedPrefs.autoPause,
+          maxDurationHours: updatedPrefs.maxDurationHours ?? 3,
         });
-        onUpdatePrefs(nextPrefs);
-        restored.push('preferences');
+        onUpdatePrefs(updatedPrefs);
       }
-
-      if (parsed.goals && typeof parsed.goals === 'object') {
-        localStorage.setItem('weekend_pulse_goals_v1', JSON.stringify(parsed.goals));
-        restored.push('goals');
-      }
-      if (Array.isArray(parsed.gear)) {
-        localStorage.setItem('weekend_pulse_gear_v1', JSON.stringify(parsed.gear));
-        restored.push('gear');
-      }
-      if (Array.isArray(parsed.privacyZones)) {
-        localStorage.setItem(
-          'weekend_pulse_privacy_zones_v1',
-          JSON.stringify(parsed.privacyZones)
-        );
-        setPrivacyZones(loadPrivacyZones());
-        restored.push('privacy zones');
-      }
-      if (Array.isArray(parsed.segments)) {
-        localStorage.setItem(
-          'weekend_pulse_segments_v1',
-          JSON.stringify(parsed.segments)
-        );
-        restored.push('segments');
-      }
-      if (Array.isArray(parsed.crew)) {
-        localStorage.setItem('weekend_pulse_crew_v1', JSON.stringify(parsed.crew));
-        restored.push('crew links');
-      }
-      if (
-        parsed.uiPrefs &&
-        typeof parsed.uiPrefs === 'object' &&
-        !Array.isArray(parsed.uiPrefs)
-      ) {
-        const ui = parsed.uiPrefs as Record<string, unknown>;
-        let uiCount = 0;
-        const setIfString = (key: string, val: unknown) => {
-          if (typeof val === 'string') {
-            localStorage.setItem(key, val);
-            uiCount += 1;
-          }
-        };
-        setIfString('weekend_pulse_auto_dim_sec_v1', ui.autoDimSec);
-        setIfString('weekend_pulse_dim_gps_alert_v1', ui.dimGpsAlert);
-        setIfString('weekend_pulse_camera_grid_v1', ui.cameraGrid);
-        setIfString('weekend_pulse_auto_start_countdown', ui.autoStartCountdown);
-        if (uiCount > 0) {
-          restored.push('field UI toggles');
-        }
-      }
+      setPrivacyZones(loadPrivacyZones());
 
       if (restored.length === 0) {
         setNotice('No recognized settings found in that JSON file.');

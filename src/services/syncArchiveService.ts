@@ -255,16 +255,24 @@ export async function exportSessionsToZipArchive(
   };
 }
 
+const MAX_ZIP_IMPORT_FILES = 2000;
+const MAX_ZIP_IMPORT_BYTES = 500 * 1024 * 1024; // 500 MB uncompressed ceiling
+
 /**
  * Validates and imports a portable Weekend Pulse ZIP archive on a target device (e.g. Laptop),
- * verifying SHA-256 checksums for every file before committing transactionally to IndexedDB.
+ * verifying size ceilings and SHA-256 checksums for every file before committing to IndexedDB.
  */
 export async function importSessionsFromZipArchive(file: File): Promise<{
   importedSessions: TrackingSession[];
   totalPoints: number;
   totalMedia: number;
   restoredSettings: string[];
+  newCount: number;
+  updatedCount: number;
 }> {
+  if (file.size > MAX_ZIP_IMPORT_BYTES) {
+    throw new Error('Archive exceeds the 500 MB import limit.');
+  }
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const manifestEntry = zip.file('manifest.json');
   if (!manifestEntry) {
@@ -280,15 +288,31 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
   ) {
     throw new Error('Unsupported archive schema version.');
   }
+  if (manifest.files.length > MAX_ZIP_IMPORT_FILES) {
+    throw new Error(`Archive contains too many files (max ${MAX_ZIP_IMPORT_FILES}).`);
+  }
 
-  // Verify every SHA-256 checksum before mutating IndexedDB
+  // Verify declared and actual uncompressed bytes + every SHA-256 checksum before mutating IndexedDB
   const fileChecksums = new Map<string, string>();
+  let totalUncompressedBytes = 0;
   for (const entry of manifest.files) {
+    if (
+      typeof entry.path !== 'string' ||
+      !entry.path ||
+      entry.path.includes('..') ||
+      entry.path.startsWith('/')
+    ) {
+      throw new Error('Archive contains an invalid file path.');
+    }
     const zf = zip.file(entry.path);
     if (!zf) {
       throw new Error(`Integrity check failed: missing ${entry.path}`);
     }
     const bytes = await zf.async('uint8array');
+    totalUncompressedBytes += bytes.byteLength;
+    if (totalUncompressedBytes > MAX_ZIP_IMPORT_BYTES) {
+      throw new Error('Archive exceeds the 500 MB uncompressed safety limit.');
+    }
     const actualSha = await computeSha256Hex(bytes);
     if (actualSha !== entry.sha256) {
       throw new Error(`Checksum mismatch on ${entry.path}. File may be corrupted.`);
@@ -299,13 +323,25 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
   const importedSessions: TrackingSession[] = [];
   let totalPoints = 0;
   let totalMedia = 0;
+  let newCount = 0;
+  let updatedCount = 0;
 
   for (const sid of manifest.sessionIds) {
+    if (typeof sid !== 'string' || !sid || sid.includes('..') || sid.includes('/')) {
+      continue;
+    }
     const prefix = `sessions/${sid}`;
     const tripFile = zip.file(`${prefix}/trip.json`);
     const pointsFile = zip.file(`${prefix}/points.json`);
     const mediaIndexFile = zip.file(`${prefix}/media/index.json`);
     if (!tripFile || !pointsFile) continue;
+
+    const existingSession = await idbCache.getTrackingSession(sid).catch(() => null);
+    if (existingSession) {
+      updatedCount += 1;
+    } else {
+      newCount += 1;
+    }
 
     const session = JSON.parse(await tripFile.async('string')) as TrackingSession;
     const points = JSON.parse(await pointsFile.async('string')) as GpsPointRecord[];
@@ -316,6 +352,14 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
         await mediaIndexFile.async('string')
       ) as Array<Omit<MediaRecord, 'blob'> & {archivePath: string}>;
       for (const item of idxList) {
+        if (
+          typeof item.archivePath !== 'string' ||
+          !item.archivePath.startsWith(`${prefix}/`) ||
+          item.archivePath.includes('..') ||
+          !fileChecksums.has(item.archivePath)
+        ) {
+          continue;
+        }
         const mediaEntry = zip.file(item.archivePath);
         if (!mediaEntry) continue;
         const rawBytes = await mediaEntry.async('uint8array');
@@ -359,7 +403,12 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
           isMp4?: boolean;
           archivePath?: string;
         };
-        if (recapMeta.archivePath) {
+        if (
+          typeof recapMeta.archivePath === 'string' &&
+          recapMeta.archivePath.startsWith(`${prefix}/`) &&
+          !recapMeta.archivePath.includes('..') &&
+          fileChecksums.has(recapMeta.archivePath)
+        ) {
           const recapEntry = zip.file(recapMeta.archivePath);
           if (recapEntry) {
             const rawBytes = await recapEntry.async('uint8array');
@@ -403,7 +452,7 @@ export async function importSessionsFromZipArchive(file: File): Promise<{
     markTripIdsSynced(importedSessions.map((s) => s.id));
   }
 
-  return {importedSessions, totalPoints, totalMedia, restoredSettings};
+  return {importedSessions, totalPoints, totalMedia, restoredSettings, newCount, updatedCount};
 }
 
 /**
@@ -799,6 +848,98 @@ export async function importFitFileToTrackingSession(file: File): Promise<{
 
 const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // Switch to chunked upload above 8 MB
 const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks
+const MAX_RELAY_ARCHIVE_BYTES = 250 * 1024 * 1024; // Matches server MAX_RELAY_TOTAL_BYTES
+const MAX_CHUNK_UPLOAD_ATTEMPTS = 3;
+
+export class ArchiveTooLargeError extends Error {
+  public readonly estimatedBytes: number;
+  public readonly includesVideos: boolean;
+  constructor(estimatedBytes: number, includesVideos: boolean) {
+    const mb = (estimatedBytes / (1024 * 1024)).toFixed(0);
+    super(
+      includesVideos
+        ? `This transfer is ~${mb} MB, which exceeds the 250 MB wireless relay limit. Retry without videos or use Export ZIP.`
+        : `This transfer is ~${mb} MB, which exceeds the 250 MB wireless relay limit. Select fewer trips or use Export ZIP.`
+    );
+    this.name = 'ArchiveTooLargeError';
+    this.estimatedBytes = estimatedBytes;
+    this.includesVideos = includesVideos;
+  }
+}
+
+export async function estimateArchiveBytes(
+  sessionIds: string[],
+  options?: ExportArchiveOptions
+): Promise<{totalBytes: number; hasVideos: boolean}> {
+  let totalBytes = 0;
+  let hasVideos = false;
+  for (const id of sessionIds) {
+    const mediaList = await idbCache.getMediaForSession(id).catch(() => []);
+    for (const m of mediaList) {
+      if (m.mediaType === 'video') {
+        if (options?.excludeVideos) continue;
+        hasVideos = true;
+      }
+      totalBytes += m.blob?.size ?? 0;
+    }
+    if (!options?.excludeVideos) {
+      const savedVideo = await idbCache.getVideo(id).catch(() => null);
+      if (savedVideo?.blob) {
+        hasVideos = true;
+        totalBytes += savedVideo.blob.size;
+      }
+    }
+  }
+  return {totalBytes, hasVideos};
+}
+
+async function uploadChunkWithRetry(
+  url: string,
+  chunk: Blob,
+  uploadToken: string,
+  chunkIndex: number,
+  totalChunks: number
+): Promise<void> {
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= MAX_CHUNK_UPLOAD_ATTEMPTS; attempt++) {
+    try {
+      const chunkRes = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Token': uploadToken,
+        },
+        body: chunk,
+      });
+      if (chunkRes.ok) return;
+      const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
+      // Don't retry client auth/validation errors (4xx except 408/429)
+      if (
+        chunkRes.status >= 400 &&
+        chunkRes.status < 500 &&
+        chunkRes.status !== 408 &&
+        chunkRes.status !== 429
+      ) {
+        throw new Error(err.error || `Upload rejected at chunk ${chunkIndex + 1}/${totalChunks}.`);
+      }
+      lastErr = new Error(
+        err.error || `Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks}.`
+      );
+    } catch (err) {
+      lastErr =
+        err instanceof Error
+          ? err
+          : new Error(`Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks}.`);
+      if (lastErr.message.startsWith('Upload rejected at chunk')) {
+        throw lastErr;
+      }
+    }
+    if (attempt < MAX_CHUNK_UPLOAD_ATTEMPTS) {
+      await new Promise((r) => window.setTimeout(r, 600 * attempt));
+    }
+  }
+  throw lastErr || new Error(`Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks}.`);
+}
 
 /**
  * Bundles selected sessions into a SHA-256 verified ZIP, encrypts locally with
@@ -822,6 +963,10 @@ export async function sendSessionsToTransferRelay(
   if (sessionIds.length === 0 && !options?.includeSettings) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
+  const estimate = await estimateArchiveBytes(sessionIds, options);
+  if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
+    throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
+  }
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
@@ -836,6 +981,9 @@ export async function sendSessionsToTransferRelay(
   ]);
 
   const encryptedBlob = await encryptBlobForTransfer(exported.blob, encryptionKey);
+  if (encryptedBlob.size > MAX_RELAY_ARCHIVE_BYTES) {
+    throw new ArchiveTooLargeError(encryptedBlob.size, estimate.hasVideos);
+  }
 
   // Chunked path for large trips with video clips
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
@@ -867,18 +1015,13 @@ export async function sendSessionsToTransferRelay(
       const start = i * UPLOAD_CHUNK_BYTES;
       const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
       const chunk = encryptedBlob.slice(start, end);
-      const chunkRes = await fetch(resolveApiUrl(`/api/sync-relay/${code}/chunk?index=${i}`), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Upload-Token': uploadToken,
-        },
-        body: chunk,
-      });
-      if (!chunkRes.ok) {
-        const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
-        throw new Error(err.error || `Upload interrupted at chunk ${i + 1}/${totalChunks}.`);
-      }
+      await uploadChunkWithRetry(
+        resolveApiUrl(`/api/sync-relay/${code}/chunk?index=${i}`),
+        chunk,
+        uploadToken,
+        i,
+        totalChunks
+      );
       options?.onProgress?.(Math.min(95, Math.round(((i + 1) / totalChunks) * 95)));
     }
 
@@ -973,6 +1116,8 @@ export async function receiveSessionsFromTransferRelay(
   totalPoints: number;
   totalMedia: number;
   restoredSettings: string[];
+  newCount: number;
+  updatedCount: number;
 }> {
   const code = rawCode.replace(/\D/g, '').slice(0, 6);
   if (!/^\d{6}$/.test(code)) {
@@ -1104,6 +1249,8 @@ export async function downloadAndImportPairedTransfer(
   totalPoints: number;
   totalMedia: number;
   restoredSettings: string[];
+  newCount: number;
+  updatedCount: number;
 }> {
   const res = await fetch(resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/download`), {
     headers: {'X-Pickup-Token': receiveToken},
@@ -1151,12 +1298,19 @@ export async function sendSessionsToPairing(
   if (sessionIds.length === 0 && !options?.includeSettings) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
+  const estimate = await estimateArchiveBytes(sessionIds, options);
+  if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
+    throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
+  }
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
   });
   options?.onProgress?.(8);
   const encryptedBlob = await encryptBlobForTransfer(exported.blob, encryptionKey);
+  if (encryptedBlob.size > MAX_RELAY_ARCHIVE_BYTES) {
+    throw new ArchiveTooLargeError(encryptedBlob.size, estimate.hasVideos);
+  }
   options?.onProgress?.(15);
 
   if (encryptedBlob.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
@@ -1178,21 +1332,13 @@ export async function sendSessionsToPairing(
       const start = i * UPLOAD_CHUNK_BYTES;
       const end = Math.min(encryptedBlob.size, start + UPLOAD_CHUNK_BYTES);
       const chunk = encryptedBlob.slice(start, end);
-      const chunkRes = await fetch(
+      await uploadChunkWithRetry(
         resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/chunk?index=${i}`),
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Upload-Token': uploadToken,
-          },
-          body: chunk,
-        }
+        chunk,
+        uploadToken,
+        i,
+        totalChunks
       );
-      if (!chunkRes.ok) {
-        const err = (await chunkRes.json().catch(() => ({}))) as {error?: string};
-        throw new Error(err.error || `Upload interrupted at chunk ${i + 1}/${totalChunks}.`);
-      }
       options?.onProgress?.(15 + Math.round(((i + 1) / totalChunks) * 80));
     }
 

@@ -40,6 +40,7 @@ import {
   importTcxFileToTrackingSession,
 } from '../services/syncArchiveService';
 import type {ParsedSyncLink} from '../services/syncCrypto';
+import {isTripSynced, loadSyncedTripTimestamps} from '../services/syncSettingsBundle';
 import {
   getBackupReminderState,
   loadLastBackupInfo,
@@ -129,6 +130,9 @@ export function TripsScreen({
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [merging, setMerging] = useState(false);
   const [lastBackup, setLastBackup] = useState<LastBackupInfo | null>(() => loadLastBackupInfo());
+  const [syncedTripMap, setSyncedTripMap] = useState<Record<string, number>>(() =>
+    loadSyncedTripTimestamps()
+  );
   const ioMenuRef = useRef<HTMLDivElement | null>(null);
 
   const importZipRef = useRef<HTMLInputElement | null>(null);
@@ -136,8 +140,13 @@ export function TripsScreen({
 
   useEffect(() => {
     const onUpdated = () => setLastBackup(loadLastBackupInfo());
+    const onSyncedUpdated = () => setSyncedTripMap(loadSyncedTripTimestamps());
     window.addEventListener('wp-backup-updated', onUpdated);
-    return () => window.removeEventListener('wp-backup-updated', onUpdated);
+    window.addEventListener('wp-synced-trips-updated', onSyncedUpdated);
+    return () => {
+      window.removeEventListener('wp-backup-updated', onUpdated);
+      window.removeEventListener('wp-synced-trips-updated', onSyncedUpdated);
+    };
   }, []);
 
   useEffect(() => {
@@ -295,8 +304,14 @@ export function TripsScreen({
     try {
       const res = await importSessionsFromZipArchive(file);
       await loadTrips();
+      const dupeLabel =
+        res.updatedCount > 0 ? ` (${res.newCount} new, ${res.updatedCount} updated)` : '';
+      const settingsLabel =
+        res.restoredSettings.length > 0
+          ? ` + settings (${res.restoredSettings.join(', ')})`
+          : '';
       setSyncNotice(
-        `Imported ${res.importedSessions.length} trip(s), ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s).`
+        `Imported ${res.importedSessions.length} trip(s)${dupeLabel}, ${res.totalPoints} GPS points, and ${res.totalMedia} media file(s)${settingsLabel}.`
       );
       window.setTimeout(() => setSyncNotice(null), 5000);
     } catch (err) {
@@ -638,7 +653,16 @@ export function TripsScreen({
               className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-45 inline-flex items-center gap-1.5"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" />
-              {checkedIds.size > 0 ? `Sync ${checkedIds.size} Selected` : 'Sync Devices'}
+              {checkedIds.size > 0
+                ? `Sync ${checkedIds.size} Selected`
+                : (() => {
+                    const unsyncedCount = sessions.filter(
+                      (t) => !isTripSynced(t, syncedTripMap)
+                    ).length;
+                    return unsyncedCount > 0 && sessions.length > 0
+                      ? `Sync Devices (${unsyncedCount})`
+                      : 'Sync Devices';
+                  })()}
             </button>
 
             <button
@@ -1223,6 +1247,28 @@ export function TripsScreen({
                               {savedVideoIds.has(s.id) && (
                                 <span className="shrink-0 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
                                   Saved Video
+                                </span>
+                              )}
+                              {isTripSynced(s, syncedTripMap) ? (
+                                <span
+                                  title={`Synced on ${new Date(syncedTripMap[s.id]).toLocaleString()}`}
+                                  className="shrink-0 text-[10px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded"
+                                >
+                                  Synced
+                                </span>
+                              ) : syncedTripMap[s.id] ? (
+                                <span
+                                  title={`Updated since last sync (${new Date(syncedTripMap[s.id]).toLocaleString()})`}
+                                  className="shrink-0 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded"
+                                >
+                                  Edited
+                                </span>
+                              ) : (
+                                <span
+                                  title="Not yet synced to another device"
+                                  className="shrink-0 text-[10px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
+                                >
+                                  Unsynced
                                 </span>
                               )}
                             </div>

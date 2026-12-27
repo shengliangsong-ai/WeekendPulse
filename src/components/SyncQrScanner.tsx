@@ -1,5 +1,5 @@
 import jsQR from 'jsqr';
-import {CameraOff, Loader2, X} from 'lucide-react';
+import {CameraOff, Image as ImageIcon, Loader2, RefreshCw, X} from 'lucide-react';
 import {useEffect, useRef, useState} from 'react';
 import {getAppPlatform} from '../services/nativeBridge';
 
@@ -16,11 +16,15 @@ export function SyncQrScanner({
 }: SyncQrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const onScanRef = useRef(onScan);
   onScanRef.current = onScan;
 
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [status, setStatus] = useState<'starting' | 'scanning' | 'error'>('starting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [decodingImage, setDecodingImage] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -42,13 +46,15 @@ export function SyncQrScanner({
     };
 
     const start = async () => {
+      setStatus('starting');
+      setErrorMsg(null);
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         const platform = getAppPlatform();
         setStatus('error');
         setErrorMsg(
           platform === 'ios'
-            ? 'Camera unavailable in this iOS shell. On a real iPhone, add NSCameraUsageDescription and NSMicrophoneUsageDescription to Info.plist (the Simulator has no camera). You can paste the link instead.'
-            : 'Camera QR scanning is unavailable in this browser. Paste the sync link instead.'
+            ? 'Camera unavailable in this iOS shell. On a real iPhone, add NSCameraUsageDescription and NSMicrophoneUsageDescription to Info.plist (the Simulator has no camera). Use "Scan Photo" or paste the link instead.'
+            : 'Camera QR scanning is unavailable in this browser. Use "Scan Photo" or paste the sync link instead.'
         );
         return;
       }
@@ -56,7 +62,7 @@ export function SyncQrScanner({
       try {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: {facingMode: {ideal: 'environment'}},
+            video: {facingMode: {ideal: facingMode}},
             audio: false,
           });
         } catch {
@@ -77,31 +83,70 @@ export function SyncQrScanner({
         await video.play();
         setStatus('scanning');
 
+        type BarcodeDetectorLike = {
+          detect: (source: CanvasImageSource) => Promise<Array<{rawValue?: string}>>;
+        };
+        const BarcodeDetectorCtor = (
+          window as Window & {
+            BarcodeDetector?: new (opts?: {formats?: string[]}) => BarcodeDetectorLike;
+          }
+        ).BarcodeDetector;
+        let nativeDetector: BarcodeDetectorLike | null = null;
+        if (BarcodeDetectorCtor) {
+          try {
+            nativeDetector = new BarcodeDetectorCtor({formats: ['qr_code']});
+          } catch {
+            nativeDetector = null;
+          }
+        }
+        let nativeDetectInFlight = false;
+
         const scanFrame = (now: number) => {
           if (cancelled) return;
           if (now - lastScanMs >= 120 && video.readyState >= 2) {
             lastScanMs = now;
-            const w = video.videoWidth;
-            const h = video.videoHeight;
-            const canvas = canvasRef.current;
-            if (canvas && w > 0 && h > 0) {
-              // Downscale to <= 640px wide for fast, battery-friendly decoding
-              const scale = Math.min(1, 640 / w);
-              const cw = Math.max(1, Math.round(w * scale));
-              const ch = Math.max(1, Math.round(h * scale));
-              if (canvas.width !== cw || canvas.height !== ch) {
-                canvas.width = cw;
-                canvas.height = ch;
-              }
-              const ctx = canvas.getContext('2d', {willReadFrequently: true});
-              if (ctx) {
-                ctx.drawImage(video, 0, 0, cw, ch);
-                const img = ctx.getImageData(0, 0, cw, ch);
-                const decoded = jsQR(img.data, cw, ch, {inversionAttempts: 'dontInvert'});
-                if (decoded?.data) {
-                  stopStream();
-                  onScanRef.current(decoded.data);
-                  return;
+            if (nativeDetector && !nativeDetectInFlight) {
+              nativeDetectInFlight = true;
+              void nativeDetector
+                .detect(video)
+                .then((codes) => {
+                  if (cancelled) return;
+                  const match = codes.find((c) => typeof c.rawValue === 'string' && c.rawValue);
+                  if (match?.rawValue) {
+                    stopStream();
+                    onScanRef.current(match.rawValue);
+                  }
+                })
+                .catch(() => {
+                  // Disable failing native detector and continue with jsQR fallback
+                  nativeDetector = null;
+                })
+                .finally(() => {
+                  nativeDetectInFlight = false;
+                });
+            } else if (!nativeDetector) {
+              const w = video.videoWidth;
+              const h = video.videoHeight;
+              const canvas = canvasRef.current;
+              if (canvas && w > 0 && h > 0) {
+                // Downscale to <= 640px wide for fast, battery-friendly decoding
+                const scale = Math.min(1, 640 / w);
+                const cw = Math.max(1, Math.round(w * scale));
+                const ch = Math.max(1, Math.round(h * scale));
+                if (canvas.width !== cw || canvas.height !== ch) {
+                  canvas.width = cw;
+                  canvas.height = ch;
+                }
+                const ctx = canvas.getContext('2d', {willReadFrequently: true});
+                if (ctx) {
+                  ctx.drawImage(video, 0, 0, cw, ch);
+                  const img = ctx.getImageData(0, 0, cw, ch);
+                  const decoded = jsQR(img.data, cw, ch, {inversionAttempts: 'attemptBoth'});
+                  if (decoded?.data) {
+                    stopStream();
+                    onScanRef.current(decoded.data);
+                    return;
+                  }
                 }
               }
             }
@@ -127,21 +172,106 @@ export function SyncQrScanner({
       cancelled = true;
       stopStream();
     };
-  }, []);
+  }, [facingMode]);
+
+  const handleScanImageFile = async (file: File | null) => {
+    if (!file) return;
+    setImageError(null);
+    setDecodingImage(true);
+    try {
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        img.decoding = 'async';
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('Could not read that image file.'));
+          img.src = objectUrl;
+        });
+
+        const canvas = document.createElement('canvas');
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d', {willReadFrequently: true});
+        if (!ctx) throw new Error('Canvas unavailable for QR decoding.');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(pixels.data, canvas.width, canvas.height, {
+          inversionAttempts: 'attemptBoth',
+        });
+        if (!decoded?.data) {
+          throw new Error('No QR code found in that image. Try cropping closer to the QR square.');
+        }
+        onScanRef.current(decoded.data);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : 'Failed scanning QR image.');
+    } finally {
+      setDecodingImage(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
 
   return (
     <div className="rounded-xl border border-slate-300 bg-slate-950 overflow-hidden text-white">
-      <div className="flex items-center justify-between px-3 py-2 bg-slate-900 text-xs">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900 text-xs">
         <span className="font-semibold truncate">{label}</span>
-        <button
-          type="button"
-          onClick={onCancel}
-          aria-label="Close QR scanner"
-          className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-slate-800 shrink-0"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
+            aria-label="Flip camera"
+            title="Switch front/rear camera"
+            className="p-1.5 rounded-md text-slate-300 hover:text-white hover:bg-slate-800"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={decodingImage}
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="Scan QR from photo or screenshot"
+            className="px-2 py-1 rounded-md text-slate-200 hover:text-white hover:bg-slate-800 inline-flex items-center gap-1 text-[11px] font-semibold"
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            {decodingImage ? 'Reading…' : 'Scan Photo'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0] ?? null;
+              void handleScanImageFile(file);
+            }}
+          />
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Close QR scanner"
+            className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
+
+      {imageError && (
+        <div
+          role="alert"
+          className="bg-rose-900/90 text-rose-100 text-[11px] font-medium px-3 py-2 border-b border-rose-700"
+        >
+          {imageError}
+        </div>
+      )}
+
       <div className="relative aspect-square max-h-64 w-full flex items-center justify-center bg-slate-950">
         <video
           ref={videoRef}
@@ -166,13 +296,23 @@ export function SyncQrScanner({
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-5 text-center text-xs text-slate-200">
             <CameraOff className="w-6 h-6 text-amber-400" />
             <p>{errorMsg}</p>
-            <button
-              type="button"
-              onClick={onCancel}
-              className="mt-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold"
-            >
-              Close Scanner
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                Scan Photo / Screenshot
+              </button>
+              <button
+                type="button"
+                onClick={onCancel}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold"
+              >
+                Close Scanner
+              </button>
+            </div>
           </div>
         )}
       </div>
