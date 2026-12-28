@@ -1177,6 +1177,11 @@ export function TrackScreen({
     await idbCache.deleteMediaRecord(id);
     setSessionMedia((prev) => prev.filter((item) => item.id !== id));
     if (previewMediaId === id) setPreviewMediaId(null);
+    if (activeSession) {
+      await idbCache
+        .saveTrackingSession({...activeSession, lastUpdated: Date.now()})
+        .catch(() => {});
+    }
   };
 
   const points = activeSession ? trackingSessionController.getPoints() : [];
@@ -2637,17 +2642,11 @@ export function TrackScreen({
         const ext = getMediaFileExtension(previewItem.mimeType, previewItem.mediaType);
         return (
           <div
-            className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) {
-                setPreviewMediaId(null);
-                setConfirmDeleteMediaId(null);
-              }
-            }}
+            className="w-full max-w-2xl mx-auto my-3 rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-md"
+            role="region"
+            aria-label="Captured media preview"
           >
-            <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl">
+            <div>
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200">
                 <div className="text-sm font-semibold text-slate-900 truncate">
                   {previewItem.caption ||

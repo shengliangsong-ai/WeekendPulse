@@ -1,5 +1,6 @@
 import type {ActivityType, GpsPointRecord, TrackingSession} from '../types/tracking';
 import {computeGainLossMeters, haversineMeters} from './gpsFilter';
+import {generateTripUuid} from './tripId';
 
 /**
  * Pure TypeScript, zero-dependency binary Garmin/Wahoo/Coros/Suunto .FIT file parser.
@@ -251,7 +252,7 @@ export function parseFitBufferToTrackingSession(
 
   records.sort((a, b) => a.tsMs - b.tsMs);
 
-  const sessionId = `fit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const sessionId = generateTripUuid();
   const points: GpsPointRecord[] = [];
   let totalDistanceM = 0;
   let maxSpeedMps = 0;

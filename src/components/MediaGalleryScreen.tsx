@@ -835,17 +835,11 @@ export function MediaGalleryScreen() {
 
       {activePreview && objectUrls[activePreview.id] && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setActivePreview(null);
-              setEditingCaption(false);
-            }
-          }}
+          className="my-3 flex justify-center"
+          role="region"
+          aria-label="Media preview"
         >
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl space-y-3">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-4 shadow-md space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">

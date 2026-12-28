@@ -24,6 +24,7 @@ import {
   speedUnitLabel,
 } from '../services/gpsFilter';
 import {idbCache} from '../services/indexedDb';
+import {generateTripUuid} from '../services/tripId';
 import {
   compute12WeekEffortTrend,
   compute12WeekGrid,
@@ -361,7 +362,7 @@ export function TrainingInsightsPanel({
           : maxVal * 1000
         : undefined;
     const item: GearItem = {
-      id: `gear_${Date.now()}`,
+      id: generateTripUuid(),
       name: name.slice(0, 40),
       kind: newGearKind,
       maxDistanceM,
@@ -392,7 +393,7 @@ export function TrainingInsightsPanel({
           : maxVal * 1000
         : undefined;
     const comp: GearComponent = {
-      id: `comp_${Date.now()}`,
+      id: generateTripUuid(),
       name: name.slice(0, 32),
       installedAtDistanceM: Math.round(currentTotalM),
       ...(maxDistanceM ? {maxDistanceM: Math.round(maxDistanceM)} : {}),

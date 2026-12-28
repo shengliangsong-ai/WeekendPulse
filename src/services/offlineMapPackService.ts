@@ -1,5 +1,6 @@
 import {registerOfflineDemTile} from './elevationService';
 import {idbCache} from './indexedDb';
+import {generateTripUuid} from './tripId';
 import type {
   MapAssetPayload,
   MapAssetRecord,
@@ -176,7 +177,7 @@ export async function importCustomGeoJsonMapAsset(
   }
 
   const normalized: MapAssetPayload = {
-    id: `custom-map-${Date.now()}`,
+    id: generateTripUuid(),
     region:
       (parsed as {region?: string}).region ||
       file.name.replace(/\.[^.]+$/, ''),

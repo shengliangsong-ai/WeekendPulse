@@ -14,6 +14,7 @@ import {distanceUnitLabel, formatDistance, haversineMeters} from '../services/gp
 import {resolveApiUrl} from '../services/nativeBridge';
 import {shareFileBlob} from '../services/shareHelper';
 import {downloadTextFile, saveActiveCourse} from '../services/stravaAnalytics';
+import {generateTripUuid} from '../services/tripId';
 import type {
   ActiveCourse,
   CrewMemberLink,
@@ -202,7 +203,7 @@ export function CrewHubPanel({sessions, speedUnit, onFollowCourse}: CrewHubPanel
         pt.elapsedSec = Math.round((pt.distM / denom) * totalDurationSec);
       }
       const course: ActiveCourse = {
-        id: `crew-${route.id}-${Date.now()}`,
+        id: generateTripUuid(),
         sourceSessionId: 'crew',
         name: `${body.name || route.name} (${member.name})`.slice(0, 60),
         reversed: false,

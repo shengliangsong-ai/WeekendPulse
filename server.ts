@@ -388,6 +388,30 @@ async function startServer() {
   const relayUploadHits = new Map<string, number[]>();
   const relayDownloadHits = new Map<string, number[]>();
   const relayPollHits = new Map<string, number[]>();
+  const relayReceiptAcks = new Map<
+    string,
+    {acknowledgedAt: number; uploadTokenHash: string; expiresAt: number}
+  >();
+  const MAX_RECEIPT_ACKS = 500;
+  const RECEIPT_TTL_MS = 15 * 60 * 1000;
+  const recordRelayReceipt = (kind: 'relay' | 'pair', id: string, uploadTokenHash?: string) => {
+    if (!uploadTokenHash) return;
+    const now = Date.now();
+    if (relayReceiptAcks.size >= MAX_RECEIPT_ACKS) {
+      for (const [k, v] of relayReceiptAcks.entries()) {
+        if (v.expiresAt <= now) relayReceiptAcks.delete(k);
+      }
+      if (relayReceiptAcks.size >= MAX_RECEIPT_ACKS) {
+        const oldestKey = relayReceiptAcks.keys().next().value;
+        if (oldestKey) relayReceiptAcks.delete(oldestKey);
+      }
+    }
+    relayReceiptAcks.set(`${kind}:${id}`, {
+      acknowledgedAt: now,
+      uploadTokenHash,
+      expiresAt: now + RECEIPT_TTL_MS,
+    });
+  };
   const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
   const isRateLimited = (
     bucket: Map<string, number[]>,
@@ -408,6 +432,9 @@ async function startServer() {
 
   const pruneRateLimitBuckets = () => {
     const now = Date.now();
+    for (const [k, v] of relayReceiptAcks.entries()) {
+      if (v.expiresAt <= now) relayReceiptAcks.delete(k);
+    }
     for (const bucket of [relayUploadHits, relayDownloadHits, relayPollHits]) {
       for (const [ip, hits] of bucket.entries()) {
         const fresh = hits.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
@@ -808,7 +835,7 @@ async function startServer() {
     res: express.Response,
     slotId: string,
     blobPath: string,
-    _meta: RelayMeta,
+    meta: RelayMeta,
     downloadFilename: string,
     isEncrypted: boolean
   ): void => {
@@ -885,6 +912,7 @@ async function startServer() {
     });
     res.once('finish', () => {
       if (!streamFailed && res.statusCode === 200 && !req.aborted) {
+        recordRelayReceipt(meta.kind === 'pair' ? 'pair' : 'relay', slotId, meta.uploadTokenHash);
         deleteRelaySlot(slotId);
       }
     });
@@ -982,8 +1010,49 @@ async function startServer() {
       res.status(403).json({error: 'Invalid pickup security token.'});
       return;
     }
+    recordRelayReceipt('relay', code, meta.uploadTokenHash);
     deleteRelaySlot(code);
     res.json({ok: true});
+  });
+
+  app.get('/api/sync-relay/:code/receipt', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayPollHits, ipKey, 180)) {
+      res.status(429).json({error: 'Too many status requests.'});
+      return;
+    }
+    const code = String(req.params.code ?? '').trim();
+    if (!RELAY_CODE_RE.test(code)) {
+      res.status(400).json({error: 'Transfer code must be 6 digits.'});
+      return;
+    }
+    const token = getHeaderString(req, 'x-upload-token');
+    const receipt = relayReceiptAcks.get(`relay:${code}`);
+    if (receipt && receipt.expiresAt > Date.now()) {
+      if (!verifyRelayToken(receipt.uploadTokenHash, token)) {
+        res.status(403).json({error: 'Invalid upload security token.'});
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({received: true, acknowledgedAt: receipt.acknowledgedAt});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${code}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({received: false, expired: true, error: 'Transfer expired or not found.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind === 'pair') {
+      res.status(404).json({received: false, expired: true, error: 'Transfer not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, token)) {
+      res.status(403).json({error: 'Invalid upload security token.'});
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({received: false, acknowledgedAt: null});
   });
 
   app.delete('/api/sync-relay/:code', (req, res) => {
@@ -1449,8 +1518,49 @@ async function startServer() {
       res.status(403).json({error: 'Invalid receiver token.'});
       return;
     }
+    recordRelayReceipt('pair', pairId, meta.uploadTokenHash);
     deleteRelaySlot(pairId);
     res.json({ok: true});
+  });
+
+  app.get('/api/sync-pair/:pairId/receipt', (req, res) => {
+    const ipKey = req.ip || req.socket.remoteAddress || 'local';
+    if (isRateLimited(relayPollHits, ipKey, 180)) {
+      res.status(429).json({error: 'Too many status requests.'});
+      return;
+    }
+    const pairId = String(req.params.pairId ?? '').trim().toLowerCase();
+    if (!PAIR_ID_RE.test(pairId)) {
+      res.status(400).json({error: 'Invalid pairing ID.'});
+      return;
+    }
+    const token = getHeaderString(req, 'x-upload-token');
+    const receipt = relayReceiptAcks.get(`pair:${pairId}`);
+    if (receipt && receipt.expiresAt > Date.now()) {
+      if (!verifyRelayToken(receipt.uploadTokenHash, token)) {
+        res.status(403).json({error: 'Invalid upload security token.'});
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({received: true, acknowledgedAt: receipt.acknowledgedAt});
+      return;
+    }
+    const metaPath = resolveInside(SYNC_RELAY_DIR, `${pairId}.json`);
+    if (!metaPath || !fs.existsSync(metaPath)) {
+      res.status(404).json({received: false, expired: true, error: 'Pairing session expired or not found.'});
+      return;
+    }
+    const meta = readRelayMeta(metaPath);
+    if (!meta || meta.kind !== 'pair') {
+      res.status(404).json({received: false, expired: true, error: 'Pairing session not found.'});
+      return;
+    }
+    if (!verifyRelayToken(meta.uploadTokenHash, token)) {
+      res.status(403).json({error: 'Invalid upload security token.'});
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({received: false, acknowledgedAt: null});
   });
 
   app.delete('/api/sync-pair/:pairId', (req, res) => {

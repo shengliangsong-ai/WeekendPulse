@@ -1225,16 +1225,11 @@ export function OfflineTrailMap({
       {/* Media Lightbox Preview */}
       {previewItem && (
         <div
-          className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setPreviewItem(null);
-            }
-          }}
+          className="mt-3 flex justify-center"
+          role="region"
+          aria-label="Trip media preview"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 shadow-md">
             <div className="flex items-center justify-between gap-2 mb-3">
               <div className="text-sm font-semibold text-slate-900 truncate">
                 {previewItem.record.mediaType === 'video' ? 'Video Clip' : 'Photo'}{' '}

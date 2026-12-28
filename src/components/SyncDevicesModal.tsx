@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
   Camera,
@@ -17,10 +18,13 @@ import {
   Share2,
   ShieldCheck,
   Trash2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useOnlineStatus} from '../hooks/usePWAInstall';
+import {recordBackupTimestamp} from '../services/backupStatus';
 import {copyTextToClipboard} from '../services/clipboard';
 import {idbCache} from '../services/indexedDb';
 import {
@@ -30,22 +34,53 @@ import {
 } from '../services/nativeBridge';
 import {
   ArchiveTooLargeError,
+  MOBILE_MEMORY_WARNING_BYTES,
+  NothingChangedError,
   cancelReceivePairingSession,
   cancelSendRelayTransfer,
   checkPairingReadyForSend,
+  checkPairingTransferReceipt,
+  checkRelayTransferReceipt,
   createReceivePairingSession,
   downloadAndImportPairedTransfer,
   getPairingSessionStatus,
+  inspectTripChangesForSync,
   receiveSessionsFromTransferRelay,
   sendSessionsToPairing,
   sendSessionsToTransferRelay,
   type ReceivePairingSession,
+  type SyncChangesPreviewResult,
+  type SyncConflictRecord,
   type SyncReceivedFile,
   type SyncReceiveProgress,
   type SyncUploadProgress,
 } from '../services/syncArchiveService';
 import {parseSyncLinkInput, type ParsedSyncLink} from '../services/syncCrypto';
-import {getUnsyncedSessions} from '../services/syncSettingsBundle';
+import {
+  clearDeletedTripTombstones,
+  clearSyncHistory,
+  computeMediaFingerprints,
+  computePointsHash,
+  computeRecapFingerprint,
+  computeTripConflictDiffs,
+  computeTripMetaHash,
+  getSyncStorageHealth,
+  getUnsyncedSessions,
+  isTripSynced,
+  loadDeletedTripTombstones,
+  loadPendingSyncReceipts,
+  loadSyncedTripTimestamps,
+  loadSyncHistory,
+  pruneStaleSyncSnapshots,
+  recordSyncHistoryEntry,
+  removePendingSyncReceipt,
+  removeSyncedTripIds,
+  saveLastSyncedSettingsHash,
+  savePendingSyncReceipt,
+  saveTripSyncSnapshots,
+  type DeletedTripTombstone,
+  type TripSyncSnapshot,
+} from '../services/syncSettingsBundle';
 import type {TrackingSession} from '../types/tracking';
 import {SyncQrScanner} from './SyncQrScanner';
 
@@ -58,8 +93,13 @@ export interface SyncImportResult {
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  deltaUpdatedCount?: number;
+  skippedCount?: number;
   transferredBytes?: number;
   receivedFiles?: SyncReceivedFile[];
+  conflicts?: SyncConflictRecord[];
+  pendingDeletions?: DeletedTripTombstone[];
+  missingBaseTripIds?: string[];
 }
 
 export interface SyncDevicesModalProps {
@@ -156,6 +196,7 @@ export function SyncDevicesModal({
   onNotice,
   onVideosCleared,
 }: SyncDevicesModalProps) {
+  const isOnline = useOnlineStatus();
   const [tab, setTab] = useState<SyncModalTab>(initialTab);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -164,7 +205,30 @@ export function SyncDevicesModal({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [scannerOpen, setScannerOpen] = useState(false);
   const [includeSettings, setIncludeSettings] = useState(true);
-  const [sendScope, setSendScope] = useState<'default' | 'unsynced'>('default');
+  const [includeDeletions, setIncludeDeletions] = useState(false);
+  const [sendScope, setSendScope] = useState<'unsynced' | 'selected' | 'all'>('unsynced');
+  const [syncedVersion, setSyncedVersion] = useState(0);
+  const [deletedVersion, setDeletedVersion] = useState(0);
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [showSyncHistory, setShowSyncHistory] = useState(false);
+  const [changesPreview, setChangesPreview] = useState<SyncChangesPreviewResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [conflictOverrides, setConflictOverrides] = useState<Record<string, 'local' | 'incoming'>>({});
+  const [handledDeletionIds, setHandledDeletionIds] = useState<Record<string, 'deleted' | 'kept'>>({});
+  const [pendingReceipt, setPendingReceipt] = useState<{
+    kind: 'pair' | 'relay';
+    id: string;
+    uploadToken: string;
+    pendingSnapshots: Record<string, TripSyncSnapshot>;
+    pendingExportedIds: string[];
+    pendingSettingsHash: string | null;
+    pendingDeletedIds: string[];
+    bytes?: number;
+    totalFiles?: number;
+    confirmed: boolean;
+    acknowledgedAt: number | null;
+  } | null>(null);
+  const committedReceiptKeyRef = useRef<string | null>(null);
 
   // Receive (Show Pairing QR) state
   const [pairSession, setPairSession] = useState<ReceivePairingSession | null>(null);
@@ -203,7 +267,14 @@ export function SyncDevicesModal({
   const [activeTargetPair, setActiveTargetPair] = useState<ParsedSyncLink | null>(null);
   const [pairCheckStatus, setPairCheckStatus] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [pastePairInput, setPastePairInput] = useState('');
-  const [pairSentDone, setPairSentDone] = useState<{bytes: number; totalFiles: number} | null>(null);
+  const [pairSentDone, setPairSentDone] = useState<{
+    bytes: number;
+    totalFiles: number;
+    deltaTripCount: number;
+    fullTripCount: number;
+    skippedUnchangedCount: number;
+    deltaPartsSummary: string[];
+  } | null>(null);
 
   // Send tab: sender-created one-time QR/code fallback
   const [relayResult, setRelayResult] = useState<{
@@ -215,6 +286,10 @@ export function SyncDevicesModal({
     qrDataUrl: string;
     shareUrl: string;
     sessionIds: string[];
+    deltaTripCount: number;
+    fullTripCount: number;
+    skippedUnchangedCount: number;
+    deltaPartsSummary: string[];
   } | null>(null);
   const [copiedSendLink, setCopiedSendLink] = useState(false);
   const [confirmClearVideos, setConfirmClearVideos] = useState(false);
@@ -222,19 +297,58 @@ export function SyncDevicesModal({
   const [oversizedRetryKind, setOversizedRetryKind] = useState<'pair' | 'relay' | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
-  const unsyncedSessions = useMemo(
-    () => (open ? getUnsyncedSessions(sessions) : []),
-    [open, sessions]
-  );
+  useEffect(() => {
+    const onSyncedUpdate = () => setSyncedVersion((v) => v + 1);
+    window.addEventListener('wp-synced-trips-updated', onSyncedUpdate);
+    return () => window.removeEventListener('wp-synced-trips-updated', onSyncedUpdate);
+  }, []);
+
+  const syncedMap = useMemo(() => {
+    void syncedVersion;
+    return open ? loadSyncedTripTimestamps() : {};
+  }, [open, syncedVersion]);
+
+  const unsyncedSessions = useMemo(() => {
+    void syncedVersion;
+    return open ? getUnsyncedSessions(sessions) : [];
+  }, [open, sessions, syncedVersion]);
+
+  const alreadySyncedCount = Math.max(0, sessions.length - unsyncedSessions.length);
+
+  const selectedAlreadySyncedCount = useMemo(() => {
+    if (checkedIds.size === 0) return 0;
+    let count = 0;
+    for (const s of sessions) {
+      if (checkedIds.has(s.id) && isTripSynced(s, syncedMap)) count += 1;
+    }
+    return count;
+  }, [checkedIds, sessions, syncedMap]);
 
   const targetSessionIds = useMemo(() => {
-    if (sendScope === 'unsynced' && unsyncedSessions.length > 0) {
-      return unsyncedSessions.map((s) => s.id);
+    if (sendScope === 'selected' && checkedIds.size > 0) {
+      return Array.from(checkedIds);
     }
-    return checkedIds.size > 0 ? Array.from(checkedIds) : sessions.map((s) => s.id);
+    if (sendScope === 'all') {
+      return sessions.map((s) => s.id);
+    }
+    // Default ('unsynced'): strictly send ONLY new/edited trips — never re-send already-synced data
+    return unsyncedSessions.map((s) => s.id);
   }, [sendScope, unsyncedSessions, checkedIds, sessions]);
 
-  const canSendNow = targetSessionIds.length > 0 || includeSettings;
+  const targetSessionsPreview = useMemo(() => {
+    const idSet = new Set(targetSessionIds);
+    return sessions.filter((s) => idSet.has(s.id));
+  }, [sessions, targetSessionIds]);
+
+  const deletedTombstones = useMemo(() => {
+    void deletedVersion;
+    return open ? loadDeletedTripTombstones() : [];
+  }, [open, deletedVersion]);
+
+  const canSendNow =
+    targetSessionIds.length > 0 ||
+    includeSettings ||
+    (includeDeletions && deletedTombstones.length > 0);
   const missingNativeApiUrl = isNativeApp() && !getConfiguredApiBaseUrl();
   const canNativeShare =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
@@ -337,8 +451,33 @@ export function SyncDevicesModal({
     setShowReceivedFiles(false);
     setConfirmClearVideos(false);
     setScannerOpen(false);
-    setSendScope('default');
+    setSendScope(checkedIds.size > 0 ? 'selected' : 'unsynced');
+    setIncludeDeletions(false);
+    setConflictOverrides({});
+    setHandledDeletionIds({});
+    setChangesPreview(null);
     setOversizedRetryKind(null);
+    setDeletedVersion((v) => v + 1);
+    setHistoryVersion((v) => v + 1);
+    if (sessions.length > 0) {
+      pruneStaleSyncSnapshots(new Set(sessions.map((s) => s.id)));
+    }
+    const persisted = loadPendingSyncReceipts()[0];
+    if (persisted) {
+      setPendingReceipt({
+        kind: persisted.kind,
+        id: persisted.id,
+        uploadToken: persisted.uploadToken,
+        pendingSnapshots: persisted.pendingSnapshots,
+        pendingExportedIds: persisted.pendingExportedIds,
+        pendingSettingsHash: persisted.pendingSettingsHash,
+        pendingDeletedIds: persisted.pendingDeletedIds,
+        bytes: persisted.bytes,
+        totalFiles: persisted.totalFiles,
+        confirmed: false,
+        acknowledgedAt: null,
+      });
+    }
     lastReadyBytesRef.current = 0;
     window.scrollTo({top: 0});
 
@@ -360,6 +499,153 @@ export function SyncDevicesModal({
 
     setTab(initialTab);
   }, [open, initialTab, incomingLink, onConsumeIncomingLink]);
+
+  const recordReceivedHistory = useCallback((info: SyncImportResult) => {
+    recordSyncHistoryEntry({
+      direction: 'received',
+      tripCount: info.importedSessions.length,
+      deltaCount: info.deltaUpdatedCount ?? 0,
+      skippedCount: info.skippedCount ?? 0,
+      bytes: info.transferredBytes ?? 0,
+      settingsIncluded: info.restoredSettings.length > 0,
+      status: 'verified',
+    });
+    setHistoryVersion((v) => v + 1);
+  }, []);
+
+  const commitPendingReceipt = useCallback(
+    (
+      receipt: {
+        kind: 'pair' | 'relay';
+        id: string;
+        uploadToken: string;
+        pendingSnapshots: Record<string, TripSyncSnapshot>;
+        pendingExportedIds: string[];
+        pendingSettingsHash: string | null;
+        pendingDeletedIds: string[];
+        bytes?: number;
+        totalFiles?: number;
+        confirmed: boolean;
+        acknowledgedAt: number | null;
+      },
+      acknowledgedAt: number | null,
+      manual = false
+    ) => {
+      const receiptKey = `${receipt.kind}:${receipt.id}`;
+      if (committedReceiptKeyRef.current === receiptKey) return;
+      committedReceiptKeyRef.current = receiptKey;
+
+      if (Object.keys(receipt.pendingSnapshots).length > 0) {
+        saveTripSyncSnapshots(receipt.pendingSnapshots);
+      }
+      if (receipt.pendingSettingsHash) {
+        saveLastSyncedSettingsHash(receipt.pendingSettingsHash);
+      }
+      if (receipt.pendingDeletedIds.length > 0) {
+        clearDeletedTripTombstones(receipt.pendingDeletedIds);
+        setDeletedVersion((v) => v + 1);
+      }
+      if (receipt.pendingExportedIds.length > 0) {
+        recordBackupTimestamp('relay', receipt.pendingExportedIds.length);
+      }
+      removePendingSyncReceipt(receipt.kind, receipt.id);
+      recordSyncHistoryEntry({
+        id: `sent-${receipt.kind}-${receipt.id}`,
+        direction: 'sent',
+        tripCount: receipt.pendingExportedIds.length,
+        bytes: receipt.bytes ?? 0,
+        settingsIncluded: Boolean(receipt.pendingSettingsHash),
+        status: manual ? 'manual' : 'confirmed',
+      });
+      setSyncedVersion((v) => v + 1);
+      setHistoryVersion((v) => v + 1);
+      setPendingReceipt((prev) =>
+        prev && `${prev.kind}:${prev.id}` === receiptKey
+          ? {...prev, confirmed: true, acknowledgedAt: acknowledgedAt ?? Date.now()}
+          : prev
+      );
+      onNoticeRef.current(
+        manual
+          ? 'Marked as synced.'
+          : 'Receiver confirmed download & verification — marked synced!'
+      );
+    },
+    []
+  );
+
+  // Poll server receipt endpoint until the receiving device downloads/acknowledges (or expires)
+  useEffect(() => {
+    if (!open || !isOnline || !pendingReceipt || pendingReceipt.confirmed) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res =
+          pendingReceipt.kind === 'pair'
+            ? await checkPairingTransferReceipt(pendingReceipt.id, pendingReceipt.uploadToken)
+            : await checkRelayTransferReceipt(pendingReceipt.id, pendingReceipt.uploadToken);
+        if (cancelled) return;
+        if (res.received) {
+          commitPendingReceipt(pendingReceipt, res.acknowledgedAt, false);
+        } else if (res.expired) {
+          removePendingSyncReceipt(pendingReceipt.kind, pendingReceipt.id);
+          setPendingReceipt(null);
+          onNoticeRef.current(
+            'Previous pending transfer expired or was cancelled before confirmation.'
+          );
+        }
+      } catch {
+        // Ignore transient poll errors; next tick retries
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2000);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, isOnline, pendingReceipt, commitPendingReceipt]);
+
+  // Live "What changed" preview & estimated bytes on Send tab
+  useEffect(() => {
+    if (!open || tab !== 'send' || relayResult || pairSentDone) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setPreviewLoading(true);
+      void inspectTripChangesForSync(targetSessionIds, {
+        excludeVideos: !includeVideos,
+        includeSettings,
+        includeDeletions: includeDeletions && deletedTombstones.length > 0,
+        forceFull: sendScope === 'all',
+      })
+        .then((res) => {
+          if (!cancelled) setChangesPreview(res);
+        })
+        .catch(() => {
+          if (!cancelled) setChangesPreview(null);
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    open,
+    tab,
+    relayResult,
+    pairSentDone,
+    targetSessionIds,
+    includeVideos,
+    includeSettings,
+    includeDeletions,
+    deletedTombstones.length,
+    sendScope,
+    syncedVersion,
+  ]);
 
   // Escape key closes scanner first, then modal
   useEffect(() => {
@@ -456,29 +742,30 @@ export function SyncDevicesModal({
       setProgress(null);
       setConfirmClearVideos(false);
       setScannerOpen(false);
-      setSendScope('default');
+      setSendScope('unsynced');
       setOversizedRetryKind(null);
     }
   }, [open]);
 
-  const formatImportSummary = (res: {
-    importedSessions: TrackingSession[];
-    totalPoints: number;
-    totalMedia: number;
-    restoredSettings: string[];
-    newCount: number;
-    updatedCount: number;
-    transferredBytes?: number;
-  }): string => {
+  const formatImportSummary = (res: SyncImportResult): string => {
     const parts: string[] = [];
     if (res.importedSessions.length > 0) {
-      const dupeLabel =
-        res.updatedCount > 0
-          ? ` (${res.newCount} new, ${res.updatedCount} updated)`
-          : '';
+      const details: string[] = [];
+      if (res.newCount > 0) details.push(`${res.newCount} new`);
+      if (res.updatedCount > 0) {
+        details.push(
+          res.deltaUpdatedCount && res.deltaUpdatedCount > 0
+            ? `${res.updatedCount} delta updated`
+            : `${res.updatedCount} updated`
+        );
+      }
+      const dupeLabel = details.length > 0 ? ` (${details.join(', ')})` : '';
       parts.push(
         `${res.importedSessions.length} trip(s)${dupeLabel}, ${res.totalPoints} GPS points, ${res.totalMedia} media file(s)`
       );
+    }
+    if (res.skippedCount && res.skippedCount > 0) {
+      parts.push(`${res.skippedCount} unchanged (skipped)`);
     }
     if (res.restoredSettings.length > 0) {
       parts.push(`settings (${res.restoredSettings.join(', ')})`);
@@ -489,12 +776,12 @@ export function SyncDevicesModal({
         : '';
     return parts.length > 0
       ? `Synced ${parts.join(' + ')} securely${bytesSuffix}.`
-      : `Sync complete (no new items found)${bytesSuffix}.`;
+      : `All trips were already synced${bytesSuffix}.`;
   };
 
   // Poll active pairing session while waiting for the other device to push
   useEffect(() => {
-    if (!open || tab !== 'receive' || !pairSession || pendingSendPickup) return;
+    if (!open || !isOnline || tab !== 'receive' || !pairSession || pendingSendPickup) return;
     if (pairStatus !== 'waiting' && pairStatus !== 'uploading') return;
 
     const currentPair = pairSession;
@@ -532,7 +819,10 @@ export function SyncDevicesModal({
         if (!isStillActive()) return;
         pairSessionRef.current = null;
         setPairStatus('done');
+        setConflictOverrides({});
+        setHandledDeletionIds({});
         setReceiveCompleted(imported);
+        recordReceivedHistory(imported);
         setShowReceivedFiles((imported.receivedFiles?.length ?? 0) <= 8);
         setReceiveProgress(null);
         await onImportSuccessRef.current(imported);
@@ -587,7 +877,7 @@ export function SyncDevicesModal({
       pollStopped = true;
       window.clearInterval(timer);
     };
-  }, [open, tab, pairSession, pairStatus, pendingSendPickup]);
+  }, [open, isOnline, tab, pairSession, pairStatus, pendingSendPickup]);
 
   // Verify scanned/pasted target pairing slot on Send tab
   useEffect(() => {
@@ -661,7 +951,10 @@ export function SyncDevicesModal({
       cleanupActivePairing();
       setPairStatus('done');
       setPendingSendPickup(null);
+      setConflictOverrides({});
+      setHandledDeletionIds({});
       setReceiveCompleted(res);
+      recordReceivedHistory(res);
       setShowReceivedFiles((res.receivedFiles?.length ?? 0) <= 8);
       setReceiveProgress(null);
       await onImportSuccess(res);
@@ -707,7 +1000,10 @@ export function SyncDevicesModal({
       cleanupActivePairing();
       setPairStatus('done');
       setManualReceiveInput('');
+      setConflictOverrides({});
+      setHandledDeletionIds({});
       setReceiveCompleted(res);
+      recordReceivedHistory(res);
       setShowReceivedFiles((res.receivedFiles?.length ?? 0) <= 8);
       setReceiveProgress(null);
       await onImportSuccess(res);
@@ -733,11 +1029,16 @@ export function SyncDevicesModal({
 
   const handleSendToPairedReceiver = async (overrideExcludeVideos?: boolean) => {
     if (!activeTargetPair || !activeTargetPair.key || !activeTargetPair.uploadToken) return;
+    if (!isOnline) {
+      setError('You are offline. Reconnect to Wi-Fi or cellular to send trips.');
+      return;
+    }
     if (!canSendNow) {
       setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
     const excludeVideos = overrideExcludeVideos ?? !includeVideos;
+    const sendDeletions = includeDeletions && deletedTombstones.length > 0;
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setBusy(true);
@@ -745,15 +1046,22 @@ export function SyncDevicesModal({
     setSendStatus({pct: 0, phase: 'preparing', bytesSent: 0, totalBytes: 0});
     setError(null);
     setOversizedRetryKind(null);
+    committedReceiptKeyRef.current = null;
+    setPendingReceipt(null);
     try {
+      const pairId = activeTargetPair.id;
+      const uploadToken = activeTargetPair.uploadToken;
       const res = await sendSessionsToPairing(
-        activeTargetPair.id,
-        activeTargetPair.uploadToken,
+        pairId,
+        uploadToken,
         activeTargetPair.key,
         targetSessionIds,
         {
           excludeVideos,
           includeSettings,
+          includeDeletions: sendDeletions,
+          forceFull: sendScope === 'all',
+          waitForReceipt: true,
           onProgress: setProgress,
           onStatus: setSendStatus,
           signal: controller.signal,
@@ -762,13 +1070,56 @@ export function SyncDevicesModal({
       setPairSentDone(res);
       setActiveTargetPair(null);
       setPairCheckStatus('idle');
+      const hasPendingCommit =
+        Object.keys(res.pendingSnapshots).length > 0 ||
+        Boolean(res.pendingSettingsHash) ||
+        res.pendingDeletedIds.length > 0;
+      if (hasPendingCommit) {
+        savePendingSyncReceipt({
+          kind: 'pair',
+          id: pairId,
+          uploadToken,
+          pendingSnapshots: res.pendingSnapshots,
+          pendingExportedIds: res.pendingExportedIds,
+          pendingSettingsHash: res.pendingSettingsHash,
+          pendingDeletedIds: res.pendingDeletedIds,
+          bytes: res.bytes,
+          totalFiles: res.totalFiles,
+        });
+        setPendingReceipt({
+          kind: 'pair',
+          id: pairId,
+          uploadToken,
+          pendingSnapshots: res.pendingSnapshots,
+          pendingExportedIds: res.pendingExportedIds,
+          pendingSettingsHash: res.pendingSettingsHash,
+          pendingDeletedIds: res.pendingDeletedIds,
+          bytes: res.bytes,
+          totalFiles: res.totalFiles,
+          confirmed: false,
+          acknowledgedAt: null,
+        });
+      }
+      const sentCount = res.deltaTripCount + res.fullTripCount;
+      const modeDetail =
+        res.deltaTripCount > 0 && res.fullTripCount === 0
+          ? ` (delta: ${res.deltaPartsSummary.join(', ')})`
+          : res.deltaTripCount > 0
+            ? ` (${res.fullTripCount} full, ${res.deltaTripCount} delta)`
+            : '';
+      const skipDetail =
+        res.skippedUnchangedCount > 0
+          ? ` · ${res.skippedUnchangedCount} unchanged skipped`
+          : '';
       onNotice(
-        `Encrypted & sent ${targetSessionIds.length} trip(s)${
-          includeSettings ? ' + settings' : ''
-        } · ${formatTransferSize(res.bytes)}.`
+        `Uploaded ${sentCount} trip(s)${modeDetail}${skipDetail} · ${formatTransferSize(res.bytes)}. Waiting for receiver to confirm…`
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (err instanceof NothingChangedError) {
+        setActiveTargetPair(null);
+        setPairCheckStatus('idle');
+        onNotice(err.message);
+      } else if (err instanceof DOMException && err.name === 'AbortError') {
         onNotice('Upload cancelled.');
       } else {
         if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
@@ -785,11 +1136,16 @@ export function SyncDevicesModal({
   };
 
   const handleCreateOneTimeSendQr = async (overrideExcludeVideos?: boolean) => {
+    if (!isOnline) {
+      setError('You are offline. Reconnect to Wi-Fi or cellular (or use Export ZIP via AirDrop).');
+      return;
+    }
     if (!canSendNow) {
       setError('Select at least one trip (or enable Include settings) to send.');
       return;
     }
     const excludeVideos = overrideExcludeVideos ?? !includeVideos;
+    const sendDeletions = includeDeletions && deletedTombstones.length > 0;
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setBusy(true);
@@ -798,10 +1154,15 @@ export function SyncDevicesModal({
     setError(null);
     setOversizedRetryKind(null);
     setConfirmClearVideos(false);
+    committedReceiptKeyRef.current = null;
+    setPendingReceipt(null);
     try {
       const res = await sendSessionsToTransferRelay(targetSessionIds, {
         excludeVideos,
         includeSettings,
+        includeDeletions: sendDeletions,
+        forceFull: sendScope === 'all',
+        waitForReceipt: true,
         onProgress: setProgress,
         onStatus: setSendStatus,
         signal: controller.signal,
@@ -822,10 +1183,47 @@ export function SyncDevicesModal({
         qrDataUrl,
         shareUrl,
         sessionIds: targetSessionIds,
+        deltaTripCount: res.deltaTripCount,
+        fullTripCount: res.fullTripCount,
+        skippedUnchangedCount: res.skippedUnchangedCount,
+        deltaPartsSummary: res.deltaPartsSummary,
       });
+      const hasPendingCommit =
+        Object.keys(res.pendingSnapshots).length > 0 ||
+        Boolean(res.pendingSettingsHash) ||
+        res.pendingDeletedIds.length > 0;
+      if (hasPendingCommit) {
+        savePendingSyncReceipt({
+          kind: 'relay',
+          id: res.code,
+          uploadToken: res.uploadToken,
+          pendingSnapshots: res.pendingSnapshots,
+          pendingExportedIds: res.pendingExportedIds,
+          pendingSettingsHash: res.pendingSettingsHash,
+          pendingDeletedIds: res.pendingDeletedIds,
+          bytes: res.bytes,
+          totalFiles: res.totalFiles,
+          expiresAt: res.expiresAt,
+        });
+        setPendingReceipt({
+          kind: 'relay',
+          id: res.code,
+          uploadToken: res.uploadToken,
+          pendingSnapshots: res.pendingSnapshots,
+          pendingExportedIds: res.pendingExportedIds,
+          pendingSettingsHash: res.pendingSettingsHash,
+          pendingDeletedIds: res.pendingDeletedIds,
+          bytes: res.bytes,
+          totalFiles: res.totalFiles,
+          confirmed: false,
+          acknowledgedAt: null,
+        });
+      }
       setCopiedSendLink(false);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (err instanceof NothingChangedError) {
+        onNotice(err.message);
+      } else if (err instanceof DOMException && err.name === 'AbortError') {
         onNotice('Upload cancelled.');
       } else {
         if (err instanceof ArchiveTooLargeError && err.includesVideos && !excludeVideos) {
@@ -846,11 +1244,67 @@ export function SyncDevicesModal({
     setRevokingSend(true);
     try {
       await cancelSendRelayTransfer(relayResult.code, relayResult.uploadToken);
+      removePendingSyncReceipt('relay', relayResult.code);
       setRelayResult(null);
+      setPendingReceipt(null);
       setConfirmClearVideos(false);
       onNotice('Transfer cancelled and deleted from the relay.');
     } finally {
       setRevokingSend(false);
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflict: SyncConflictRecord,
+    choice: 'local' | 'incoming'
+  ) => {
+    const chosen = choice === 'local' ? conflict.localSession : conflict.incomingSession;
+    await idbCache.saveTrackingSession(chosen);
+    const [points, mediaList, savedVideo] = await Promise.all([
+      idbCache.getGpsPointsForSession(chosen.id).catch(() => []),
+      idbCache.getMediaForSession(chosen.id).catch(() => []),
+      idbCache.getVideo(chosen.id).catch(() => null),
+    ]);
+    const [metaHash, pointsHash] = await Promise.all([
+      computeTripMetaHash(chosen),
+      computePointsHash(points),
+    ]);
+    saveTripSyncSnapshots({
+      [chosen.id]: {
+        metaHash,
+        pointsCount: points.length,
+        pointsHash,
+        mediaFingerprints: computeMediaFingerprints(mediaList),
+        recapFingerprint: computeRecapFingerprint(savedVideo),
+        syncedAt: Date.now(),
+      },
+    });
+    setConflictOverrides((prev) => ({...prev, [conflict.sessionId]: choice}));
+    if (receiveCompleted) {
+      await onImportSuccessRef.current(receiveCompleted);
+    }
+    onNoticeRef.current(
+      choice === 'local'
+        ? `Kept this device’s version of "${conflict.title}".`
+        : `Applied incoming version of "${conflict.title}".`
+    );
+  };
+
+  const handleRemoteDeletion = async (
+    tombstone: DeletedTripTombstone,
+    action: 'delete' | 'keep'
+  ) => {
+    if (action === 'delete') {
+      await idbCache.deleteTrackingSessionCascade(tombstone.id);
+      removeSyncedTripIds([tombstone.id]);
+      setHandledDeletionIds((prev) => ({...prev, [tombstone.id]: 'deleted'}));
+      if (receiveCompleted) {
+        await onImportSuccessRef.current(receiveCompleted);
+      }
+      onNoticeRef.current(`Deleted "${tombstone.title || tombstone.id}" from this device.`);
+    } else {
+      setHandledDeletionIds((prev) => ({...prev, [tombstone.id]: 'kept'}));
+      onNoticeRef.current(`Kept "${tombstone.title || tombstone.id}" on this device.`);
     }
   };
 
@@ -933,7 +1387,10 @@ export function SyncDevicesModal({
       if (!isOpenRef.current) return;
       pairSessionRef.current = null;
       setPairStatus('done');
+      setConflictOverrides({});
+      setHandledDeletionIds({});
       setReceiveCompleted(imported);
+      recordReceivedHistory(imported);
       setShowReceivedFiles((imported.receivedFiles?.length ?? 0) <= 8);
       setReceiveProgress(null);
       await onImportSuccessRef.current(imported);
@@ -984,6 +1441,11 @@ export function SyncDevicesModal({
             style={{width: `${Math.max(6, Math.min(100, activeSendProgress.pct))}%`}}
           />
         </div>
+        {activeSendProgress.note && (
+          <div className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+            {activeSendProgress.note}
+          </div>
+        )}
         <p className="text-[11px] text-slate-700">
           Keep this screen open until the encrypted transfer finishes.
         </p>
@@ -1034,6 +1496,11 @@ export function SyncDevicesModal({
             style={{width: `${Math.max(4, Math.min(100, status.pct))}%`}}
           />
         </div>
+        {status.note && (
+          <div className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+            {status.note}
+          </div>
+        )}
         {status.currentFile && (
           <div className="text-[11px] text-slate-600 truncate">
             <span className="font-semibold text-slate-700">
@@ -1145,6 +1612,22 @@ export function SyncDevicesModal({
           </button>
         </div>
 
+        {/* Offline Banner */}
+        {!isOnline && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+          >
+            <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <strong className="font-bold">You’re offline.</strong> Sync polling is paused and will
+              resume automatically when you reconnect. You can still use{' '}
+              <strong>Export ZIP / Share Backup</strong> offline via AirDrop.
+            </div>
+          </div>
+        )}
+
         {/* Native iOS Missing Server URL Notice */}
         {missingNativeApiUrl && (
           <div
@@ -1189,21 +1672,8 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {/* In-App QR Scanner Overlay */}
-        {scannerOpen && (
-          <SyncQrScanner
-            label={
-              tab === 'send'
-                ? 'Scan the QR code on the receiving device'
-                : 'Scan the QR code on the sending device'
-            }
-            onScan={handleScannedQrText}
-            onCancel={() => setScannerOpen(false)}
-          />
-        )}
-
         {/* === RECEIVE TAB === */}
-        {!scannerOpen && tab === 'receive' && receiveCompleted && (
+        {tab === 'receive' && receiveCompleted && (
           <div
             role="status"
             aria-live="polite"
@@ -1238,18 +1708,27 @@ export function SyncDevicesModal({
                   <div>
                     <strong>{receiveCompleted.importedSessions.length}</strong> trip(s)
                     {receiveCompleted.updatedCount > 0
-                      ? ` (${receiveCompleted.newCount} new, ${receiveCompleted.updatedCount} updated)`
+                      ? ` (${receiveCompleted.newCount} new, ${receiveCompleted.updatedCount} ${
+                          receiveCompleted.deltaUpdatedCount ? 'delta updated' : 'updated'
+                        })`
                       : ''}{' '}
                     · <strong>{receiveCompleted.totalPoints.toLocaleString()}</strong> GPS pts ·{' '}
                     <strong>{receiveCompleted.totalMedia}</strong> media file(s)
                   </div>
                 )}
+                {receiveCompleted.skippedCount && receiveCompleted.skippedCount > 0 ? (
+                  <div className="text-emerald-800 font-medium">
+                    <strong>{receiveCompleted.skippedCount}</strong> unchanged trip(s) skipped
+                    (no duplicate rewrite)
+                  </div>
+                ) : null}
                 {receiveCompleted.restoredSettings.length > 0 && (
                   <div>
                     Restored settings: <strong>{receiveCompleted.restoredSettings.join(', ')}</strong>
                   </div>
                 )}
                 {receiveCompleted.importedSessions.length === 0 &&
+                  !receiveCompleted.skippedCount &&
                   receiveCompleted.restoredSettings.length === 0 && (
                     <div>No new items were found in this transfer.</div>
                   )}
@@ -1295,6 +1774,156 @@ export function SyncDevicesModal({
                 )}
               </div>
             )}
+            {receiveCompleted.missingBaseTripIds && receiveCompleted.missingBaseTripIds.length > 0 && (
+              <div className="w-full max-w-sm rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-left text-xs text-amber-950 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong>{receiveCompleted.missingBaseTripIds.length} delta update(s) needed a full copy:</strong>{' '}
+                  Switch the sending device to <strong>All</strong> and send once to restore the complete trip(s).
+                </div>
+              </div>
+            )}
+            {receiveCompleted.conflicts && receiveCompleted.conflicts.length > 0 && (
+              <div className="w-full max-w-sm text-left space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                  Edited on both devices ({receiveCompleted.conflicts.length})
+                </div>
+                {receiveCompleted.conflicts.map((conflict) => {
+                  const activeChoice = conflictOverrides[conflict.sessionId] ?? conflict.kept;
+                  const diffs = computeTripConflictDiffs(
+                    conflict.localSession,
+                    conflict.incomingSession
+                  );
+                  return (
+                    <div
+                      key={conflict.sessionId}
+                      className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 space-y-2 text-xs text-slate-800"
+                    >
+                      <div className="font-semibold text-slate-900 truncate">{conflict.title}</div>
+                      <div className="text-[11px] text-amber-950">
+                        Kept{' '}
+                        <strong>
+                          {activeChoice === 'local' ? 'this device’s version' : 'incoming version'}
+                        </strong>
+                        . Compare changes below before switching:
+                      </div>
+                      {diffs.length > 0 && (
+                        <div className="rounded-lg border border-amber-200 bg-white overflow-hidden">
+                          <div className="grid grid-cols-[72px_1fr_1fr] gap-1.5 px-2 py-1 bg-amber-100/70 text-[10px] font-bold uppercase tracking-wide text-amber-950">
+                            <span>Field</span>
+                            <span>This Device</span>
+                            <span>Incoming</span>
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {diffs.map((d) => (
+                              <div
+                                key={d.label}
+                                className="grid grid-cols-[72px_1fr_1fr] gap-1.5 px-2 py-1.5 text-[11px] items-start"
+                              >
+                                <span className="font-semibold text-slate-500">{d.label}</span>
+                                <span
+                                  className={`break-words ${
+                                    activeChoice === 'local'
+                                      ? 'font-semibold text-emerald-800'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  {d.localValue}
+                                </span>
+                                <span
+                                  className={`break-words ${
+                                    activeChoice === 'incoming'
+                                      ? 'font-semibold text-emerald-800'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  {d.incomingValue}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleResolveConflict(conflict, 'local')}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                            activeChoice === 'local'
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          Keep This Device
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleResolveConflict(conflict, 'incoming')}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                            activeChoice === 'incoming'
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          Use Incoming
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {receiveCompleted.pendingDeletions && receiveCompleted.pendingDeletions.length > 0 && (
+              <div className="w-full max-w-sm text-left space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-slate-700 flex items-center gap-1.5">
+                  <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                  Deleted on other device ({receiveCompleted.pendingDeletions.length})
+                </div>
+                {receiveCompleted.pendingDeletions.map((tomb) => {
+                  const status = handledDeletionIds[tomb.id];
+                  return (
+                    <div
+                      key={tomb.id}
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 space-y-2 text-xs text-slate-800"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 truncate">
+                          {tomb.title || tomb.id}
+                        </span>
+                        <span className="text-[10px] text-slate-500 shrink-0">
+                          {new Date(tomb.deletedAt).toLocaleDateString()}
+                        </span>
+                      </div>
+                      {status ? (
+                        <div className="text-[11px] font-medium text-slate-600">
+                          {status === 'deleted'
+                            ? 'Deleted from this device.'
+                            : 'Kept on this device.'}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoteDeletion(tomb, 'delete')}
+                            className="min-h-[30px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold"
+                          >
+                            Delete Here
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoteDeletion(tomb, 'keep')}
+                            className="min-h-[30px] px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold"
+                          >
+                            Keep
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <p className="text-[11px] text-slate-600 max-w-sm">
               The temporary encrypted copy has been deleted from the relay server.
             </p>
@@ -1335,7 +1964,7 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {!scannerOpen && tab === 'receive' && !receiveCompleted && pendingSendPickup && (
+        {tab === 'receive' && !receiveCompleted && pendingSendPickup && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
@@ -1383,7 +2012,7 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {!scannerOpen && tab === 'receive' && !receiveCompleted && !pendingSendPickup && (
+        {tab === 'receive' && !receiveCompleted && !pendingSendPickup && (
           <div className="space-y-4">
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-col items-center text-center gap-3">
               {pairStatus === 'creating' && (
@@ -1511,14 +2140,21 @@ export function SyncDevicesModal({
                   type="button"
                   onClick={() => {
                     setError(null);
-                    setScannerOpen(true);
+                    setScannerOpen((prev) => !prev);
                   }}
                   className="min-h-[32px] px-2.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-amber-100"
                 >
                   <Camera className="w-3.5 h-3.5" />
-                  Scan QR
+                  {scannerOpen ? 'Hide Camera' : 'Scan QR'}
                 </button>
               </div>
+              {scannerOpen && tab === 'receive' && (
+                <SyncQrScanner
+                  label="Scan sender QR code"
+                  onScan={handleScannedQrText}
+                  onCancel={() => setScannerOpen(false)}
+                />
+              )}
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -1548,37 +2184,104 @@ export function SyncDevicesModal({
         )}
 
         {/* === SEND TAB === */}
-        {!scannerOpen && tab === 'send' && (
+        {tab === 'send' && (
           <div className="space-y-4">
             {/* Scope & content options */}
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 space-y-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-slate-800">
-                  {sendScope === 'unsynced' && unsyncedSessions.length > 0
-                    ? `${unsyncedSessions.length} unsynced trip(s)`
-                    : checkedIds.size > 0
+                <span className="font-semibold text-slate-900">
+                  {sendScope === 'unsynced'
+                    ? unsyncedSessions.length > 0
+                      ? `${unsyncedSessions.length} new/edited trip(s) to send`
+                      : sessions.length > 0
+                        ? `All ${sessions.length} trip(s) already synced`
+                        : 'No saved trips yet'
+                    : sendScope === 'selected'
                       ? `${checkedIds.size} selected trip(s)`
-                      : `${sessions.length} saved trip(s)`}
+                      : `Force resending all ${sessions.length} trip(s)`}
                 </span>
-                {unsyncedSessions.length > 0 && unsyncedSessions.length < sessions.length && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSendScope((prev) => (prev === 'unsynced' ? 'default' : 'unsynced'))
-                    }
-                    className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
-                      sendScope === 'unsynced'
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
-                    }`}
-                  >
-                    {sendScope === 'unsynced'
-                      ? 'Showing Unsynced Only'
-                      : `Select Unsynced (${unsyncedSessions.length})`}
-                  </button>
+                {sessions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {checkedIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSendScope('selected')}
+                        className={`min-h-[26px] px-2 rounded-lg text-[11px] font-bold border transition-colors ${
+                          sendScope === 'selected'
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        Selected ({checkedIds.size})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSendScope('unsynced')}
+                      className={`min-h-[26px] px-2 rounded-lg text-[11px] font-bold border transition-colors ${
+                        sendScope === 'unsynced'
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                      }`}
+                    >
+                      Unsynced ({unsyncedSessions.length})
+                    </button>
+                    {alreadySyncedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSendScope('all')}
+                        className={`min-h-[26px] px-2 rounded-lg text-[11px] font-bold border transition-colors ${
+                          sendScope === 'all'
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-50'
+                        }`}
+                      >
+                        All ({sessions.length})
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-slate-700">
+
+              {sendScope === 'unsynced' && alreadySyncedCount > 0 && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-[11px] text-emerald-900 flex items-start gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>
+                    {unsyncedSessions.length === 0
+                      ? `No new or edited trips to re-send. ${alreadySyncedCount} already-synced trip(s) will be skipped automatically.`
+                      : `Skipping ${alreadySyncedCount} already-synced trip(s) so you don’t re-send duplicates.`}
+                  </span>
+                </div>
+              )}
+
+              {sendScope === 'selected' && selectedAlreadySyncedCount > 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                  {selectedAlreadySyncedCount} of {checkedIds.size} selected trip(s) were already
+                  synced. Tap <strong>Unsynced ({unsyncedSessions.length})</strong> to skip them.
+                </div>
+              )}
+
+              {sendScope === 'all' && alreadySyncedCount > 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                  Force-resend mode: includes {alreadySyncedCount} already-synced trip(s). Unchanged
+                  trips are still skipped automatically on the receiving device.
+                </div>
+              )}
+
+              {targetSessionsPreview.length > 0 && (
+                <div className="text-[11px] text-slate-600">
+                  <span className="font-semibold text-slate-700">Sending: </span>
+                  {targetSessionsPreview
+                    .slice(0, 3)
+                    .map((s) => s.title || s.id)
+                    .join(', ')}
+                  {targetSessionsPreview.length > 3
+                    ? ` + ${targetSessionsPreview.length - 3} more`
+                    : ''}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-slate-700 pt-0.5">
                 <label className="inline-flex items-center gap-2 font-medium cursor-pointer">
                   <input
                     type="checkbox"
@@ -1595,20 +2298,155 @@ export function SyncDevicesModal({
                   />
                   Include settings, gear &amp; goals
                 </label>
+                {deletedTombstones.length > 0 && (
+                  <label className="inline-flex items-center gap-2 font-medium cursor-pointer text-rose-800">
+                    <input
+                      type="checkbox"
+                      checked={includeDeletions}
+                      onChange={(e) => setIncludeDeletions(e.target.checked)}
+                    />
+                    Include {deletedTombstones.length} deleted trip(s) (asks before deleting)
+                  </label>
+                )}
               </div>
+
+              {!relayResult && !pairSentDone && (changesPreview || previewLoading) && (
+                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-bold text-slate-800">What changed</span>
+                    <span className="font-mono text-slate-600 tabular-nums">
+                      {previewLoading
+                        ? 'Calculating…'
+                        : changesPreview
+                          ? `Est. ${formatBytes(changesPreview.totalEstimatedBytes)}`
+                          : ''}
+                    </span>
+                  </div>
+                  {changesPreview && (
+                    <div className="space-y-1 text-[11px] text-slate-700">
+                      {changesPreview.items.slice(0, 5).map((item) => (
+                        <div key={item.sessionId} className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 truncate">
+                            <span
+                              className={`font-semibold ${
+                                item.mode === 'skip'
+                                  ? 'text-slate-400'
+                                  : item.mode === 'delta'
+                                    ? 'text-sky-700'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {item.mode === 'skip'
+                                ? 'Unchanged'
+                                : item.mode === 'delta'
+                                  ? 'Delta'
+                                  : 'New'}
+                            </span>{' '}
+                            <span className="text-slate-900">{item.title}</span>
+                            {item.mode !== 'skip' && item.labels.length > 0 && (
+                              <span className="text-slate-500"> · {item.labels.join(', ')}</span>
+                            )}
+                          </span>
+                          <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                            {item.mode === 'skip' ? '0 B' : formatBytes(item.estimatedBytes)}
+                          </span>
+                        </div>
+                      ))}
+                      {changesPreview.items.length > 5 && (
+                        <div className="text-[10px] text-slate-500">
+                          + {changesPreview.items.length - 5} more trip(s)
+                        </div>
+                      )}
+                      {includeSettings && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5 border-t border-slate-100">
+                          <span className={changesPreview.settingsChanged ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                            {changesPreview.settingsChanged
+                              ? 'Settings & goals changed (will send)'
+                              : 'Settings unchanged (will skip)'}
+                          </span>
+                        </div>
+                      )}
+                      {includeDeletions && changesPreview.deletedTripCount > 0 && (
+                        <div className="text-rose-700 font-medium">
+                          {changesPreview.deletedTripCount} deletion(s) included (receiver will confirm)
+                        </div>
+                      )}
+                      {includeVideos && changesPreview.totalEstimatedBytes >= MOBILE_MEMORY_WARNING_BYTES && (
+                        <div className="mt-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-950">
+                          <span className="inline-flex items-start gap-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                            <span>
+                              Large transfer ({formatBytes(changesPreview.totalEstimatedBytes)}). On
+                              mobile browsers, video syncs may reload the tab.
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onToggleIncludeVideos(false)}
+                            className="min-h-[26px] px-2 rounded-md border border-amber-400 bg-white text-[10px] font-bold text-amber-900 hover:bg-amber-100 shrink-0"
+                          >
+                            Send without videos
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {pairSentDone && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex items-start gap-2.5 text-xs text-emerald-950">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-bold">Encrypted transfer sent!</div>
-                  <p className="text-emerald-900 mt-0.5">
-                    Sent <strong>{formatTransferSize(pairSentDone.bytes)}</strong> (
-                    {pairSentDone.totalFiles} file(s)). Your other device will import it
-                    automatically and delete the temporary copy from the server.
-                  </p>
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-2.5 text-xs text-emerald-950">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Encrypted transfer uploaded!</div>
+                    <p className="text-emerald-900 mt-0.5">
+                      Sent <strong>{formatTransferSize(pairSentDone.bytes)}</strong> (
+                      {pairSentDone.totalFiles} file(s)
+                      {pairSentDone.deltaTripCount > 0
+                        ? ` · smart delta: ${pairSentDone.deltaPartsSummary.join(', ')}`
+                        : ''}
+                      {pairSentDone.skippedUnchangedCount > 0
+                        ? ` · ${pairSentDone.skippedUnchangedCount} unchanged skipped`
+                        : ''}
+                      ). Your other device will merge it automatically and delete the temporary copy
+                      from the server.
+                    </p>
+                  </div>
                 </div>
+                {pendingReceipt && pendingReceipt.kind === 'pair' && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] ${
+                      pendingReceipt.confirmed
+                        ? 'border-emerald-300 bg-white text-emerald-900 font-semibold'
+                        : 'border-amber-300 bg-amber-50 text-amber-950'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {pendingReceipt.confirmed ? (
+                        <>
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          Confirmed received &amp; verified — marked synced!
+                        </>
+                      ) : (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
+                          Waiting for receiver to confirm download…
+                        </>
+                      )}
+                    </span>
+                    {!pendingReceipt.confirmed && (
+                      <button
+                        type="button"
+                        onClick={() => commitPendingReceipt(pendingReceipt, Date.now(), true)}
+                        className="min-h-[26px] px-2 rounded-md border border-amber-400 bg-white text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+                      >
+                        Mark Synced Manually
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1646,7 +2484,11 @@ export function SyncDevicesModal({
                       ? `Encrypting & Sending ${progress}%…`
                       : targetSessionIds.length > 0
                         ? `Encrypt & Send ${targetSessionIds.length} Trip(s)`
-                        : 'Encrypt & Send Settings'}
+                        : includeSettings
+                          ? 'Encrypt & Send Settings Only'
+                          : includeDeletions && deletedTombstones.length > 0
+                            ? `Sync ${deletedTombstones.length} Deletion(s)`
+                            : 'All Trips Already Synced'}
                   </button>
                   <button
                     type="button"
@@ -1666,7 +2508,7 @@ export function SyncDevicesModal({
               </div>
             )}
 
-            {/* Case 2: Standard Send -> Scan Receiver QR, Create QR, or Paste Pairing Link */}
+            {/* Case 2: Standard Send -> Inline Receiver QR Scanner, Create QR, or Paste Pairing Link */}
             {!activeTargetPair && !relayResult && (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1675,12 +2517,12 @@ export function SyncDevicesModal({
                     disabled={busy}
                     onClick={() => {
                       setError(null);
-                      setScannerOpen(true);
+                      setScannerOpen((prev) => !prev);
                     }}
                     className="min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-45"
                   >
                     <Camera className="w-4 h-4" />
-                    Scan Receiver QR
+                    {scannerOpen ? 'Hide Camera' : 'Scan Receiver QR'}
                   </button>
                   <button
                     type="button"
@@ -1697,9 +2539,21 @@ export function SyncDevicesModal({
                       ? `Uploading ${progress}%…`
                       : targetSessionIds.length > 0
                         ? `Create Sync QR (${targetSessionIds.length})`
-                        : 'Create Settings QR'}
+                        : includeSettings
+                          ? 'Create Settings QR'
+                          : includeDeletions && deletedTombstones.length > 0
+                            ? `Create Deletion QR (${deletedTombstones.length})`
+                            : 'All Trips Already Synced'}
                   </button>
                 </div>
+
+                {scannerOpen && tab === 'send' && (
+                  <SyncQrScanner
+                    label="Scan receiver QR code"
+                    onScan={handleScannedQrText}
+                    onCancel={() => setScannerOpen(false)}
+                  />
+                )}
 
                 {busy && (
                   <div className="space-y-2">
@@ -1791,8 +2645,47 @@ export function SyncDevicesModal({
                       <p className="text-xs text-slate-600 max-w-sm">
                         Scan this QR on the receiving device (or copy the full encrypted link). It
                         self-destructs right after one download (
-                        <strong>{formatTransferSize(relayResult.bytes)}</strong>).
+                        <strong>{formatTransferSize(relayResult.bytes)}</strong>
+                        {relayResult.deltaTripCount > 0
+                          ? ` · delta: ${relayResult.deltaPartsSummary.join(', ')}`
+                          : ''}
+                        {relayResult.skippedUnchangedCount > 0
+                          ? ` · ${relayResult.skippedUnchangedCount} unchanged skipped`
+                          : ''}
+                        ).
                       </p>
+                      {pendingReceipt && pendingReceipt.kind === 'relay' && (
+                        <div
+                          className={`mt-2 w-full max-w-sm rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-left ${
+                            pendingReceipt.confirmed
+                              ? 'border-emerald-300 bg-white text-emerald-900 font-semibold'
+                              : 'border-amber-300 bg-amber-50 text-amber-950'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            {pendingReceipt.confirmed ? (
+                              <>
+                                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                Confirmed received &amp; verified — marked synced!
+                              </>
+                            ) : (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 shrink-0" />
+                                Waiting for receiver to confirm download…
+                              </>
+                            )}
+                          </span>
+                          {!pendingReceipt.confirmed && (
+                            <button
+                              type="button"
+                              onClick={() => commitPendingReceipt(pendingReceipt, Date.now(), true)}
+                              className="min-h-[26px] px-2 rounded-md border border-amber-400 bg-white text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+                            >
+                              Mark Synced Manually
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </>
                 )}
@@ -1874,6 +2767,166 @@ export function SyncDevicesModal({
             )}
           </div>
         )}
+
+        {/* Resumed pending confirmation banner (persisted across screen closes / app switches) */}
+        {pendingReceipt && !pairSentDone && !relayResult && (
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              pendingReceipt.confirmed
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-semibold'
+                : 'border-amber-300 bg-amber-50 text-amber-950'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              {pendingReceipt.confirmed ? (
+                <>
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  Previous transfer confirmed received — marked synced!
+                </>
+              ) : (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-700 shrink-0" />
+                  Waiting for receiver to confirm your last transfer ({pendingReceipt.pendingExportedIds.length} trip(s))…
+                </>
+              )}
+            </span>
+            {!pendingReceipt.confirmed && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => commitPendingReceipt(pendingReceipt, Date.now(), true)}
+                  className="min-h-[28px] px-2.5 rounded-lg border border-amber-400 bg-white text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                >
+                  Mark Synced
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    removePendingSyncReceipt(pendingReceipt.kind, pendingReceipt.id);
+                    setPendingReceipt(null);
+                  }}
+                  className="min-h-[28px] px-2 rounded-lg text-[11px] text-amber-900/80 hover:bg-amber-100"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Recent sync activity & storage health */}
+        {(() => {
+          void historyVersion;
+          void syncedVersion;
+          const history = open ? loadSyncHistory() : [];
+          const storage = open ? getSyncStorageHealth() : null;
+          if (!storage || (history.length === 0 && !storage.tight && storage.snapshotCount === 0)) {
+            return null;
+          }
+          return (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSyncHistory((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-slate-900 text-left"
+                >
+                  <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span>
+                    Recent sync activity ({history.length}) · {formatBytes(storage.syncBytes)} metadata
+                  </span>
+                  {showSyncHistory ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                </button>
+                {storage.tight && (
+                  <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded">
+                    Storage tight
+                  </span>
+                )}
+              </div>
+              {storage.warning && (
+                <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  {storage.warning}
+                </div>
+              )}
+              {showSyncHistory && (
+                <div className="space-y-2 pt-1 border-t border-slate-200">
+                  {history.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">No recent sync events yet.</div>
+                  ) : (
+                    <div className="divide-y divide-slate-200/80 max-h-40 overflow-y-auto bg-white rounded-lg border border-slate-200">
+                      {history.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span className="min-w-0 truncate text-slate-800">
+                            <span
+                              className={`font-semibold ${
+                                entry.direction === 'sent' ? 'text-sky-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {entry.direction === 'sent' ? 'Sent' : 'Received'}
+                            </span>{' '}
+                            {entry.tripCount} trip(s)
+                            {entry.deltaCount ? ` (${entry.deltaCount} delta)` : ''}
+                            {entry.settingsIncluded ? ' + settings' : ''}
+                            {entry.status === 'manual' ? ' · manual' : ''}
+                          </span>
+                          <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                            {entry.bytes > 0 ? `${formatBytes(entry.bytes)} · ` : ''}
+                            {new Date(entry.timestamp).toLocaleTimeString([], {
+                              hour: 'numeric',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-500">
+                      {storage.snapshotCount} snapshot(s) · {storage.tombstoneCount} tombstone(s)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const removed = pruneStaleSyncSnapshots(new Set(sessions.map((s) => s.id)));
+                          setSyncedVersion((v) => v + 1);
+                          setHistoryVersion((v) => v + 1);
+                          onNotice(
+                            removed > 0
+                              ? `Cleaned up ${removed} stale sync record(s).`
+                              : 'No stale sync records found.'
+                          );
+                        }}
+                        className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100"
+                      >
+                        Clean up stale
+                      </button>
+                      {history.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearSyncHistory();
+                            setHistoryVersion((v) => v + 1);
+                          }}
+                          className="px-2 py-1 rounded text-slate-500 hover:bg-slate-200/70"
+                        >
+                          Clear log
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
     </section>
   );

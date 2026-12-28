@@ -425,12 +425,24 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
 
   const handleClearTripVideos = async (tripId: string) => {
     const media = await idbCache.getMediaForSession(tripId);
+    let removedAny = false;
     for (const m of media) {
       if (m.mediaType === 'video') {
         await idbCache.deleteMediaRecord(m.id);
+        removedAny = true;
       }
     }
-    await idbCache.deleteVideo(tripId).catch(() => {});
+    const existingVideo = await idbCache.getVideo(tripId).catch(() => null);
+    if (existingVideo) {
+      await idbCache.deleteVideo(tripId).catch(() => {});
+      removedAny = true;
+    }
+    if (removedAny) {
+      const s = await idbCache.getTrackingSession(tripId).catch(() => null);
+      if (s) {
+        await idbCache.saveTrackingSession({...s, lastUpdated: Date.now()}).catch(() => {});
+      }
+    }
     setConfirmClearTripId(null);
     await refreshSystemState();
     setNotice('Cleared video clips and saved recap video for that trip.');

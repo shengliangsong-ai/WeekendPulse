@@ -8,8 +8,20 @@ import {
   parseSyncLinkInput,
   sha256Hex,
 } from '../src/services/syncCrypto';
-import {isTripSynced} from '../src/services/syncSettingsBundle';
-import type {TrackingSession} from '../src/types/tracking';
+import {
+  computeMediaFingerprints,
+  computePointsHash,
+  computeRecapFingerprint,
+  computeSettingsHash,
+  computeTripConflictDiffs,
+  computeTripDeltaPlan,
+  computeTripMetaHash,
+  isTripSynced,
+  type SettingsSyncPayload,
+  type TripSyncSnapshot,
+} from '../src/services/syncSettingsBundle';
+import {generateTripUuid, isUuidV4} from '../src/services/tripId';
+import type {GpsPointRecord, TrackingSession} from '../src/types/tracking';
 
 async function run() {
   // 1. Key/token generation & SHA-256 hex format
@@ -85,6 +97,176 @@ async function run() {
   assert.equal(isTripSynced(baseTrip, {'trip-1': 100_000}), true, 'Matching timestamp is synced');
   assert.equal(isTripSynced(baseTrip, {'trip-1': 99_000}), true, 'Within 2s tolerance is synced');
   assert.equal(isTripSynced(baseTrip, {'trip-1': 97_000}), false, 'Edited after sync is unsynced');
+
+  // 6. RFC 4122 v4 UUID generation for new trips
+  const uuid1 = generateTripUuid();
+  const uuid2 = generateTripUuid();
+  assert.equal(isUuidV4(uuid1), true, 'Generated trip ID must be a valid UUID v4');
+  assert.equal(isUuidV4(uuid2), true, 'Generated trip ID must be a valid UUID v4');
+  assert.notEqual(uuid1, uuid2, 'Generated trip UUIDs must be unique');
+
+  // 7. Content-aware smart delta sync planning
+  const tripA = {
+    id: uuid1,
+    title: 'Morning Ride',
+    status: 'COMPLETED',
+    startTime: 1000,
+    pausedTotalMs: 0,
+    lastUpdated: 2000,
+    totalDurationSec: 600,
+    totalDistanceM: 3200,
+    averageSpeedMps: 5.3,
+    maximumSpeedMps: 9.1,
+    elevationGainM: 120,
+    elevationLossM: 118,
+    currentElevationM: 50,
+    elevationSource: 'gps-altitude',
+    startCoordinates: {latitude: 37.8, longitude: -122.4},
+    endCoordinates: {latitude: 37.81, longitude: -122.41},
+    schemaVersion: 3,
+  } as TrackingSession;
+  const ptsA: GpsPointRecord[] = [
+    {
+      id: 'pt-1',
+      trackingId: uuid1,
+      timestamp: 1000,
+      latitude: 37.8,
+      longitude: -122.4,
+      altitude: 40,
+      accuracy: 5,
+      altitudeAccuracy: null,
+      speed: 4,
+      heading: 0,
+      elevationSource: 'gps-altitude',
+    },
+  ];
+  const metaHashA = await computeTripMetaHash(tripA);
+  const metaHashResaved = await computeTripMetaHash({...tripA, lastUpdated: 999999});
+  assert.equal(metaHashA, metaHashResaved, 'Timestamp-only bump must produce identical metaHash');
+
+  const metaHashRenamed = await computeTripMetaHash({...tripA, title: 'Sunday Ride'});
+  assert.notEqual(metaHashA, metaHashRenamed, 'Title edit must change metaHash');
+
+  const pointsHashA = await computePointsHash(ptsA);
+  const pointsHashEdited = await computePointsHash([{...ptsA[0], latitude: 37.805}]);
+  assert.notEqual(pointsHashA, pointsHashEdited, 'GPS coordinate change must change pointsHash');
+
+  const mediaA = computeMediaFingerprints([
+    {id: 'm1', timestamp: 1100, mediaType: 'photo', mimeType: 'image/jpeg', size: 12345},
+  ]);
+  const recapA = computeRecapFingerprint({size: 50000, mimeType: 'video/mp4', createdAt: 't1', durationSec: 12});
+
+  const baseState = {
+    metaHash: metaHashA,
+    pointsCount: ptsA.length,
+    pointsHash: pointsHashA,
+    mediaFingerprints: mediaA,
+    recapFingerprint: recapA,
+  };
+  const prevSnap: TripSyncSnapshot = {...baseState, syncedAt: 5000};
+
+  // Never synced -> full
+  assert.equal(computeTripDeltaPlan(baseState, null).mode, 'full');
+  // Force full -> full
+  assert.equal(computeTripDeltaPlan(baseState, prevSnap, {forceFull: true}).mode, 'full');
+  // Zero changes (even with bumped lastUpdated) -> skip!
+  assert.equal(
+    computeTripDeltaPlan({...baseState, metaHash: metaHashResaved}, prevSnap).mode,
+    'skip'
+  );
+  // Metadata-only edit -> delta with ONLY includeMeta
+  const metaOnlyPlan = computeTripDeltaPlan({...baseState, metaHash: metaHashRenamed}, prevSnap);
+  assert.deepEqual(metaOnlyPlan, {
+    mode: 'delta',
+    includeMeta: true,
+    includePoints: false,
+    changedMediaIds: [],
+    removedMediaIds: [],
+    includeRecap: false,
+    removedRecap: false,
+  });
+  // Added 1 new photo -> delta with ONLY that new media ID
+  const mediaPlusOne = computeMediaFingerprints([
+    {id: 'm1', timestamp: 1100, mediaType: 'photo', mimeType: 'image/jpeg', size: 12345},
+    {id: 'm2', timestamp: 1200, mediaType: 'photo', mimeType: 'image/jpeg', size: 9999},
+  ]);
+  const addMediaPlan = computeTripDeltaPlan({...baseState, mediaFingerprints: mediaPlusOne}, prevSnap);
+  assert.deepEqual(addMediaPlan, {
+    mode: 'delta',
+    includeMeta: false,
+    includePoints: false,
+    changedMediaIds: ['m2'],
+    removedMediaIds: [],
+    includeRecap: false,
+    removedRecap: false,
+  });
+  // Deleted photo -> delta with removedMediaIds
+  const deleteMediaPlan = computeTripDeltaPlan({...baseState, mediaFingerprints: {}}, prevSnap);
+  assert.deepEqual(deleteMediaPlan.removedMediaIds, ['m1']);
+  // Recap updated -> delta with ONLY includeRecap
+  const recapPlan = computeTripDeltaPlan(
+    {...baseState, recapFingerprint: '77777:video/mp4:t2:15'},
+    prevSnap
+  );
+  assert.deepEqual(recapPlan, {
+    mode: 'delta',
+    includeMeta: false,
+    includePoints: false,
+    changedMediaIds: [],
+    removedMediaIds: [],
+    includeRecap: true,
+    removedRecap: false,
+  });
+
+  // 8. Settings delta hash ignores exportedAt and detects content changes
+  const baseSettings: SettingsSyncPayload = {
+    version: 2,
+    exportedAt: '2026-12-27T10:00:00.000Z',
+    preferences: null,
+    goals: {weeklyDistanceKm: 40},
+    gear: [],
+    privacyZones: [],
+    segments: [],
+    crew: [],
+    uiPrefs: {
+      autoDimSec: '30',
+      dimGpsAlert: '1',
+      cameraGrid: '1',
+      autoStartCountdown: '3',
+    },
+  };
+  const settingsHash1 = await computeSettingsHash(baseSettings);
+  const settingsHashLater = await computeSettingsHash({
+    ...baseSettings,
+    exportedAt: '2026-12-28T15:30:00.000Z',
+  });
+  assert.equal(
+    settingsHash1,
+    settingsHashLater,
+    'computeSettingsHash must ignore exportedAt timestamp'
+  );
+  const settingsHashChanged = await computeSettingsHash({
+    ...baseSettings,
+    goals: {weeklyDistanceKm: 50},
+  });
+  assert.notEqual(
+    settingsHash1,
+    settingsHashChanged,
+    'computeSettingsHash must change when goals/preferences change'
+  );
+
+  // 9. Conflict field diff reports only fields that differ between devices
+  const conflictDiffs = computeTripConflictDiffs(
+    {...tripA, title: 'Morning Ride', notes: 'Foggy start', lastUpdated: 2000},
+    {...tripA, title: 'Coastal Ride', notes: 'Sunny finish', lastUpdated: 4000}
+  );
+  assert.deepEqual(
+    conflictDiffs.map((d) => d.label),
+    ['Title', 'Notes', 'Last edited'],
+    'computeTripConflictDiffs must return only differing fields'
+  );
+  assert.equal(conflictDiffs[0].localValue, 'Morning Ride');
+  assert.equal(conflictDiffs[0].incomingValue, 'Coastal Ride');
 
   console.log('All sync & crypto checks passed.');
 }

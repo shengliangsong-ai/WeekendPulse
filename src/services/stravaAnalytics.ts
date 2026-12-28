@@ -9,6 +9,7 @@ import type {
   TrainingGoals,
 } from '../types/tracking';
 import {haversineMeters} from './gpsFilter';
+import {generateTripUuid} from './tripId';
 
 const GEAR_KEY = 'weekend_pulse_gear_v1';
 const GOALS_KEY = 'weekend_pulse_goals_v1';
@@ -1221,7 +1222,7 @@ export function createLocalSegmentFromPoints(params: {
   if (distM < 100) return null;
 
   return {
-    id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: generateTripUuid(),
     name: name.trim().slice(0, 60) || 'Personal Segment',
     createdAt: Date.now(),
     sourceSessionId: session.id,
@@ -2684,7 +2685,7 @@ export function buildCourseFromWaypoints(
   });
 
   return {
-    id: `sketched-${Date.now()}`,
+    id: generateTripUuid(),
     sourceSessionId: 'sketched',
     name: name.trim().slice(0, 60) || 'Planned Route',
     reversed: false,

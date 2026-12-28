@@ -10,6 +10,7 @@ import {
 } from './gpsFilter';
 import {idbCache} from './indexedDb';
 import {startNativeBackgroundGeolocation} from './nativeBridge';
+import {generateTripUuid} from './tripId';
 import {
   connectBleCadenceSensor,
   connectBleHeartRateMonitor,
@@ -408,7 +409,7 @@ class TrackingSessionController {
 
     const now = Date.now();
     const cleanTitle = optionalTitle?.trim() || generateDefaultTripTitle(now);
-    const id = `trip-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = generateTripUuid();
 
     const session: TrackingSession = {
       id,
@@ -466,7 +467,7 @@ class TrackingSessionController {
     this.stopGpsWatcher();
 
     const now = Date.now();
-    const id = `trip-${now}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = generateTripUuid();
     const routePts =
       options?.coursePoints && options.coursePoints.length >= 2
         ? options.coursePoints
@@ -1045,7 +1046,7 @@ class TrackingSessionController {
     });
 
     const nextPoint: GpsPointRecord = {
-      id: `pt-${this.session.id}-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      id: generateTripUuid(),
       trackingId: this.session.id,
       timestamp: pos.timestamp || now,
       latitude: Number(latitude.toFixed(6)),

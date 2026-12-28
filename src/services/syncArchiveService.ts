@@ -14,8 +14,23 @@ import {
 import {
   applySettingsSyncPayload,
   buildSettingsSyncPayload,
-  markTripIdsSynced,
+  clearDeletedTripTombstones,
+  computeMediaFingerprints,
+  computePointsHash,
+  computeRecapFingerprint,
+  computeSettingsHash,
+  computeTripDeltaPlan,
+  computeTripMetaHash,
+  describeTripDeltaPlan,
+  loadDeletedTripTombstones,
+  loadLastSyncedSettingsHash,
+  loadSyncedTripSnapshots,
+  saveLastSyncedSettingsHash,
+  saveTripSyncSnapshots,
+  type DeletedTripTombstone,
+  type TripSyncSnapshot,
 } from './syncSettingsBundle';
+import {generateTripUuid} from './tripId';
 import type {
   ActivityType,
   GpsPointRecord,
@@ -24,15 +39,65 @@ import type {
   TrackingSession,
 } from '../types/tracking';
 
+export interface PortableSessionDeltaMeta {
+  mode: 'full' | 'delta';
+  includeMeta: boolean;
+  includePoints: boolean;
+  changedMediaIds: string[];
+  removedMediaIds: string[];
+  includeRecap: boolean;
+  removedRecap: boolean;
+}
+
 export interface PortableArchiveManifest {
   schema: 'weekend-pulse-archive-v3';
   exportedAt: string;
   sessionIds: string[];
+  sessionDeltas?: Record<string, PortableSessionDeltaMeta>;
+  deletedTrips?: DeletedTripTombstone[];
   files: Array<{
     path: string;
     sha256: string;
     bytes: number;
   }>;
+}
+
+export interface SyncConflictRecord {
+  sessionId: string;
+  title: string;
+  localSession: TrackingSession;
+  incomingSession: TrackingSession;
+  localUpdatedAt: number;
+  incomingUpdatedAt: number;
+  kept: 'local' | 'incoming';
+}
+
+export interface TripChangePreview {
+  sessionId: string;
+  title: string;
+  mode: 'full' | 'delta' | 'skip';
+  labels: string[];
+  estimatedBytes: number;
+}
+
+export interface SyncChangesPreviewResult {
+  items: TripChangePreview[];
+  totalEstimatedBytes: number;
+  settingsChanged: boolean;
+  deletedTripCount: number;
+}
+
+export class NothingChangedError extends Error {
+  public readonly skippedIds: string[];
+  constructor(skippedIds: string[]) {
+    super(
+      skippedIds.length === 1
+        ? 'No changes detected on this trip since the last sync — nothing needed to send.'
+        : `No changes detected on ${skippedIds.length} trip(s) since the last sync — nothing needed to send.`
+    );
+    this.name = 'NothingChangedError';
+    this.skippedIds = skippedIds;
+  }
 }
 
 async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
@@ -108,19 +173,50 @@ function extensionFromMime(mimeType: string, fallbackType: 'photo' | 'video'): s
 export interface ExportArchiveOptions {
   excludeVideos?: boolean;
   includeSettings?: boolean;
+  includeDeletions?: boolean;
+  /** When false (used by live device sync), only changed parts since the last sync snapshot are packed. Defaults to true for standalone ZIP backups. */
+  forceFull?: boolean;
+  /** When true, caller commits snapshots after upload completes (prevents marking failed uploads as synced). */
+  deferMarkSynced?: boolean;
+}
+
+export interface ExportArchiveResult {
+  blob: Blob;
+  fileName: string;
+  totalFiles: number;
+  manifestChecksum: string;
+  exportedIds: string[];
+  skippedUnchangedIds: string[];
+  deltaTripCount: number;
+  fullTripCount: number;
+  deltaPartsSummary: string[];
+  snapshots: Record<string, TripSyncSnapshot>;
+  settingsHash: string | null;
+  settingsIncluded: boolean;
+  deletedTripsIncluded: DeletedTripTombstone[];
 }
 
 /**
- * Exports one or more tracking sessions (metadata, GPS points, GPX, and media blobs
- * + SHA-256 manifest) into a portable .zip archive for Phone -> Laptop transfer.
+ * Exports one or more tracking sessions into a portable .zip archive with SHA-256 manifest.
+ * For standalone backups (`forceFull !== false`), every trip is packed in full.
+ * For smart device sync (`forceFull === false`), unchanged trips are skipped and edited
+ * trips pack ONLY the changed parts (metadata, GPS points, changed/removed media, or recap).
  */
 export async function exportSessionsToZipArchive(
   sessionIds: string[],
   options?: ExportArchiveOptions
-): Promise<{blob: Blob; fileName: string; totalFiles: number; manifestChecksum: string}> {
+): Promise<ExportArchiveResult> {
+  const forceFull = options?.forceFull ?? true;
+  const previousSnapshots = forceFull ? {} : loadSyncedTripSnapshots();
   const zip = new JSZip();
   const manifestFiles: PortableArchiveManifest['files'] = [];
   const exportedIds: string[] = [];
+  const skippedUnchangedIds: string[] = [];
+  const sessionDeltas: Record<string, PortableSessionDeltaMeta> = {};
+  const nextSnapshots: Record<string, TripSyncSnapshot> = {};
+  const deltaPartsSummary: string[] = [];
+  let deltaTripCount = 0;
+  let fullTripCount = 0;
 
   const addFileWithChecksum = async (
     filePath: string,
@@ -142,74 +238,176 @@ export async function exportSessionsToZipArchive(
   for (const id of sessionIds) {
     const session = await idbCache.getTrackingSession(id);
     if (!session) continue;
-    exportedIds.push(id);
 
-    const [points, rawMediaList] = await Promise.all([
+    const [points, rawMediaList, savedVideo] = await Promise.all([
       idbCache.getGpsPointsForSession(id),
       idbCache.getMediaForSession(id),
+      options?.excludeVideos ? Promise.resolve(null) : idbCache.getVideo(id).catch(() => null),
     ]);
     const mediaList = options?.excludeVideos
       ? rawMediaList.filter((m) => m.mediaType !== 'video')
       : rawMediaList;
 
-    const prefix = `sessions/${id}`;
-    await addFileWithChecksum(`${prefix}/trip.json`, JSON.stringify(session, null, 2));
-    await addFileWithChecksum(`${prefix}/points.json`, JSON.stringify(points));
-    await addFileWithChecksum(`${prefix}/route.gpx`, buildTrackingGpxXml(session, points));
+    const prevSnap = previousSnapshots[id] ?? null;
+    const [metaHash, pointsHash] = await Promise.all([
+      computeTripMetaHash(session),
+      computePointsHash(points),
+    ]);
+    const mediaFingerprints = computeMediaFingerprints(mediaList);
+    // Preserve previously-synced video fingerprints when sending with excludeVideos=true
+    // so we don't accidentally mark videos as deleted or forget they were already synced.
+    if (options?.excludeVideos && prevSnap) {
+      for (const [mid, fp] of Object.entries(prevSnap.mediaFingerprints)) {
+        if (fp.includes(':video:') && !(mid in mediaFingerprints)) {
+          const stillExistsLocally = rawMediaList.some((m) => m.id === mid);
+          if (stillExistsLocally) {
+            mediaFingerprints[mid] = fp;
+          }
+        }
+      }
+    }
+    const recapFingerprint = options?.excludeVideos
+      ? prevSnap?.recapFingerprint ?? null
+      : computeRecapFingerprint(savedVideo);
 
-    // Save media index without blob payloads + each binary media file
-    const mediaManifest = mediaList.map((m) => {
-      const ext = extensionFromMime(m.mimeType, m.mediaType);
-      return {
-        ...m,
-        blob: undefined,
-        archivePath: `${prefix}/media/${m.id}.${ext}`,
-      };
+    const contentState = {
+      metaHash,
+      pointsCount: points.length,
+      pointsHash,
+      mediaFingerprints,
+      recapFingerprint,
+    };
+    const plan = computeTripDeltaPlan(contentState, prevSnap, {
+      forceFull,
+      excludeVideos: options?.excludeVideos,
     });
-    await addFileWithChecksum(
-      `${prefix}/media/index.json`,
-      JSON.stringify(mediaManifest, null, 2)
-    );
 
-    for (const m of mediaList) {
-      const ext = extensionFromMime(m.mimeType, m.mediaType);
-      await addFileWithChecksum(`${prefix}/media/${m.id}.${ext}`, m.blob);
+    if (plan.mode === 'skip') {
+      skippedUnchangedIds.push(id);
+      nextSnapshots[id] = {
+        ...contentState,
+        syncedAt: Date.now(),
+      };
+      continue;
     }
 
-    if (!options?.excludeVideos) {
-      const savedVideo = await idbCache.getVideo(id).catch(() => null);
-      if (savedVideo?.blob) {
-        const recapExt = extensionFromMime(savedVideo.mimeType || savedVideo.blob.type, 'video');
-        const recapPath = `${prefix}/recap-video.${recapExt}`;
-        await addFileWithChecksum(recapPath, savedVideo.blob);
-        await addFileWithChecksum(
-          `${prefix}/recap-video.json`,
-          JSON.stringify(
-            {
-              eventId: id,
-              mimeType: savedVideo.mimeType || savedVideo.blob.type || 'video/webm',
-              createdAt: savedVideo.createdAt,
-              durationSec: savedVideo.durationSec,
-              isMp4: savedVideo.isMp4 ?? (savedVideo.mimeType || '').includes('mp4'),
-              archivePath: recapPath,
-            },
-            null,
-            2
-          )
-        );
+    exportedIds.push(id);
+    nextSnapshots[id] = {
+      ...contentState,
+      syncedAt: Date.now(),
+    };
+    sessionDeltas[id] = {
+      mode: plan.mode,
+      includeMeta: plan.includeMeta,
+      includePoints: plan.includePoints,
+      changedMediaIds: plan.changedMediaIds,
+      removedMediaIds: plan.removedMediaIds,
+      includeRecap: plan.includeRecap,
+      removedRecap: plan.removedRecap,
+    };
+    if (plan.mode === 'delta') {
+      deltaTripCount += 1;
+      for (const part of describeTripDeltaPlan(plan)) {
+        if (!deltaPartsSummary.includes(part)) deltaPartsSummary.push(part);
       }
+    } else {
+      fullTripCount += 1;
+    }
+
+    const prefix = `sessions/${id}`;
+    if (plan.includeMeta) {
+      await addFileWithChecksum(`${prefix}/trip.json`, JSON.stringify(session, null, 2));
+    }
+    if (plan.includePoints) {
+      await addFileWithChecksum(`${prefix}/points.json`, JSON.stringify(points));
+      await addFileWithChecksum(`${prefix}/route.gpx`, buildTrackingGpxXml(session, points));
+    }
+
+    if (plan.changedMediaIds.length > 0 || plan.mode === 'full') {
+      const changedSet = new Set(plan.changedMediaIds);
+      const mediaToPack =
+        plan.mode === 'full' ? mediaList : mediaList.filter((m) => changedSet.has(m.id));
+      const mediaManifest = mediaToPack.map((m) => {
+        const ext = extensionFromMime(m.mimeType, m.mediaType);
+        return {
+          ...m,
+          blob: undefined,
+          archivePath: `${prefix}/media/${m.id}.${ext}`,
+        };
+      });
+      await addFileWithChecksum(
+        `${prefix}/media/index.json`,
+        JSON.stringify(mediaManifest, null, 2)
+      );
+
+      for (const m of mediaToPack) {
+        const ext = extensionFromMime(m.mimeType, m.mediaType);
+        await addFileWithChecksum(`${prefix}/media/${m.id}.${ext}`, m.blob);
+      }
+    }
+
+    if (plan.includeRecap && savedVideo?.blob) {
+      const recapExt = extensionFromMime(savedVideo.mimeType || savedVideo.blob.type, 'video');
+      const recapPath = `${prefix}/recap-video.${recapExt}`;
+      await addFileWithChecksum(recapPath, savedVideo.blob);
+      await addFileWithChecksum(
+        `${prefix}/recap-video.json`,
+        JSON.stringify(
+          {
+            eventId: id,
+            mimeType: savedVideo.mimeType || savedVideo.blob.type || 'video/webm',
+            createdAt: savedVideo.createdAt,
+            durationSec: savedVideo.durationSec,
+            isMp4: savedVideo.isMp4 ?? (savedVideo.mimeType || '').includes('mp4'),
+            archivePath: recapPath,
+          },
+          null,
+          2
+        )
+      );
     }
   }
 
+  // Smart settings delta: only pack settings.json when changed (or forceFull)
+  let settingsHash: string | null = null;
+  let settingsIncluded = false;
+  let settingsPayloadToPack: Awaited<ReturnType<typeof buildSettingsSyncPayload>> | null = null;
   if (options?.includeSettings) {
-    const settingsPayload = await buildSettingsSyncPayload();
-    await addFileWithChecksum('settings.json', JSON.stringify(settingsPayload, null, 2));
+    const payload = await buildSettingsSyncPayload();
+    settingsHash = await computeSettingsHash(payload);
+    const prevSettingsHash = forceFull ? null : loadLastSyncedSettingsHash();
+    if (forceFull || settingsHash !== prevSettingsHash) {
+      settingsPayloadToPack = payload;
+      settingsIncluded = true;
+    }
+  }
+
+  const deletedTripsIncluded =
+    options?.includeDeletions && !forceFull ? loadDeletedTripTombstones() : [];
+
+  // If smart sync found zero actual changes across trips, settings, and deletions, abort cleanly
+  if (
+    !forceFull &&
+    exportedIds.length === 0 &&
+    !settingsIncluded &&
+    deletedTripsIncluded.length === 0
+  ) {
+    if (skippedUnchangedIds.length > 0) {
+      saveTripSyncSnapshots(nextSnapshots);
+    }
+    throw new NothingChangedError(skippedUnchangedIds);
+  }
+
+  if (settingsPayloadToPack) {
+    await addFileWithChecksum('settings.json', JSON.stringify(settingsPayloadToPack, null, 2));
   }
 
   const manifest: PortableArchiveManifest = {
     schema: 'weekend-pulse-archive-v3',
     exportedAt: new Date().toISOString(),
     sessionIds: exportedIds,
+    ...(Object.keys(sessionDeltas).length > 0 ? {sessionDeltas} : {}),
+    ...(deletedTripsIncluded.length > 0 ? {deletedTrips: deletedTripsIncluded} : {}),
     files: manifestFiles,
   };
   const manifestStr = JSON.stringify(manifest, null, 2);
@@ -227,25 +425,34 @@ export async function exportSessionsToZipArchive(
   const dateStamp = new Date().toISOString().slice(0, 10);
   const fileName =
     exportedIds.length === 1
-      ? `${exportedIds[0]}-portable.zip`
+      ? `${exportedIds[0]}-${deltaTripCount === 1 ? 'delta' : 'portable'}.zip`
       : `weekend-pulse-trips-${dateStamp}.zip`;
 
-  for (const id of exportedIds) {
-    const job: SyncJobRecord = {
-      id: `sync-export-${id}-${Date.now()}`,
-      trackingId: id,
-      direction: 'export',
-      status: 'completed',
-      lastSyncTime: Date.now(),
-      checksum: manifestChecksum,
-      fileCount: manifestFiles.length,
-    };
-    await idbCache.saveSyncJob(job);
-  }
-
-  if (exportedIds.length > 0) {
-    recordBackupTimestamp('zip', exportedIds.length);
-    markTripIdsSynced(exportedIds);
+  if (!options?.deferMarkSynced) {
+    for (const id of exportedIds) {
+      const job: SyncJobRecord = {
+        id: `sync-export-${id}-${Date.now()}`,
+        trackingId: id,
+        direction: 'export',
+        status: 'completed',
+        lastSyncTime: Date.now(),
+        checksum: manifestChecksum,
+        fileCount: manifestFiles.length,
+      };
+      await idbCache.saveSyncJob(job);
+    }
+    if (exportedIds.length > 0) {
+      recordBackupTimestamp('zip', exportedIds.length);
+    }
+    if (Object.keys(nextSnapshots).length > 0) {
+      saveTripSyncSnapshots(nextSnapshots);
+    }
+    if (settingsIncluded && settingsHash) {
+      saveLastSyncedSettingsHash(settingsHash);
+    }
+    if (deletedTripsIncluded.length > 0) {
+      clearDeletedTripTombstones(deletedTripsIncluded.map((t) => t.id));
+    }
   }
 
   return {
@@ -253,7 +460,100 @@ export async function exportSessionsToZipArchive(
     fileName,
     totalFiles: manifestFiles.length + 1,
     manifestChecksum,
+    exportedIds,
+    skippedUnchangedIds,
+    deltaTripCount,
+    fullTripCount,
+    deltaPartsSummary,
+    snapshots: nextSnapshots,
+    settingsHash,
+    settingsIncluded,
+    deletedTripsIncluded,
   };
+}
+
+/**
+ * Computes a fast pre-flight preview of what would actually be sent (new trip,
+ * delta parts, or skipped unchanged) plus estimated bytes before uploading.
+ */
+export async function inspectTripChangesForSync(
+  sessionIds: string[],
+  options?: {excludeVideos?: boolean; includeSettings?: boolean; includeDeletions?: boolean; forceFull?: boolean}
+): Promise<SyncChangesPreviewResult> {
+  const forceFull = Boolean(options?.forceFull);
+  const previousSnapshots = forceFull ? {} : loadSyncedTripSnapshots();
+  const items: TripChangePreview[] = [];
+  let totalEstimatedBytes = 0;
+
+  for (const id of sessionIds) {
+    const session = await idbCache.getTrackingSession(id).catch(() => null);
+    if (!session) continue;
+    const [points, rawMediaList, savedVideo] = await Promise.all([
+      idbCache.getGpsPointsForSession(id).catch(() => []),
+      idbCache.getMediaForSession(id).catch(() => []),
+      options?.excludeVideos ? Promise.resolve(null) : idbCache.getVideo(id).catch(() => null),
+    ]);
+    const mediaList = options?.excludeVideos
+      ? rawMediaList.filter((m) => m.mediaType !== 'video')
+      : rawMediaList;
+    const prevSnap = previousSnapshots[id] ?? null;
+    const [metaHash, pointsHash] = await Promise.all([
+      computeTripMetaHash(session),
+      computePointsHash(points),
+    ]);
+    const mediaFingerprints = computeMediaFingerprints(mediaList);
+    if (options?.excludeVideos && prevSnap) {
+      for (const [mid, fp] of Object.entries(prevSnap.mediaFingerprints)) {
+        if (fp.includes(':video:') && !(mid in mediaFingerprints)) {
+          if (rawMediaList.some((m) => m.id === mid)) {
+            mediaFingerprints[mid] = fp;
+          }
+        }
+      }
+    }
+    const recapFingerprint = options?.excludeVideos
+      ? prevSnap?.recapFingerprint ?? null
+      : computeRecapFingerprint(savedVideo);
+    const plan = computeTripDeltaPlan(
+      {metaHash, pointsCount: points.length, pointsHash, mediaFingerprints, recapFingerprint},
+      prevSnap,
+      {forceFull, excludeVideos: options?.excludeVideos}
+    );
+
+    let est = 0;
+    if (plan.mode !== 'skip') {
+      if (plan.includeMeta) est += JSON.stringify(session).length;
+      if (plan.includePoints) est += points.length * 160;
+      if (plan.changedMediaIds.length > 0) {
+        const changedSet = new Set(plan.changedMediaIds);
+        for (const m of mediaList) {
+          if (changedSet.has(m.id)) est += m.blob?.size ?? 0;
+        }
+      }
+      if (plan.includeRecap && savedVideo?.blob) est += savedVideo.blob.size;
+    }
+    totalEstimatedBytes += est;
+    items.push({
+      sessionId: id,
+      title: session.title || id,
+      mode: plan.mode,
+      labels: plan.mode === 'full' ? ['New trip'] : describeTripDeltaPlan(plan),
+      estimatedBytes: est,
+    });
+  }
+
+  let settingsChanged = false;
+  if (options?.includeSettings) {
+    const payload = await buildSettingsSyncPayload();
+    const h = await computeSettingsHash(payload);
+    settingsChanged = forceFull || h !== loadLastSyncedSettingsHash();
+    if (settingsChanged) totalEstimatedBytes += 2048;
+  }
+
+  const deletedTripCount =
+    options?.includeDeletions && !forceFull ? loadDeletedTripTombstones().length : 0;
+
+  return {items, totalEstimatedBytes, settingsChanged, deletedTripCount};
 }
 
 const MAX_ZIP_IMPORT_FILES = 2000;
@@ -271,6 +571,7 @@ export interface SyncReceiveProgress {
   bytesReceived: number;
   totalBytes: number;
   currentFile?: string;
+  note?: string;
   completedFiles: number;
   totalFiles: number;
   receivedFiles: SyncReceivedFile[];
@@ -300,6 +601,11 @@ export async function importSessionsFromZipArchive(
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  deltaUpdatedCount: number;
+  skippedCount: number;
+  conflicts: SyncConflictRecord[];
+  pendingDeletions: DeletedTripTombstone[];
+  missingBaseTripIds: string[];
   receivedFiles: SyncReceivedFile[];
 }> {
   if (file.size > MAX_ZIP_IMPORT_BYTES) {
@@ -374,61 +680,358 @@ export async function importSessionsFromZipArchive(
   }
 
   const importedSessions: TrackingSession[] = [];
+  const snapshotsToSave: Record<string, TripSyncSnapshot> = {};
+  const localSnapshots = loadSyncedTripSnapshots();
+  const conflicts: SyncConflictRecord[] = [];
+  const missingBaseTripIds: string[] = [];
+  const pendingDeletions: DeletedTripTombstone[] = [];
   let totalPoints = 0;
   let totalMedia = 0;
   let newCount = 0;
   let updatedCount = 0;
+  let deltaUpdatedCount = 0;
+  let skippedCount = 0;
+
+  const readMediaFromZip = async (
+    prefix: string,
+    idxList: Array<Omit<MediaRecord, 'blob'> & {archivePath: string}>
+  ): Promise<MediaRecord[]> => {
+    const mediaRecords: MediaRecord[] = [];
+    for (const item of idxList) {
+      if (
+        typeof item.archivePath !== 'string' ||
+        !item.archivePath.startsWith(`${prefix}/`) ||
+        item.archivePath.includes('..') ||
+        !fileChecksums.has(item.archivePath)
+      ) {
+        continue;
+      }
+      const mediaEntry = zip.file(item.archivePath);
+      if (!mediaEntry) continue;
+      const rawBytes = await mediaEntry.async('uint8array');
+      const copy = new Uint8Array(rawBytes.byteLength);
+      copy.set(rawBytes);
+      const blob = new Blob([copy.buffer], {
+        type: item.mimeType || 'application/octet-stream',
+      });
+      const {archivePath: _ignored, ...rest} = item;
+      mediaRecords.push({
+        ...rest,
+        blob,
+      });
+    }
+    return mediaRecords;
+  };
+
+  const readRecapFromZip = async (prefix: string) => {
+    const recapMetaFile = zip.file(`${prefix}/recap-video.json`);
+    if (!recapMetaFile) return null;
+    try {
+      const recapMeta = JSON.parse(await recapMetaFile.async('string')) as {
+        mimeType?: string;
+        createdAt?: string;
+        durationSec?: number;
+        isMp4?: boolean;
+        archivePath?: string;
+      };
+      if (
+        typeof recapMeta.archivePath !== 'string' ||
+        !recapMeta.archivePath.startsWith(`${prefix}/`) ||
+        recapMeta.archivePath.includes('..') ||
+        !fileChecksums.has(recapMeta.archivePath)
+      ) {
+        return null;
+      }
+      const recapEntry = zip.file(recapMeta.archivePath);
+      if (!recapEntry) return null;
+      const rawBytes = await recapEntry.async('uint8array');
+      const copy = new Uint8Array(rawBytes.byteLength);
+      copy.set(rawBytes);
+      const blob = new Blob([copy.buffer], {
+        type: recapMeta.mimeType || 'video/webm',
+      });
+      return {
+        blob,
+        mimeType: recapMeta.mimeType || 'video/webm',
+        createdAt: recapMeta.createdAt || new Date().toISOString(),
+        durationSec: recapMeta.durationSec ?? 0,
+        isMp4: recapMeta.isMp4 ?? (recapMeta.mimeType || '').includes('mp4'),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const buildSnapshotFromDb = async (sid: string): Promise<TripSyncSnapshot | null> => {
+    const [latestSession, latestPoints, latestMedia, latestVideo] = await Promise.all([
+      idbCache.getTrackingSession(sid).catch(() => null),
+      idbCache.getGpsPointsForSession(sid).catch(() => []),
+      idbCache.getMediaForSession(sid).catch(() => []),
+      idbCache.getVideo(sid).catch(() => null),
+    ]);
+    if (!latestSession) return null;
+    const [metaHash, pointsHash] = await Promise.all([
+      computeTripMetaHash(latestSession),
+      computePointsHash(latestPoints),
+    ]);
+    return {
+      syncedAt: Date.now(),
+      metaHash,
+      pointsCount: latestPoints.length,
+      pointsHash,
+      mediaFingerprints: computeMediaFingerprints(latestMedia),
+      recapFingerprint: computeRecapFingerprint(latestVideo),
+    };
+  };
 
   for (const sid of manifest.sessionIds) {
     if (typeof sid !== 'string' || !sid || sid.includes('..') || sid.includes('/')) {
       continue;
     }
     const prefix = `sessions/${sid}`;
+    const delta = manifest.sessionDeltas?.[sid];
     const tripFile = zip.file(`${prefix}/trip.json`);
     const pointsFile = zip.file(`${prefix}/points.json`);
     const mediaIndexFile = zip.file(`${prefix}/media/index.json`);
-    if (!tripFile || !pointsFile) continue;
-
     const existingSession = await idbCache.getTrackingSession(sid).catch(() => null);
-    if (existingSession) {
+
+    // === DELTA IMPORT PATH (only changed parts sent) ===
+    if (delta?.mode === 'delta') {
+      if (!existingSession) {
+        missingBaseTripIds.push(sid);
+        options?.onFileProgress?.({
+          phase: 'importing',
+          currentFile: `Missing base trip (use All to resend): ${sid}`,
+          completedFiles: receivedFiles.length,
+          totalFiles: totalManifestFiles,
+          receivedFiles: receivedFiles.slice(),
+        });
+        skippedCount += 1;
+        continue;
+      }
+
+      const rawIncomingSession =
+        delta.includeMeta && tripFile
+          ? (JSON.parse(await tripFile.async('string')) as TrackingSession)
+          : {...existingSession, lastUpdated: Date.now()};
+
+      // Conflict detection: both devices edited metadata since the last shared snapshot
+      let sessionToSave = rawIncomingSession;
+      if (delta.includeMeta && tripFile) {
+        const localSnap = localSnapshots[sid];
+        const [existingMetaHash, incomingMetaHash] = await Promise.all([
+          computeTripMetaHash(existingSession),
+          computeTripMetaHash(rawIncomingSession),
+        ]);
+        const localModified = Boolean(localSnap && existingMetaHash !== localSnap.metaHash);
+        if (localModified && incomingMetaHash !== existingMetaHash) {
+          const keepLocal = (existingSession.lastUpdated ?? 0) > (rawIncomingSession.lastUpdated ?? 0);
+          conflicts.push({
+            sessionId: sid,
+            title: (keepLocal ? existingSession.title : rawIncomingSession.title) || sid,
+            localSession: existingSession,
+            incomingSession: rawIncomingSession,
+            localUpdatedAt: existingSession.lastUpdated ?? 0,
+            incomingUpdatedAt: rawIncomingSession.lastUpdated ?? 0,
+            kept: keepLocal ? 'local' : 'incoming',
+          });
+          sessionToSave = keepLocal ? existingSession : rawIncomingSession;
+        }
+      }
+      const incomingSession = sessionToSave;
+      const incomingPoints =
+        delta.includePoints && pointsFile
+          ? (JSON.parse(await pointsFile.async('string')) as GpsPointRecord[])
+          : null;
+      const idxList: Array<Omit<MediaRecord, 'blob'> & {archivePath: string}> = mediaIndexFile
+        ? (JSON.parse(await mediaIndexFile.async('string')) as Array<
+            Omit<MediaRecord, 'blob'> & {archivePath: string}
+          >)
+        : [];
+      const changedMedia = await readMediaFromZip(prefix, idxList);
+      const incomingRecap = delta.includeRecap ? await readRecapFromZip(prefix) : null;
+
+      const changedParts: string[] = [];
+      if (delta.includeMeta && tripFile) {
+        await idbCache.saveTrackingSession(incomingSession);
+        changedParts.push('metadata');
+      }
+      if (incomingPoints) {
+        await idbCache.replaceSessionGpsPoints({
+          session: incomingSession,
+          points: incomingPoints,
+        });
+        totalPoints += incomingPoints.length;
+        changedParts.push(`${incomingPoints.length} pts`);
+      }
+      for (const rmId of delta.removedMediaIds ?? []) {
+        await idbCache.deleteMediaRecord(rmId).catch(() => {});
+        changedParts.push('removed media');
+      }
+      if (changedMedia.length > 0) {
+        await idbCache.saveMediaRecords(changedMedia);
+        totalMedia += changedMedia.length;
+        changedParts.push(`${changedMedia.length} media`);
+      }
+      if (delta.removedRecap) {
+        await idbCache.deleteVideo(sid).catch(() => {});
+        changedParts.push('removed recap');
+      }
+      if (incomingRecap) {
+        await idbCache.saveVideo({eventId: sid, ...incomingRecap});
+        changedParts.push('recap');
+      }
+
+      await idbCache.saveSyncJob({
+        id: `sync-import-${sid}-${Date.now()}`,
+        trackingId: sid,
+        direction: 'import',
+        status: 'completed',
+        lastSyncTime: Date.now(),
+        checksum: fileChecksums.get(`${prefix}/trip.json`) ?? '',
+        fileCount: changedMedia.length + (incomingPoints ? 1 : 0) + (delta.includeMeta ? 1 : 0) + (incomingRecap ? 1 : 0),
+      });
+
+      options?.onFileProgress?.({
+        phase: 'importing',
+        currentFile: `Delta updated: ${incomingSession.title || sid} (${changedParts.join(', ')})`,
+        completedFiles: receivedFiles.length,
+        totalFiles: totalManifestFiles,
+        receivedFiles: receivedFiles.slice(),
+      });
+
+      const snap = await buildSnapshotFromDb(sid);
+      if (snap) snapshotsToSave[sid] = snap;
+      importedSessions.push(incomingSession);
       updatedCount += 1;
-    } else {
-      newCount += 1;
+      deltaUpdatedCount += 1;
+      continue;
     }
+
+    // === FULL IMPORT PATH (new trip, legacy archive, or Force-All resend) ===
+    if (!tripFile || !pointsFile) continue;
 
     const session = JSON.parse(await tripFile.async('string')) as TrackingSession;
     const points = JSON.parse(await pointsFile.async('string')) as GpsPointRecord[];
+    const idxList: Array<Omit<MediaRecord, 'blob'> & {archivePath: string}> = mediaIndexFile
+      ? (JSON.parse(await mediaIndexFile.async('string')) as Array<
+          Omit<MediaRecord, 'blob'> & {archivePath: string}
+        >)
+      : [];
 
-    const mediaRecords: MediaRecord[] = [];
-    if (mediaIndexFile) {
-      const idxList = JSON.parse(
-        await mediaIndexFile.async('string')
-      ) as Array<Omit<MediaRecord, 'blob'> & {archivePath: string}>;
-      for (const item of idxList) {
-        if (
-          typeof item.archivePath !== 'string' ||
-          !item.archivePath.startsWith(`${prefix}/`) ||
-          item.archivePath.includes('..') ||
-          !fileChecksums.has(item.archivePath)
-        ) {
-          continue;
-        }
-        const mediaEntry = zip.file(item.archivePath);
-        if (!mediaEntry) continue;
-        const rawBytes = await mediaEntry.async('uint8array');
-        const copy = new Uint8Array(rawBytes.byteLength);
-        copy.set(rawBytes);
-        const blob = new Blob([copy.buffer], {
-          type: item.mimeType || 'application/octet-stream',
+    if (existingSession) {
+      const [existingPoints, existingMedia, existingVideo, existingMetaHash, incomingMetaHash] =
+        await Promise.all([
+          idbCache.getGpsPointsForSession(sid).catch(() => []),
+          idbCache.getMediaForSession(sid).catch(() => []),
+          idbCache.getVideo(sid).catch(() => null),
+          computeTripMetaHash(existingSession),
+          computeTripMetaHash(session),
+        ]);
+      const [existingPointsHash, incomingPointsHash] = await Promise.all([
+        computePointsHash(existingPoints),
+        computePointsHash(points),
+      ]);
+      const existingMediaFp = computeMediaFingerprints(existingMedia);
+      const existingRecapFp = computeRecapFingerprint(existingVideo);
+
+      const metaSame = existingMetaHash === incomingMetaHash;
+      const pointsSame =
+        existingPoints.length === points.length && existingPointsHash === incomingPointsHash;
+
+      // Determine which media files actually differ from what's already stored
+      const changedIdx = idxList.filter((item) => {
+        const prev = existingMediaFp[item.id];
+        if (!prev) return true;
+        return !prev.endsWith(`:${item.timestamp}:${item.mediaType}:${item.mimeType}:${item.caption ?? ''}`);
+      });
+      const incomingRecap = await readRecapFromZip(prefix);
+      const incomingRecapFp = computeRecapFingerprint(incomingRecap);
+      const recapSame = !incomingRecap || incomingRecapFp === existingRecapFp;
+
+      if (metaSame && pointsSame && changedIdx.length === 0 && recapSame) {
+        skippedCount += 1;
+        snapshotsToSave[sid] = {
+          syncedAt: Date.now(),
+          metaHash: existingMetaHash,
+          pointsCount: existingPoints.length,
+          pointsHash: existingPointsHash,
+          mediaFingerprints: existingMediaFp,
+          recapFingerprint: existingRecapFp,
+        };
+        options?.onFileProgress?.({
+          phase: 'importing',
+          currentFile: `Already synced (skipped): ${session.title || sid}`,
+          completedFiles: receivedFiles.length,
+          totalFiles: totalManifestFiles,
+          receivedFiles: receivedFiles.slice(),
         });
-        const {archivePath: _ignored, ...rest} = item;
-        mediaRecords.push({
-          ...rest,
-          blob,
-        });
+        continue;
       }
+
+      // Smart partial merge when receiver already has the trip: only rewrite changed parts!
+      const mergedParts: string[] = [];
+      let resolvedSession = session;
+      if (!metaSame) {
+        const localSnap = localSnapshots[sid];
+        if (localSnap && existingMetaHash !== localSnap.metaHash) {
+          const keepLocal = (existingSession.lastUpdated ?? 0) > (session.lastUpdated ?? 0);
+          conflicts.push({
+            sessionId: sid,
+            title: (keepLocal ? existingSession.title : session.title) || sid,
+            localSession: existingSession,
+            incomingSession: session,
+            localUpdatedAt: existingSession.lastUpdated ?? 0,
+            incomingUpdatedAt: session.lastUpdated ?? 0,
+            kept: keepLocal ? 'local' : 'incoming',
+          });
+          resolvedSession = keepLocal ? existingSession : session;
+        }
+        await idbCache.saveTrackingSession(resolvedSession);
+        mergedParts.push('metadata');
+      }
+      if (!pointsSame) {
+        await idbCache.replaceSessionGpsPoints({session: resolvedSession, points});
+        totalPoints += points.length;
+        mergedParts.push(`${points.length} pts`);
+      }
+      if (changedIdx.length > 0) {
+        const changedMedia = await readMediaFromZip(prefix, changedIdx);
+        await idbCache.saveMediaRecords(changedMedia);
+        totalMedia += changedMedia.length;
+        mergedParts.push(`${changedMedia.length} media`);
+      }
+      if (incomingRecap && !recapSame) {
+        await idbCache.saveVideo({eventId: session.id, ...incomingRecap});
+        mergedParts.push('recap');
+      }
+      await idbCache.saveSyncJob({
+        id: `sync-import-${sid}-${Date.now()}`,
+        trackingId: sid,
+        direction: 'import',
+        status: 'completed',
+        lastSyncTime: Date.now(),
+        checksum: fileChecksums.get(`${prefix}/trip.json`) ?? '',
+        fileCount: mergedParts.length,
+      });
+      options?.onFileProgress?.({
+        phase: 'importing',
+        currentFile: `Smart updated: ${session.title || sid} (${mergedParts.join(', ')})`,
+        completedFiles: receivedFiles.length,
+        totalFiles: totalManifestFiles,
+        receivedFiles: receivedFiles.slice(),
+      });
+      const snap = await buildSnapshotFromDb(sid);
+      if (snap) snapshotsToSave[sid] = snap;
+      importedSessions.push(session);
+      updatedCount += 1;
+      deltaUpdatedCount += 1;
+      continue;
     }
 
+    // Brand-new trip on receiver
+    newCount += 1;
+    const mediaRecords = await readMediaFromZip(prefix, idxList);
     const syncJob: SyncJobRecord = {
       id: `sync-import-${sid}-${Date.now()}`,
       trackingId: sid,
@@ -454,48 +1057,31 @@ export async function importSessionsFromZipArchive(
       syncJob,
     });
 
-    const recapMetaFile = zip.file(`${prefix}/recap-video.json`);
-    if (recapMetaFile) {
-      try {
-        const recapMeta = JSON.parse(await recapMetaFile.async('string')) as {
-          mimeType?: string;
-          createdAt?: string;
-          durationSec?: number;
-          isMp4?: boolean;
-          archivePath?: string;
-        };
-        if (
-          typeof recapMeta.archivePath === 'string' &&
-          recapMeta.archivePath.startsWith(`${prefix}/`) &&
-          !recapMeta.archivePath.includes('..') &&
-          fileChecksums.has(recapMeta.archivePath)
-        ) {
-          const recapEntry = zip.file(recapMeta.archivePath);
-          if (recapEntry) {
-            const rawBytes = await recapEntry.async('uint8array');
-            const copy = new Uint8Array(rawBytes.byteLength);
-            copy.set(rawBytes);
-            const blob = new Blob([copy.buffer], {
-              type: recapMeta.mimeType || 'video/webm',
-            });
-            await idbCache.saveVideo({
-              eventId: session.id,
-              blob,
-              mimeType: recapMeta.mimeType || 'video/webm',
-              createdAt: recapMeta.createdAt || new Date().toISOString(),
-              durationSec: recapMeta.durationSec ?? 0,
-              isMp4: recapMeta.isMp4 ?? (recapMeta.mimeType || '').includes('mp4'),
-            });
-          }
-        }
-      } catch {
-        // Keep core session import intact if optional recap video metadata is unreadable
-      }
+    const incomingRecap = await readRecapFromZip(prefix);
+    if (incomingRecap) {
+      await idbCache.saveVideo({eventId: session.id, ...incomingRecap});
     }
 
+    const snap = await buildSnapshotFromDb(sid);
+    if (snap) snapshotsToSave[sid] = snap;
     importedSessions.push(session);
     totalPoints += points.length;
     totalMedia += mediaRecords.length;
+  }
+
+  // Surface deleted-trip tombstones for explicit opt-in confirmation (never silent delete)
+  if (Array.isArray(manifest.deletedTrips)) {
+    for (const dt of manifest.deletedTrips) {
+      if (!dt || typeof dt.id !== 'string' || !dt.id) continue;
+      const localMatch = await idbCache.getTrackingSession(dt.id).catch(() => null);
+      if (localMatch) {
+        pendingDeletions.push({
+          id: dt.id,
+          deletedAt: typeof dt.deletedAt === 'number' ? dt.deletedAt : Date.now(),
+          title: localMatch.title || dt.title || dt.id,
+        });
+      }
+    }
   }
 
   let restoredSettings: string[] = [];
@@ -504,13 +1090,15 @@ export async function importSessionsFromZipArchive(
     try {
       const settingsRaw = JSON.parse(await settingsEntry.async('string')) as unknown;
       restoredSettings = await applySettingsSyncPayload(settingsRaw);
+      const fresh = await buildSettingsSyncPayload();
+      saveLastSyncedSettingsHash(await computeSettingsHash(fresh));
     } catch {
       // Keep trip import intact if optional settings payload is unreadable
     }
   }
 
-  if (importedSessions.length > 0) {
-    markTripIdsSynced(importedSessions.map((s) => s.id));
+  if (Object.keys(snapshotsToSave).length > 0) {
+    saveTripSyncSnapshots(snapshotsToSave);
   }
 
   return {
@@ -520,6 +1108,11 @@ export async function importSessionsFromZipArchive(
     restoredSettings,
     newCount,
     updatedCount,
+    deltaUpdatedCount,
+    skippedCount,
+    conflicts,
+    pendingDeletions,
+    missingBaseTripIds,
     receivedFiles,
   };
 }
@@ -552,7 +1145,7 @@ export async function importGpxFileToTrackingSession(file: File): Promise<{
   }
 
   const now = Date.now();
-  const sessionId = `gpx-${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const sessionId = generateTripUuid();
   const points: GpsPointRecord[] = [];
   let totalDistanceM = 0;
   let maxSpeedMps = 0;
@@ -741,7 +1334,7 @@ export async function importTcxFileToTrackingSession(file: File): Promise<{
   }
 
   const now = Date.now();
-  const sessionId = `tcx-${now}-${Math.random().toString(36).slice(2, 7)}`;
+  const sessionId = generateTripUuid();
   const points: GpsPointRecord[] = [];
   let totalDistanceM = 0;
   let maxSpeedMps = 0;
@@ -940,20 +1533,31 @@ export async function estimateArchiveBytes(
   sessionIds: string[],
   options?: ExportArchiveOptions
 ): Promise<{totalBytes: number; hasVideos: boolean}> {
+  const forceFull = options?.forceFull ?? false;
+  const previousSnapshots = forceFull ? {} : loadSyncedTripSnapshots();
   let totalBytes = 0;
   let hasVideos = false;
   for (const id of sessionIds) {
+    const prevSnap = previousSnapshots[id] ?? null;
     const mediaList = await idbCache.getMediaForSession(id).catch(() => []);
     for (const m of mediaList) {
       if (m.mediaType === 'video') {
         if (options?.excludeVideos) continue;
-        hasVideos = true;
       }
+      const fp = `${m.blob?.size ?? 0}:${m.timestamp}:${m.mediaType}:${m.mimeType}:${m.caption ?? ''}`;
+      if (!forceFull && prevSnap && prevSnap.mediaFingerprints[m.id] === fp) {
+        continue; // Already synced unchanged media — won't be packed
+      }
+      if (m.mediaType === 'video') hasVideos = true;
       totalBytes += m.blob?.size ?? 0;
     }
     if (!options?.excludeVideos) {
       const savedVideo = await idbCache.getVideo(id).catch(() => null);
       if (savedVideo?.blob) {
+        const recapFp = computeRecapFingerprint(savedVideo);
+        if (!forceFull && prevSnap && prevSnap.recapFingerprint === recapFp) {
+          continue; // Already synced unchanged recap — won't be packed
+        }
         hasVideos = true;
         totalBytes += savedVideo.blob.size;
       }
@@ -965,11 +1569,14 @@ export async function estimateArchiveBytes(
 const DEFAULT_CONTROL_TIMEOUT_MS = 25_000;
 const DEFAULT_TRANSFER_TIMEOUT_MS = 90_000;
 
+export const MOBILE_MEMORY_WARNING_BYTES = 45 * 1024 * 1024; // Warn above 45 MB on mobile browsers
+
 export interface SyncUploadProgress {
   pct: number;
   phase: 'preparing' | 'encrypting' | 'uploading' | 'finalizing' | 'done';
   bytesSent: number;
   totalBytes: number;
+  note?: string;
 }
 
 interface XhrUploadResponse {
@@ -1109,7 +1716,8 @@ async function uploadChunkWithRetry(
   chunkIndex: number,
   totalChunks: number,
   signal?: AbortSignal,
-  onChunkBytes?: (loaded: number) => void
+  onChunkBytes?: (loaded: number) => void,
+  onRetry?: (note: string) => void
 ): Promise<void> {
   let lastErr: Error | null = null;
   for (let attempt = 1; attempt <= MAX_CHUNK_UPLOAD_ATTEMPTS; attempt++) {
@@ -1159,6 +1767,9 @@ async function uploadChunkWithRetry(
     }
     if (attempt < MAX_CHUNK_UPLOAD_ATTEMPTS) {
       onChunkBytes?.(0);
+      onRetry?.(
+        `Retrying chunk ${chunkIndex + 1}/${totalChunks} (attempt ${attempt + 1}/${MAX_CHUNK_UPLOAD_ATTEMPTS})…`
+      );
       await new Promise<void>((resolve, reject) => {
         const waitTimer = window.setTimeout(resolve, 600 * attempt);
         signal?.addEventListener(
@@ -1183,6 +1794,7 @@ async function uploadChunkWithRetry(
 export async function sendSessionsToTransferRelay(
   sessionIds: string[],
   options?: ExportArchiveOptions & {
+    waitForReceipt?: boolean;
     onProgress?: (pct: number) => void;
     onStatus?: (info: SyncUploadProgress) => void;
     signal?: AbortSignal;
@@ -1197,8 +1809,16 @@ export async function sendSessionsToTransferRelay(
   pickupToken: string;
   uploadToken: string;
   encrypted: boolean;
+  deltaTripCount: number;
+  fullTripCount: number;
+  skippedUnchangedCount: number;
+  deltaPartsSummary: string[];
+  pendingSnapshots: Record<string, TripSyncSnapshot>;
+  pendingExportedIds: string[];
+  pendingSettingsHash: string | null;
+  pendingDeletedIds: string[];
 }> {
-  if (sessionIds.length === 0 && !options?.includeSettings) {
+  if (sessionIds.length === 0 && !options?.includeSettings && !options?.includeDeletions) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
   const emit = (info: SyncUploadProgress) => {
@@ -1206,7 +1826,8 @@ export async function sendSessionsToTransferRelay(
     options?.onStatus?.(info);
   };
 
-  const estimate = await estimateArchiveBytes(sessionIds, options);
+  const forceFull = Boolean(options?.forceFull);
+  const estimate = await estimateArchiveBytes(sessionIds, {...options, forceFull});
   if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
   }
@@ -1214,6 +1835,9 @@ export async function sendSessionsToTransferRelay(
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
+    includeDeletions: options?.includeDeletions,
+    forceFull,
+    deferMarkSynced: true,
   });
   emit({pct: 12, phase: 'encrypting', bytesSent: 0, totalBytes: exported.blob.size});
 
@@ -1280,6 +1904,10 @@ export async function sendSessionsToTransferRelay(
             const bytesSent = Math.min(totalBytes, committedBytes + loaded);
             const pct = Math.min(95, 15 + Math.round((bytesSent / Math.max(1, totalBytes)) * 80));
             emit({pct, phase: 'uploading', bytesSent, totalBytes});
+          },
+          (note) => {
+            const pct = Math.min(95, 15 + Math.round((committedBytes / Math.max(1, totalBytes)) * 80));
+            emit({pct, phase: 'uploading', bytesSent: committedBytes, totalBytes, note});
           }
         );
         committedBytes += chunk.size;
@@ -1306,8 +1934,12 @@ export async function sendSessionsToTransferRelay(
       }
       const finalBytes = doneBody.bytes ?? encryptedBlob.size;
       emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
-      recordBackupTimestamp('relay', sessionIds.length);
-      if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
+      if (!options?.waitForReceipt) {
+        if (exported.exportedIds.length > 0) recordBackupTimestamp('relay', exported.exportedIds.length);
+        if (Object.keys(exported.snapshots).length > 0) saveTripSyncSnapshots(exported.snapshots);
+        if (exported.settingsIncluded && exported.settingsHash) saveLastSyncedSettingsHash(exported.settingsHash);
+        if (exported.deletedTripsIncluded.length > 0) clearDeletedTripTombstones(exported.deletedTripsIncluded.map((t) => t.id));
+      }
       return {
         code: doneBody.code,
         expiresAt: doneBody.expiresAt ?? Date.now() + 30 * 60 * 1000,
@@ -1318,6 +1950,14 @@ export async function sendSessionsToTransferRelay(
         pickupToken,
         uploadToken,
         encrypted: true,
+        deltaTripCount: exported.deltaTripCount,
+        fullTripCount: exported.fullTripCount,
+        skippedUnchangedCount: exported.skippedUnchangedIds.length,
+        deltaPartsSummary: exported.deltaPartsSummary,
+        pendingSnapshots: exported.snapshots,
+        pendingExportedIds: exported.exportedIds,
+        pendingSettingsHash: exported.settingsIncluded ? exported.settingsHash : null,
+        pendingDeletedIds: exported.deletedTripsIncluded.map((t) => t.id),
       };
     } catch (err) {
       if (options?.signal?.aborted) {
@@ -1363,8 +2003,12 @@ export async function sendSessionsToTransferRelay(
   }
   const finalBytes = payload.bytes ?? encryptedBlob.size;
   emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
-  recordBackupTimestamp('relay', sessionIds.length);
-  if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
+  if (!options?.waitForReceipt) {
+    if (exported.exportedIds.length > 0) recordBackupTimestamp('relay', exported.exportedIds.length);
+    if (Object.keys(exported.snapshots).length > 0) saveTripSyncSnapshots(exported.snapshots);
+    if (exported.settingsIncluded && exported.settingsHash) saveLastSyncedSettingsHash(exported.settingsHash);
+    if (exported.deletedTripsIncluded.length > 0) clearDeletedTripTombstones(exported.deletedTripsIncluded.map((t) => t.id));
+  }
 
   return {
     code: payload.code,
@@ -1376,6 +2020,64 @@ export async function sendSessionsToTransferRelay(
     pickupToken,
     uploadToken,
     encrypted: true,
+    deltaTripCount: exported.deltaTripCount,
+    fullTripCount: exported.fullTripCount,
+    skippedUnchangedCount: exported.skippedUnchangedIds.length,
+    deltaPartsSummary: exported.deltaPartsSummary,
+    pendingSnapshots: exported.snapshots,
+    pendingExportedIds: exported.exportedIds,
+    pendingSettingsHash: exported.settingsIncluded ? exported.settingsHash : null,
+    pendingDeletedIds: exported.deletedTripsIncluded.map((t) => t.id),
+  };
+}
+
+export async function checkRelayTransferReceipt(
+  code: string,
+  uploadToken: string
+): Promise<{received: boolean; acknowledgedAt: number | null; expired?: boolean}> {
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-relay/${encodeURIComponent(code)}/receipt`),
+    {headers: {'X-Upload-Token': uploadToken}},
+    10_000
+  );
+  if (res.status === 404 || res.status === 410) {
+    return {received: false, acknowledgedAt: null, expired: true};
+  }
+  if (!res.ok) return {received: false, acknowledgedAt: null};
+  const body = (await res.json().catch(() => ({}))) as {
+    received?: boolean;
+    acknowledgedAt?: number | null;
+    expired?: boolean;
+  };
+  return {
+    received: Boolean(body.received),
+    acknowledgedAt: body.acknowledgedAt ?? null,
+    ...(body.expired ? {expired: true} : {}),
+  };
+}
+
+export async function checkPairingTransferReceipt(
+  pairId: string,
+  uploadToken: string
+): Promise<{received: boolean; acknowledgedAt: number | null; expired?: boolean}> {
+  const res = await fetchWithTimeout(
+    resolveApiUrl(`/api/sync-pair/${encodeURIComponent(pairId)}/receipt`),
+    {headers: {'X-Upload-Token': uploadToken}},
+    10_000
+  );
+  if (res.status === 404 || res.status === 410) {
+    return {received: false, acknowledgedAt: null, expired: true};
+  }
+  if (!res.ok) return {received: false, acknowledgedAt: null};
+  const body = (await res.json().catch(() => ({}))) as {
+    received?: boolean;
+    acknowledgedAt?: number | null;
+    expired?: boolean;
+  };
+  return {
+    received: Boolean(body.received),
+    acknowledgedAt: body.acknowledgedAt ?? null,
+    ...(body.expired ? {expired: true} : {}),
   };
 }
 
@@ -1452,7 +2154,9 @@ async function readHttpErrorMessage(res: Response, fallback: string): Promise<st
 async function downloadSliceWithRetry(
   url: string,
   headers: Record<string, string>,
-  onSliceBytes?: (loaded: number, total: number) => void
+  onSliceBytes?: (loaded: number, total: number) => void,
+  sliceLabel?: string,
+  onRetry?: (note: string) => void
 ): Promise<{buf: ArrayBuffer; totalBytes: number}> {
   let lastErr: Error | null = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1486,6 +2190,9 @@ async function downloadSliceWithRetry(
         throw lastErr;
       }
       if (attempt < 3) {
+        onRetry?.(
+          `Retrying ${sliceLabel || 'transfer chunk'} (attempt ${attempt + 1}/3)…`
+        );
         await new Promise((r) => setTimeout(r, 700 * attempt));
       }
     }
@@ -1498,13 +2205,16 @@ async function downloadArchiveReliable(
   ackUrl: string,
   headers: Record<string, string>,
   expectedBytes: number,
-  onBytes: (loaded: number, total: number) => void
+  onBytes: (loaded: number, total: number, note?: string) => void
 ): Promise<{blob: Blob; encryptedHeader: string | null}> {
   if (expectedBytes > DOWNLOAD_SLICE_BYTES) {
     const chunks: ArrayBuffer[] = [];
     let offset = 0;
     let totalBytes = expectedBytes;
+    let sliceIndex = 0;
     while (offset < totalBytes) {
+      sliceIndex += 1;
+      const totalSlices = Math.max(1, Math.ceil(totalBytes / DOWNLOAD_SLICE_BYTES));
       const sliceLen = Math.min(DOWNLOAD_SLICE_BYTES, totalBytes - offset);
       const sep = baseUrl.includes('?') ? '&' : '?';
       const sliceUrl = `${baseUrl}${sep}offset=${offset}&length=${sliceLen}`;
@@ -1514,6 +2224,10 @@ async function downloadArchiveReliable(
         headers,
         (loaded) => {
           onBytes(Math.min(totalBytes, baseOffset + loaded), totalBytes);
+        },
+        `chunk ${sliceIndex}/${totalSlices}`,
+        (note) => {
+          onBytes(baseOffset, totalBytes, note);
         }
       );
       totalBytes = srvTotal > 0 ? srvTotal : totalBytes;
@@ -1531,7 +2245,7 @@ async function downloadArchiveReliable(
     throw new Error(await readHttpErrorMessage(res, 'Failed downloading encrypted transfer.'));
   }
   const encryptedHeader = res.headers.get('X-WP-Encrypted');
-  const blob = await downloadResponseBlobWithProgress(res, onBytes);
+  const blob = await downloadResponseBlobWithProgress(res, (loaded, total) => onBytes(loaded, total));
   return {blob, encryptedHeader};
 }
 
@@ -1549,6 +2263,11 @@ export async function receiveSessionsFromTransferRelay(
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  deltaUpdatedCount: number;
+  skippedCount: number;
+  conflicts: SyncConflictRecord[];
+  pendingDeletions: DeletedTripTombstone[];
+  missingBaseTripIds: string[];
   transferredBytes: number;
   receivedFiles: SyncReceivedFile[];
 }> {
@@ -1581,13 +2300,14 @@ export async function receiveSessionsFromTransferRelay(
     ackUrl,
     headers,
     0,
-    (loaded, total) => {
+    (loaded, total, note) => {
       const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
       onStatus?.({
         phase: 'downloading',
         pct,
         bytesReceived: loaded,
         totalBytes: total,
+        ...(note ? {note} : {}),
         completedFiles: 0,
         totalFiles: 0,
         receivedFiles: [],
@@ -1754,6 +2474,11 @@ export async function downloadAndImportPairedTransfer(
   restoredSettings: string[];
   newCount: number;
   updatedCount: number;
+  deltaUpdatedCount: number;
+  skippedCount: number;
+  conflicts: SyncConflictRecord[];
+  pendingDeletions: DeletedTripTombstone[];
+  missingBaseTripIds: string[];
   transferredBytes: number;
   receivedFiles: SyncReceivedFile[];
 }> {
@@ -1776,13 +2501,14 @@ export async function downloadAndImportPairedTransfer(
     ackUrl,
     {'X-Pickup-Token': receiveToken},
     expectedBytes,
-    (loaded, total) => {
+    (loaded, total, note) => {
       const pct = total > 0 ? Math.min(55, 2 + Math.round((loaded / total) * 53)) : 30;
       onStatus?.({
         phase: 'downloading',
         pct,
         bytesReceived: loaded,
         totalBytes: total,
+        ...(note ? {note} : {}),
         completedFiles: 0,
         totalFiles: 0,
         receivedFiles: [],
@@ -1865,12 +2591,24 @@ export async function sendSessionsToPairing(
   encryptionKey: string,
   sessionIds: string[],
   options?: ExportArchiveOptions & {
+    waitForReceipt?: boolean;
     onProgress?: (pct: number) => void;
     onStatus?: (info: SyncUploadProgress) => void;
     signal?: AbortSignal;
   }
-): Promise<{bytes: number; totalFiles: number}> {
-  if (sessionIds.length === 0 && !options?.includeSettings) {
+): Promise<{
+  bytes: number;
+  totalFiles: number;
+  deltaTripCount: number;
+  fullTripCount: number;
+  skippedUnchangedCount: number;
+  deltaPartsSummary: string[];
+  pendingSnapshots: Record<string, TripSyncSnapshot>;
+  pendingExportedIds: string[];
+  pendingSettingsHash: string | null;
+  pendingDeletedIds: string[];
+}> {
+  if (sessionIds.length === 0 && !options?.includeSettings && !options?.includeDeletions) {
     throw new Error('Select at least one trip (or include settings) to send.');
   }
   const emit = (info: SyncUploadProgress) => {
@@ -1878,7 +2616,8 @@ export async function sendSessionsToPairing(
     options?.onStatus?.(info);
   };
 
-  const estimate = await estimateArchiveBytes(sessionIds, options);
+  const forceFull = Boolean(options?.forceFull);
+  const estimate = await estimateArchiveBytes(sessionIds, {...options, forceFull});
   if (estimate.totalBytes > MAX_RELAY_ARCHIVE_BYTES) {
     throw new ArchiveTooLargeError(estimate.totalBytes, estimate.hasVideos);
   }
@@ -1886,6 +2625,9 @@ export async function sendSessionsToPairing(
   const exported = await exportSessionsToZipArchive(sessionIds, {
     excludeVideos: options?.excludeVideos,
     includeSettings: options?.includeSettings,
+    includeDeletions: options?.includeDeletions,
+    forceFull,
+    deferMarkSynced: true,
   });
   emit({pct: 12, phase: 'encrypting', bytesSent: 0, totalBytes: exported.blob.size});
   const encryptedBlob = await encryptBlobForTransfer(exported.blob, encryptionKey);
@@ -1931,6 +2673,10 @@ export async function sendSessionsToPairing(
           const bytesSent = Math.min(totalBytes, committedBytes + loaded);
           const pct = Math.min(95, 15 + Math.round((bytesSent / Math.max(1, totalBytes)) * 80));
           emit({pct, phase: 'uploading', bytesSent, totalBytes});
+        },
+        (note) => {
+          const pct = Math.min(95, 15 + Math.round((committedBytes / Math.max(1, totalBytes)) * 80));
+          emit({pct, phase: 'uploading', bytesSent: committedBytes, totalBytes, note});
         }
       );
       committedBytes += chunk.size;
@@ -1952,9 +2698,24 @@ export async function sendSessionsToPairing(
     }
     const finalBytes = doneBody.bytes ?? encryptedBlob.size;
     emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
-    recordBackupTimestamp('relay', sessionIds.length);
-    if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
-    return {bytes: finalBytes, totalFiles: exported.totalFiles};
+    if (!options?.waitForReceipt) {
+      if (exported.exportedIds.length > 0) recordBackupTimestamp('relay', exported.exportedIds.length);
+      if (Object.keys(exported.snapshots).length > 0) saveTripSyncSnapshots(exported.snapshots);
+      if (exported.settingsIncluded && exported.settingsHash) saveLastSyncedSettingsHash(exported.settingsHash);
+      if (exported.deletedTripsIncluded.length > 0) clearDeletedTripTombstones(exported.deletedTripsIncluded.map((t) => t.id));
+    }
+    return {
+      bytes: finalBytes,
+      totalFiles: exported.totalFiles,
+      deltaTripCount: exported.deltaTripCount,
+      fullTripCount: exported.fullTripCount,
+      skippedUnchangedCount: exported.skippedUnchangedIds.length,
+      deltaPartsSummary: exported.deltaPartsSummary,
+      pendingSnapshots: exported.snapshots,
+      pendingExportedIds: exported.exportedIds,
+      pendingSettingsHash: exported.settingsIncluded ? exported.settingsHash : null,
+      pendingDeletedIds: exported.deletedTripsIncluded.map((t) => t.id),
+    };
   }
 
   const res = await uploadBinaryWithProgress(
@@ -1981,9 +2742,24 @@ export async function sendSessionsToPairing(
   }
   const finalBytes = payload.bytes ?? encryptedBlob.size;
   emit({pct: 100, phase: 'done', bytesSent: finalBytes, totalBytes: finalBytes});
-  recordBackupTimestamp('relay', sessionIds.length);
-  if (sessionIds.length > 0) markTripIdsSynced(sessionIds);
-  return {bytes: finalBytes, totalFiles: exported.totalFiles};
+  if (!options?.waitForReceipt) {
+    if (exported.exportedIds.length > 0) recordBackupTimestamp('relay', exported.exportedIds.length);
+    if (Object.keys(exported.snapshots).length > 0) saveTripSyncSnapshots(exported.snapshots);
+    if (exported.settingsIncluded && exported.settingsHash) saveLastSyncedSettingsHash(exported.settingsHash);
+    if (exported.deletedTripsIncluded.length > 0) clearDeletedTripTombstones(exported.deletedTripsIncluded.map((t) => t.id));
+  }
+  return {
+    bytes: finalBytes,
+    totalFiles: exported.totalFiles,
+    deltaTripCount: exported.deltaTripCount,
+    fullTripCount: exported.fullTripCount,
+    skippedUnchangedCount: exported.skippedUnchangedIds.length,
+    deltaPartsSummary: exported.deltaPartsSummary,
+    pendingSnapshots: exported.snapshots,
+    pendingExportedIds: exported.exportedIds,
+    pendingSettingsHash: exported.settingsIncluded ? exported.settingsHash : null,
+    pendingDeletedIds: exported.deletedTripsIncluded.map((t) => t.id),
+  };
 }
 
 

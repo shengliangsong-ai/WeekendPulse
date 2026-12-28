@@ -1,6 +1,7 @@
 import {extractExifFromPhotoFile} from './exifGps';
 import {idbCache} from './indexedDb';
 import {getAppPlatform} from './nativeBridge';
+import {generateTripUuid} from './tripId';
 import type {MediaRecord} from '../types/tracking';
 
 export function pickSupportedVideoMimeType(hasAudio: boolean): string {
@@ -371,7 +372,7 @@ export class InTripCameraController {
 
     const zoomLabel = this.zoomLevel > 1.05 ? ` (${this.zoomLevel.toFixed(1)}×)` : '';
     const record: MediaRecord = {
-      id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: generateTripUuid(),
       trackingId,
       timestamp: Date.now(),
       mediaType: 'photo',
@@ -491,7 +492,7 @@ export class InTripCameraController {
     this.recordedChunks = [];
 
     const record: MediaRecord = {
-      id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: generateTripUuid(),
       trackingId: params.trackingId,
       timestamp: this.recordStartedAt,
       mediaType: 'video',
@@ -545,7 +546,7 @@ export async function importExternalMediaFiles(params: {
     }
 
     const record: MediaRecord = {
-      id: `${isVideo ? 'clip' : 'photo'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: generateTripUuid(),
       trackingId: params.trackingId,
       timestamp,
       mediaType: isVideo ? 'video' : 'photo',

@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeftRight,
   CheckSquare,
   ChevronDown,
@@ -38,13 +39,24 @@ import {
   importGpxFileToTrackingSession,
   importSessionsFromZipArchive,
   importTcxFileToTrackingSession,
+  type SyncConflictRecord,
 } from '../services/syncArchiveService';
 import type {ParsedSyncLink} from '../services/syncCrypto';
 import {
+  computeMediaFingerprints,
+  computePointsHash,
+  computeRecapFingerprint,
+  computeTripConflictDiffs,
+  computeTripMetaHash,
   isTripSynced,
   loadSyncedTripTimestamps,
+  recordDeletedTripTombstones,
+  recordSyncHistoryEntry,
   removeSyncedTripIds,
+  saveTripSyncSnapshots,
+  type DeletedTripTombstone,
 } from '../services/syncSettingsBundle';
+import {generateTripUuid} from '../services/tripId';
 import {
   getBackupReminderState,
   loadLastBackupInfo,
@@ -103,6 +115,10 @@ export function TripsScreen({
   const pendingDeleteTimerRef = useRef<number | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [zipConflicts, setZipConflicts] = useState<SyncConflictRecord[]>([]);
+  const [zipPendingDeletions, setZipPendingDeletions] = useState<DeletedTripTombstone[]>([]);
+  const [zipMissingBaseCount, setZipMissingBaseCount] = useState(0);
+  const [zipConflictOverrides, setZipConflictOverrides] = useState<Record<string, 'local' | 'incoming'>>({});
   const [busyZip, setBusyZip] = useState(false);
   const [includeVideosInTransfer, setIncludeVideosInTransfer] = useState(true);
   const [showManualForm, setShowManualForm] = useState(false);
@@ -188,6 +204,7 @@ export function TripsScreen({
     await Promise.all(
       trips.map((t) => idbCache.deleteTrackingSessionCascade(t.id).catch(() => {}))
     );
+    recordDeletedTripTombstones(trips.map((t) => ({id: t.id, title: t.title})));
     removeSyncedTripIds(trips.map((t) => t.id));
   }, []);
 
@@ -212,6 +229,7 @@ export function TripsScreen({
         for (const t of trips) {
           void idbCache.deleteTrackingSessionCascade(t.id).catch(() => {});
         }
+        recordDeletedTripTombstones(trips.map((t) => ({id: t.id, title: t.title})));
         removeSyncedTripIds(trips.map((t) => t.id));
       }
     };
@@ -277,6 +295,13 @@ export function TripsScreen({
       const res = await exportSessionsToZipArchive(targetIds, {
         excludeVideos: !includeVideosInTransfer,
       });
+      recordSyncHistoryEntry({
+        direction: 'sent',
+        tripCount: res.exportedIds.length,
+        bytes: res.blob.size,
+        settingsIncluded: true,
+        status: 'verified',
+      });
       if (preferShare) {
         const outcome = await shareFileBlob(
           res.blob,
@@ -317,9 +342,25 @@ export function TripsScreen({
     if (!file) return;
     setBusyZip(true);
     setSyncError(null);
+    setZipConflicts([]);
+    setZipPendingDeletions([]);
+    setZipMissingBaseCount(0);
+    setZipConflictOverrides({});
     try {
       const res = await importSessionsFromZipArchive(file);
+      recordSyncHistoryEntry({
+        direction: 'received',
+        tripCount: res.importedSessions.length,
+        deltaCount: res.deltaUpdatedCount,
+        skippedCount: res.skippedCount,
+        bytes: file.size,
+        settingsIncluded: res.restoredSettings.length > 0,
+        status: 'verified',
+      });
       await loadTrips();
+      if (res.conflicts.length > 0) setZipConflicts(res.conflicts);
+      if (res.pendingDeletions.length > 0) setZipPendingDeletions(res.pendingDeletions);
+      if (res.missingBaseTripIds.length > 0) setZipMissingBaseCount(res.missingBaseTripIds.length);
       const dupeLabel =
         res.updatedCount > 0 ? ` (${res.newCount} new, ${res.updatedCount} updated)` : '';
       const settingsLabel =
@@ -335,6 +376,55 @@ export function TripsScreen({
     } finally {
       setBusyZip(false);
     }
+  };
+
+  const handleResolveZipConflict = async (
+    conflict: SyncConflictRecord,
+    choice: 'local' | 'incoming'
+  ) => {
+    const chosen = choice === 'local' ? conflict.localSession : conflict.incomingSession;
+    await idbCache.saveTrackingSession(chosen);
+    const [points, mediaList, savedVideo] = await Promise.all([
+      idbCache.getGpsPointsForSession(chosen.id).catch(() => []),
+      idbCache.getMediaForSession(chosen.id).catch(() => []),
+      idbCache.getVideo(chosen.id).catch(() => null),
+    ]);
+    const [metaHash, pointsHash] = await Promise.all([
+      computeTripMetaHash(chosen),
+      computePointsHash(points),
+    ]);
+    saveTripSyncSnapshots({
+      [chosen.id]: {
+        metaHash,
+        pointsCount: points.length,
+        pointsHash,
+        mediaFingerprints: computeMediaFingerprints(mediaList),
+        recapFingerprint: computeRecapFingerprint(savedVideo),
+        syncedAt: Date.now(),
+      },
+    });
+    setZipConflictOverrides((prev) => ({...prev, [conflict.sessionId]: choice}));
+    await loadTrips();
+    setSyncNotice(
+      choice === 'local'
+        ? `Kept this device’s version of "${conflict.title}".`
+        : `Applied incoming version of "${conflict.title}".`
+    );
+  };
+
+  const handleZipRemoteDeletion = async (
+    tombstone: DeletedTripTombstone,
+    action: 'delete' | 'keep'
+  ) => {
+    if (action === 'delete') {
+      await idbCache.deleteTrackingSessionCascade(tombstone.id);
+      removeSyncedTripIds([tombstone.id]);
+      await loadTrips();
+      setSyncNotice(`Deleted "${tombstone.title || tombstone.id}" from this device.`);
+    } else {
+      setSyncNotice(`Kept "${tombstone.title || tombstone.id}" on this device.`);
+    }
+    setZipPendingDeletions((prev) => prev.filter((t) => t.id !== tombstone.id));
   };
 
   const handleImportGpx = async (files: FileList | null) => {
@@ -467,7 +557,7 @@ export function TripsScreen({
     const durationSec = Math.round(mins * 60);
     const parsedDate = Date.parse(`${manualDate}T09:00:00`);
     const startTime = Number.isFinite(parsedDate) ? parsedDate : Date.now();
-    const id = `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const id = generateTripUuid();
     const meta = getActivityMeta(manualSport);
     const rpe = Number(manualRpe);
 
@@ -1244,6 +1334,137 @@ export function TripsScreen({
           className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
         >
           {syncError}
+        </div>
+      )}
+      {zipMissingBaseCount > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex items-start justify-between gap-2">
+          <span className="inline-flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              <strong>{zipMissingBaseCount} delta update(s) needed a full copy:</strong> Export a
+              full ZIP backup from the other device and import it to restore the complete trip(s).
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setZipMissingBaseCount(0)}
+            className="text-amber-900 hover:bg-amber-100 rounded p-1 shrink-0"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {zipConflicts.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-amber-950 inline-flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              ZIP import: {zipConflicts.length} trip(s) edited on both devices
+            </span>
+            <button
+              type="button"
+              onClick={() => setZipConflicts([])}
+              className="text-[11px] font-semibold text-amber-900 hover:underline"
+            >
+              Done
+            </button>
+          </div>
+          {zipConflicts.map((conflict) => {
+            const activeChoice = zipConflictOverrides[conflict.sessionId] ?? conflict.kept;
+            const diffs = computeTripConflictDiffs(conflict.localSession, conflict.incomingSession);
+            return (
+              <div
+                key={conflict.sessionId}
+                className="rounded-xl border border-amber-200 bg-white px-3 py-2.5 space-y-2"
+              >
+                <div className="font-semibold text-slate-900 truncate">{conflict.title}</div>
+                {diffs.length > 0 && (
+                  <div className="rounded-lg border border-slate-200 overflow-hidden">
+                    <div className="grid grid-cols-[72px_1fr_1fr] gap-1.5 px-2 py-1 bg-slate-100 text-[10px] font-bold uppercase tracking-wide text-slate-600">
+                      <span>Field</span>
+                      <span>This Device</span>
+                      <span>Incoming</span>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {diffs.map((d) => (
+                        <div
+                          key={d.label}
+                          className="grid grid-cols-[72px_1fr_1fr] gap-1.5 px-2 py-1.5 text-[11px]"
+                        >
+                          <span className="font-semibold text-slate-500">{d.label}</span>
+                          <span className={activeChoice === 'local' ? 'font-semibold text-emerald-800' : 'text-slate-700'}>
+                            {d.localValue}
+                          </span>
+                          <span className={activeChoice === 'incoming' ? 'font-semibold text-emerald-800' : 'text-slate-700'}>
+                            {d.incomingValue}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleResolveZipConflict(conflict, 'local')}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                      activeChoice === 'local'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    Keep This Device
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleResolveZipConflict(conflict, 'incoming')}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                      activeChoice === 'incoming'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    Use Incoming
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {zipPendingDeletions.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2 text-xs">
+          <div className="font-bold text-slate-800 inline-flex items-center gap-1.5">
+            <Trash2 className="w-4 h-4 text-rose-600" />
+            Deleted in backup source ({zipPendingDeletions.length})
+          </div>
+          {zipPendingDeletions.map((tomb) => (
+            <div
+              key={tomb.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
+            >
+              <span className="font-semibold text-slate-900 truncate">
+                {tomb.title || tomb.id}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleZipRemoteDeletion(tomb, 'delete')}
+                  className="min-h-[28px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold"
+                >
+                  Delete Here
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleZipRemoteDeletion(tomb, 'keep')}
+                  className="min-h-[28px] px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-semibold"
+                >
+                  Keep
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

@@ -18,6 +18,7 @@ import {
 import {idbCache} from '../services/indexedDb';
 import {loadStoredOfflineMapFeatures} from '../services/offlineMapPackService';
 import {shareFileBlob} from '../services/shareHelper';
+import {generateTripUuid} from '../services/tripId';
 import {
   buildCourseFromWaypoints,
   buildTurnCueCourseGpxXml,
@@ -194,8 +195,9 @@ export function RouteSketcher({sessions, speedUnit, onFollowCourse}: RouteSketch
         heading: null,
       };
     });
+    const sketchedId = generateTripUuid();
     const fakeSession: TrackingSession = {
-      id: `sketched-${Date.now()}`,
+      id: sketchedId,
       title: routeName.trim() || 'Planned Route',
       status: 'COMPLETED',
       startTime: fakeStart,

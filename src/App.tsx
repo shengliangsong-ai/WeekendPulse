@@ -47,6 +47,7 @@ import {
 import {safetyClient} from './services/safetyClient';
 import {trackingSessionController} from './services/sessionManager';
 import {parseSyncLinkInput, type ParsedSyncLink} from './services/syncCrypto';
+import {isTripSynced, loadSyncedTripTimestamps} from './services/syncSettingsBundle';
 import {initYouTubeAuth} from './services/youtubeAuth';
 import type {LiveRoomStateSnapshot} from './types/liveRoom';
 import type {SafetyClientSnapshot, SafetyRole} from './types/safety';
@@ -408,6 +409,29 @@ export default function App() {
     };
   }, []);
 
+  const [unsyncedTripCount, setUnsyncedTripCount] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const refreshUnsyncedCount = async () => {
+      try {
+        const all = await idbCache.getAllTrackingSessions();
+        if (!active) return;
+        const map = loadSyncedTripTimestamps();
+        setUnsyncedTripCount(all.filter((s) => !isTripSynced(s, map)).length);
+      } catch {
+        // Ignore storage read errors
+      }
+    };
+    void refreshUnsyncedCount();
+    const onSyncChanged = () => void refreshUnsyncedCount();
+    window.addEventListener('wp-synced-trips-updated', onSyncChanged);
+    return () => {
+      active = false;
+      window.removeEventListener('wp-synced-trips-updated', onSyncChanged);
+    };
+  }, [activeTab, snapshot.status]);
+
   const handleSessionCompleted = (sessionId: string) => {
     setSelectedTripId(sessionId);
     setActiveTab('trips');
@@ -514,6 +538,14 @@ export default function App() {
                   >
                     <Icon className="w-4 h-4" />
                     <span>{item.label}</span>
+                    {item.id === 'trips' && unsyncedTripCount > 0 && (
+                      <span
+                        title={`${unsyncedTripCount} trip(s) waiting to sync`}
+                        className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono leading-none"
+                      >
+                        {unsyncedTripCount > 99 ? '99+' : unsyncedTripCount}
+                      </span>
+                    )}
                     {item.id === 'live' && isLiveRoomConnected && (
                       liveRoomSnap.unreadCount > 0 ? (
                         <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold font-mono leading-none">
@@ -850,6 +882,14 @@ export default function App() {
                 <Icon
                   className={`w-5 h-5 ${active ? 'text-amber-600' : 'text-slate-400'}`}
                 />
+                {item.id === 'trips' && unsyncedTripCount > 0 && (
+                  <span
+                    title={`${unsyncedTripCount} trip(s) waiting to sync`}
+                    className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center"
+                  >
+                    {unsyncedTripCount > 99 ? '99+' : unsyncedTripCount}
+                  </span>
+                )}
                 {item.id === 'live' && isLiveRoomConnected && (
                   liveRoomSnap.unreadCount > 0 ? (
                     <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center">

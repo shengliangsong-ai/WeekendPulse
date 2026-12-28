@@ -2054,7 +2054,7 @@ export function SafetyModeScreen({
       {/* Benign Album Code Modal (when optional 4-digit PIN is configured) */}
       {pinModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-6"
+          className="mt-4 flex justify-center px-4"
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               setPinModalOpen(false);
@@ -2077,7 +2077,7 @@ export function SafetyModeScreen({
                 setPinInput('');
               }
             }}
-            className="w-full max-w-xs rounded-2xl bg-white p-5 shadow-xl space-y-4"
+            className="w-full max-w-xs rounded-2xl border border-slate-200 bg-white p-5 shadow-md space-y-4"
           >
             <div className="text-center space-y-1">
               <p className="text-base font-semibold text-slate-900">Album Code</p>
