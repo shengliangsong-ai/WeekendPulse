@@ -59,6 +59,57 @@ let cachedAccessToken: string | null = null;
 let cachedUserInfo: {email: string | null; displayName: string | null} | null =
   null;
 
+// Cache authorized-domain check so clicking Connect never flashes a popup that closes immediately
+let cachedDomainAuthorized: boolean | null = null;
+let domainCheckInFlight: Promise<boolean | null> | null = null;
+
+function getCurrentHostname(): string {
+  return typeof window !== 'undefined' && window.location.hostname
+    ? window.location.hostname
+    : '';
+}
+
+export function getYouTubeFirebaseProjectId(): string | null {
+  return firebaseConfig.projectId || null;
+}
+
+export async function checkYouTubeDomainAuthorized(options?: {
+  force?: boolean;
+}): Promise<boolean | null> {
+  if (!configured || !firebaseConfig.apiKey) return null;
+  const host = getCurrentHostname();
+  if (!host) return null;
+  if (!options?.force && cachedDomainAuthorized !== null) {
+    return cachedDomainAuthorized;
+  }
+  if (!options?.force && domainCheckInFlight) {
+    return domainCheckInFlight;
+  }
+
+  const run = (async () => {
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects?key=${encodeURIComponent(firebaseConfig.apiKey)}`
+      );
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as {authorizedDomains?: unknown};
+      if (!Array.isArray(data.authorizedDomains)) return null;
+      const allowed = data.authorizedDomains.some(
+        (d) => typeof d === 'string' && d.toLowerCase() === host.toLowerCase()
+      );
+      cachedDomainAuthorized = allowed;
+      return allowed;
+    } catch {
+      return null;
+    } finally {
+      domainCheckInFlight = null;
+    }
+  })();
+
+  domainCheckInFlight = run;
+  return run;
+}
+
 export function initYouTubeAuth(
   onSignedIn?: (user: User, accessToken: string | null) => void,
   onSignedOut?: () => void
@@ -66,6 +117,8 @@ export function initYouTubeAuth(
   if (!auth) {
     return () => {};
   }
+  // Warm the authorized-domains check in the background so Connect avoids flashing a failing popup.
+  void checkYouTubeDomainAuthorized();
   return onAuthStateChanged(auth, (user) => {
     if (user) {
       cachedUserInfo = {
@@ -86,6 +139,20 @@ export function initYouTubeAuth(
   });
 }
 
+export class YouTubeUnauthorizedDomainError extends Error {
+  readonly domain: string;
+  readonly projectId: string | null;
+  constructor(domain: string, projectId: string | null = null) {
+    const projectLabel = projectId ? ` project "${projectId}"` : '';
+    super(
+      `This domain (${domain}) isn't authorized in Firebase${projectLabel} yet. Add "${domain}" under Authentication → Settings → Authorized domains, then click Re-check.`
+    );
+    this.name = 'YouTubeUnauthorizedDomainError';
+    this.domain = domain;
+    this.projectId = projectId;
+  }
+}
+
 export async function signInForYouTube(): Promise<{
   user: User;
   accessToken: string;
@@ -95,6 +162,11 @@ export async function signInForYouTube(): Promise<{
       'YouTube upload sign-in is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, VITE_FIREBASE_PROJECT_ID, and VITE_FIREBASE_APP_ID in Secrets, or paste a YouTube URL manually below.'
     );
   }
+  // Synchronously fail before opening a popup if the prefetched check already confirmed this domain is blocked.
+  if (cachedDomainAuthorized === false) {
+    const host = getCurrentHostname() || 'this domain';
+    throw new YouTubeUnauthorizedDomainError(host, firebaseConfig.projectId || null);
+  }
   isSigningIn = true;
   try {
     const result = await signInWithPopup(auth, provider);
@@ -102,12 +174,37 @@ export async function signInForYouTube(): Promise<{
     if (!credential?.accessToken) {
       throw new Error('Could not obtain a YouTube OAuth access token from Google.');
     }
+    cachedDomainAuthorized = true;
     cachedAccessToken = credential.accessToken;
     cachedUserInfo = {
       email: result.user.email,
       displayName: result.user.displayName,
     };
     return {user: result.user, accessToken: cachedAccessToken};
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as {code?: unknown}).code ?? '')
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      cachedDomainAuthorized = false;
+      const host = getCurrentHostname() || 'this domain';
+      throw new YouTubeUnauthorizedDomainError(host, firebaseConfig.projectId || null);
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Your browser blocked the Google sign-in window. Please allow sign-in windows for this site and click Connect again.'
+      );
+    }
+    if (
+      code === 'auth/popup-closed-by-user' ||
+      code === 'auth/cancelled-popup-request'
+    ) {
+      throw new Error(
+        'Google sign-in closed before finishing. If it closed immediately, verify this domain is added in Firebase Authentication → Settings → Authorized domains and Google sign-in is allowed.'
+      );
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }
@@ -289,10 +386,16 @@ export async function uploadVideoToYouTube({
     tags && tags.length > 0
       ? tags.map((t) => t.trim()).filter(Boolean).slice(0, 15)
       : ['Weekend Pulse', 'GPS Track', 'Outdoor Activity'];
+  const cleanDescription = description
+    .replace(/\r\n/g, '\n')
+    .replace(/</g, '‹')
+    .replace(/>/g, '›')
+    .trim()
+    .slice(0, 4500);
   const metadata = {
     snippet: {
       title: title.slice(0, 100),
-      description: description.slice(0, 4500),
+      description: cleanDescription,
       tags: cleanTags,
       categoryId: '17', // Sports
     },

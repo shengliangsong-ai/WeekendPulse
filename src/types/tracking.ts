@@ -59,6 +59,8 @@ export interface TrackingSession {
   youtubeUrl?: string;
   youtubeVideoId?: string;
   youtubeTitle?: string;
+  youtubeDescription?: string;
+  youtubeTags?: string[];
   notes?: string;
   activityType?: ActivityType;
   gearId?: string;
@@ -251,6 +253,12 @@ export interface StorageQuotaInfo {
   persisted?: boolean;
 }
 
+export type SoundtrackMood =
+  | 'warm-ambient'
+  | 'upbeat-pulse'
+  | 'acoustic-calm'
+  | 'trail-cinema';
+
 export interface VideoExportConfig {
   pacingMode: 'time-scale' | 'fixed';
   timeScale: number; // Fast-forward multiplier (default 100x)
@@ -262,6 +270,9 @@ export interface VideoExportConfig {
   photoHoldSec: 2 | 3 | 4;
   includeSoundtrack: boolean;
   includeClipAudio?: boolean;
+  soundtrackMood?: SoundtrackMood;
+  musicVolume?: number; // 0.0 to 1.0 (default 0.35)
+  clipAudioVolume?: number; // 0.0 to 1.0 (default 0.85)
   audioFile?: File | null;
   preferMp4: boolean;
   maxFileSizeMb?: number | null;

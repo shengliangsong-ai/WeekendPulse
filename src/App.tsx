@@ -31,6 +31,9 @@ const SafetyModeScreen = lazy(() =>
 const SettingsScreen = lazy(() =>
   import('./components/SettingsScreen').then((m) => ({default: m.SettingsScreen}))
 );
+const LegalPage = lazy(() =>
+  import('./components/LegalPage').then((m) => ({default: m.LegalPage}))
+);
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import {formatElapsedClock} from './services/gpsFilter';
 import {idbCache} from './services/indexedDb';
@@ -68,7 +71,18 @@ const DEFAULT_PREFS: UserPreferences = {
   maxDurationHours: 3,
 };
 
+function readLegalRouteFromLocation(): 'privacy' | 'terms' | null {
+  if (typeof window === 'undefined') return null;
+  const p = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+  if (p === '/privacy') return 'privacy';
+  if (p === '/terms') return 'terms';
+  return null;
+}
+
 export default function App() {
+  const [legalRoute, setLegalRoute] = useState<'privacy' | 'terms' | null>(() =>
+    readLegalRouteFromLocation()
+  );
   const [initialSyncLink, setInitialSyncLink] = useState<ParsedSyncLink | null>(() => {
     if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
@@ -455,6 +469,28 @@ export default function App() {
     {id: 'media', label: 'Media', icon: Camera},
     {id: 'settings', label: 'Settings', icon: Settings},
   ];
+
+  useEffect(() => {
+    const onPopState = () => setLegalRoute(readLegalRouteFromLocation());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  if (legalRoute) {
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+        <LegalPage
+          kind={legalRoute}
+          onBack={() => {
+            if (typeof window !== 'undefined') {
+              window.history.pushState({}, '', '/');
+            }
+            setLegalRoute(null);
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-10">

@@ -1418,6 +1418,33 @@ export function SettingsScreen({prefs, onUpdatePrefs}: SettingsScreenProps) {
             </a>
           </div>
         </div>
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>Legal &amp; Google API Disclosures</span>
+          <div className="flex items-center gap-4">
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                window.history.pushState({}, '', '/privacy');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+              }}
+              className="font-semibold text-slate-800 hover:text-amber-700 hover:underline"
+            >
+              Privacy Policy
+            </a>
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                window.history.pushState({}, '', '/terms');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+              }}
+              className="font-semibold text-slate-800 hover:text-amber-700 hover:underline"
+            >
+              Terms of Service
+            </a>
+          </div>
+        </div>
       </section>
     </div>
   );

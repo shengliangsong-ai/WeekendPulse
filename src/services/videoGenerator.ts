@@ -10,10 +10,22 @@ import {loadStoredOfflineMapFeatures} from './offlineMapPackService';
 import type {
   GpsPointRecord,
   MediaRecord,
+  SoundtrackMood,
   SpeedUnit,
   TrackingSession,
   VideoExportConfig,
 } from '../types/tracking';
+
+export const SOUNDTRACK_MOODS: Array<{
+  id: SoundtrackMood;
+  label: string;
+  description: string;
+}> = [
+  {id: 'warm-ambient', label: 'Warm Ambient', description: 'Soft cycling chords'},
+  {id: 'upbeat-pulse', label: 'Upbeat Pulse', description: 'Energetic tempo & bass pulse'},
+  {id: 'acoustic-calm', label: 'Acoustic Calm', description: 'Gentle plucked arpeggios'},
+  {id: 'trail-cinema', label: 'Trail Cinema', description: 'Wide atmospheric swells'},
+];
 
 export interface GeneratedVideoResult {
   blob: Blob;
@@ -26,6 +38,8 @@ export interface GeneratedVideoResult {
 export interface RecapVideoOptions {
   audioFile?: File | null;
   includeSoundtrack?: boolean;
+  soundtrackMood?: SoundtrackMood;
+  musicVolume?: number; // 0..1
   preferMp4?: boolean;
 }
 
@@ -60,6 +74,243 @@ function getSupportedMimeType(hasAudio: boolean, preferMp4 = true): string {
   return '';
 }
 
+function clampVolume(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.min(1, value));
+}
+
+function scheduleSoundtrackMood(
+  audioCtx: AudioContext,
+  masterGain: GainNode,
+  durationSec: number,
+  mood: SoundtrackMood
+): OscillatorNode[] {
+  const scheduledOscs: OscillatorNode[] = [];
+  const startTime = audioCtx.currentTime;
+
+  if (mood === 'upbeat-pulse') {
+    const chords = [
+      [130.81, 261.63, 329.63, 392.0], // C
+      [146.83, 293.66, 349.23, 440.0], // Dm
+      [164.81, 329.63, 392.0, 493.88], // Em
+      [174.61, 349.23, 440.0, 523.25], // F
+    ];
+    const beatSec = 0.5; // 120 BPM
+    const totalBeats = Math.ceil((durationSec + 1) / beatSec);
+    for (let beat = 0; beat < totalBeats; beat++) {
+      const bar = Math.floor(beat / 4);
+      const chord = chords[bar % chords.length];
+      const t = startTime + beat * beatSec;
+
+      // Bass pulse on every beat
+      const bass = audioCtx.createOscillator();
+      const bassGain = audioCtx.createGain();
+      bass.type = 'triangle';
+      bass.frequency.setValueAtTime(chord[0], t);
+      bassGain.gain.setValueAtTime(0.0001, t);
+      bassGain.gain.linearRampToValueAtTime(beat % 2 === 0 ? 0.24 : 0.14, t + 0.02);
+      bassGain.gain.exponentialRampToValueAtTime(0.01, t + beatSec * 0.85);
+      bass.connect(bassGain);
+      bassGain.connect(masterGain);
+      bass.start(t);
+      bass.stop(t + beatSec * 0.9);
+      scheduledOscs.push(bass);
+
+      // Arpeggiated bright upper note
+      const arpNote = chord[1 + (beat % 3)];
+      const arp = audioCtx.createOscillator();
+      const arpGain = audioCtx.createGain();
+      arp.type = 'sine';
+      arp.frequency.setValueAtTime(arpNote, t + 0.01);
+      arpGain.gain.setValueAtTime(0.0001, t + 0.01);
+      arpGain.gain.linearRampToValueAtTime(0.11, t + 0.04);
+      arpGain.gain.exponentialRampToValueAtTime(0.005, t + beatSec * 0.72);
+      arp.connect(arpGain);
+      arpGain.connect(masterGain);
+      arp.start(t + 0.01);
+      arp.stop(t + beatSec * 0.8);
+      scheduledOscs.push(arp);
+    }
+    return scheduledOscs;
+  }
+
+  if (mood === 'acoustic-calm') {
+    const chords = [
+      [196.0, 246.94, 293.66, 392.0], // G
+      [164.81, 196.0, 246.94, 329.63], // Em
+      [130.81, 196.0, 261.63, 329.63], // C
+      [146.83, 220.0, 293.66, 369.99], // D
+    ];
+    const stepSec = 0.65;
+    const totalSteps = Math.ceil((durationSec + 1) / stepSec);
+    for (let step = 0; step < totalSteps; step++) {
+      const chord = chords[Math.floor(step / 4) % chords.length];
+      const t = startTime + step * stepSec;
+      const freq = chord[step % chord.length];
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(step % 4 === 0 ? 0.19 : 0.12, t + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.008, t + stepSec * 1.6);
+      osc.connect(gain);
+      gain.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + stepSec * 1.7);
+      scheduledOscs.push(osc);
+    }
+    return scheduledOscs;
+  }
+
+  if (mood === 'trail-cinema') {
+    const chords = [
+      [110.0, 164.81, 220.0, 261.63, 329.63], // Am
+      [87.31, 174.61, 220.0, 261.63, 349.23], // F
+      [130.81, 196.0, 261.63, 329.63, 392.0], // C
+      [98.0, 146.83, 196.0, 246.94, 293.66], // G
+    ];
+    const barSec = 3.2;
+    const barsCount = Math.ceil((durationSec + 1) / barSec);
+    for (let bar = 0; bar < barsCount; bar++) {
+      const chord = chords[bar % chords.length];
+      const barStart = startTime + bar * barSec;
+      chord.forEach((freq, noteIdx) => {
+        const osc = audioCtx.createOscillator();
+        const noteGain = audioCtx.createGain();
+        osc.type = noteIdx === 0 ? 'sawtooth' : 'sine';
+        osc.frequency.setValueAtTime(freq, barStart);
+        noteGain.gain.setValueAtTime(0.0001, barStart);
+        noteGain.gain.linearRampToValueAtTime(
+          noteIdx === 0 ? 0.045 : 0.075,
+          barStart + barSec * 0.42
+        );
+        noteGain.gain.exponentialRampToValueAtTime(0.008, barStart + barSec);
+        osc.connect(noteGain);
+        noteGain.connect(masterGain);
+        osc.start(barStart);
+        osc.stop(barStart + barSec + 0.08);
+        scheduledOscs.push(osc);
+      });
+    }
+    return scheduledOscs;
+  }
+
+  // Default: warm-ambient (Cmaj7 -> Am9 -> Fmaj7 -> G6)
+  const chords = [
+    [261.63, 329.63, 392.0, 493.88],
+    [220.0, 261.63, 329.63, 493.88],
+    [174.61, 261.63, 329.63, 440.0],
+    [196.0, 293.66, 392.0, 493.88],
+  ];
+  const barSec = 2.0;
+  const barsCount = Math.ceil((durationSec + 1) / barSec);
+  for (let bar = 0; bar < barsCount; bar++) {
+    const chord = chords[bar % chords.length];
+    const barStart = startTime + bar * barSec;
+    chord.forEach((freq, noteIdx) => {
+      const osc = audioCtx.createOscillator();
+      const noteGain = audioCtx.createGain();
+      osc.type = noteIdx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, barStart);
+      noteGain.gain.setValueAtTime(0.0001, barStart);
+      noteGain.gain.linearRampToValueAtTime(
+        noteIdx === 0 ? 0.16 : 0.08,
+        barStart + 0.18
+      );
+      noteGain.gain.exponentialRampToValueAtTime(0.02, barStart + barSec - 0.05);
+      osc.connect(noteGain);
+      noteGain.connect(masterGain);
+      osc.start(barStart);
+      osc.stop(barStart + barSec);
+      scheduledOscs.push(osc);
+    });
+  }
+  return scheduledOscs;
+}
+
+/**
+ * Plays a short in-browser preview of a built-in soundtrack mood or custom audio file.
+ */
+export async function previewSoundtrack(options: {
+  mood: SoundtrackMood;
+  volume?: number;
+  audioFile?: File | null;
+  previewSec?: number;
+  onEnded?: () => void;
+}): Promise<{stop: () => void}> {
+  const AudioCtx =
+    typeof window !== 'undefined'
+      ? window.AudioContext ||
+        (window as unknown as {webkitAudioContext?: typeof AudioContext})
+          .webkitAudioContext
+      : undefined;
+  if (!AudioCtx) {
+    throw new Error('Audio preview is unavailable in this browser.');
+  }
+  const durationSec = options.previewSec ?? 8;
+  const targetGain = Math.max(0.001, clampVolume(options.volume, 0.35));
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+  const masterGain = audioCtx.createGain();
+  masterGain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+  masterGain.gain.exponentialRampToValueAtTime(targetGain, audioCtx.currentTime + 0.25);
+  masterGain.gain.setValueAtTime(
+    targetGain,
+    Math.max(audioCtx.currentTime + 0.3, audioCtx.currentTime + durationSec - 0.6)
+  );
+  masterGain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationSec);
+  masterGain.connect(audioCtx.destination);
+
+  let sourceNode: AudioBufferSourceNode | null = null;
+  let scheduledOscs: OscillatorNode[] = [];
+  let decodedCustom = false;
+
+  if (options.audioFile) {
+    try {
+      const arrBuf = await options.audioFile.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(arrBuf);
+      sourceNode = audioCtx.createBufferSource();
+      sourceNode.buffer = decoded;
+      sourceNode.loop = true;
+      sourceNode.connect(masterGain);
+      sourceNode.start(audioCtx.currentTime);
+      decodedCustom = true;
+    } catch {
+      decodedCustom = false;
+    }
+  }
+  if (!decodedCustom) {
+    scheduledOscs = scheduleSoundtrackMood(audioCtx, masterGain, durationSec, options.mood);
+  }
+
+  let stopped = false;
+  let timer = 0;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    window.clearTimeout(timer);
+    try {
+      sourceNode?.stop();
+    } catch {
+      // ignore
+    }
+    scheduledOscs.forEach((osc) => {
+      try {
+        osc.stop();
+      } catch {
+        // ignore
+      }
+    });
+    void audioCtx.close().catch(() => {});
+    options.onEnded?.();
+  };
+  timer = window.setTimeout(stop, durationSec * 1000 + 80);
+  return {stop};
+}
+
 async function setupRecapAudioStream(
   durationSec: number,
   options?: RecapVideoOptions
@@ -67,7 +318,8 @@ async function setupRecapAudioStream(
   audioTrack: MediaStreamTrack | null;
   cleanup: () => void;
 }> {
-  if (options?.includeSoundtrack === false && !options?.audioFile) {
+  const targetGain = clampVolume(options?.musicVolume, 0.32);
+  if ((options?.includeSoundtrack === false && !options?.audioFile) || targetGain <= 0.001) {
     return {audioTrack: null, cleanup: () => {}};
   }
   const AudioCtx =
@@ -82,7 +334,7 @@ async function setupRecapAudioStream(
 
   let audioCtx: AudioContext | null = null;
   let sourceNode: AudioBufferSourceNode | null = null;
-  const scheduledOscs: OscillatorNode[] = [];
+  let scheduledOscs: OscillatorNode[] = [];
 
   try {
     audioCtx = new AudioCtx();
@@ -92,8 +344,8 @@ async function setupRecapAudioStream(
     const dest = audioCtx.createMediaStreamDestination();
     const masterGain = audioCtx.createGain();
     masterGain.gain.setValueAtTime(0.001, audioCtx.currentTime);
-    masterGain.gain.exponentialRampToValueAtTime(0.32, audioCtx.currentTime + 0.6);
-    masterGain.gain.setValueAtTime(0.32, Math.max(audioCtx.currentTime + 0.8, audioCtx.currentTime + durationSec - 0.8));
+    masterGain.gain.exponentialRampToValueAtTime(targetGain, audioCtx.currentTime + 0.6);
+    masterGain.gain.setValueAtTime(targetGain, Math.max(audioCtx.currentTime + 0.8, audioCtx.currentTime + durationSec - 0.8));
     masterGain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + durationSec + 0.25);
     masterGain.connect(dest);
 
@@ -114,38 +366,12 @@ async function setupRecapAudioStream(
     }
 
     if (!decodedCustom) {
-      // Built-in warm cycling ambient chord pulse progression (Cmaj7 -> Am9 -> Fmaj7 -> G6)
-      const chords = [
-        [261.63, 329.63, 392.0, 493.88],
-        [220.0, 261.63, 329.63, 493.88],
-        [174.61, 261.63, 329.63, 440.0],
-        [196.0, 293.66, 392.0, 493.88],
-      ];
-      const barSec = 2.0;
-      const startTime = audioCtx.currentTime;
-      const barsCount = Math.ceil((durationSec + 1) / barSec);
-
-      for (let bar = 0; bar < barsCount; bar++) {
-        const chord = chords[bar % chords.length];
-        const barStart = startTime + bar * barSec;
-        chord.forEach((freq, noteIdx) => {
-          const osc = audioCtx!.createOscillator();
-          const noteGain = audioCtx!.createGain();
-          osc.type = noteIdx === 0 ? 'triangle' : 'sine';
-          osc.frequency.setValueAtTime(freq, barStart);
-          noteGain.gain.setValueAtTime(0.0001, barStart);
-          noteGain.gain.linearRampToValueAtTime(
-            noteIdx === 0 ? 0.16 : 0.08,
-            barStart + 0.18
-          );
-          noteGain.gain.exponentialRampToValueAtTime(0.02, barStart + barSec - 0.05);
-          osc.connect(noteGain);
-          noteGain.connect(masterGain);
-          osc.start(barStart);
-          osc.stop(barStart + barSec);
-          scheduledOscs.push(osc);
-        });
-      }
+      scheduledOscs = scheduleSoundtrackMood(
+        audioCtx,
+        masterGain,
+        durationSec,
+        options?.soundtrackMood ?? 'warm-ambient'
+      );
     }
 
     const audioTrack = dest.stream.getAudioTracks()[0] ?? null;
@@ -576,6 +802,208 @@ export function buildYouTubeChapters(
   return lines.map((l) => `${formatChapterTimestamp(l.sec)} ${l.label}`).join('\n');
 }
 
+function sanitizeAngleBrackets(text: string): string {
+  return text.replace(/</g, '‹').replace(/>/g, '›');
+}
+
+/**
+ * Builds a complete, YouTube-ready trip description block including trip date,
+ * route, stats, highlights, notes, video chapters, and hashtags.
+ */
+export function buildTripVideoDescription(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  mediaList: MediaRecord[],
+  config: Pick<VideoExportConfig, 'pacingMode' | 'timeScale' | 'durationSec' | 'photoHoldSec'>,
+  speedUnit: SpeedUnit,
+  activityLabel?: string
+): string {
+  const startDate = new Date(session.startTime);
+  const dateStr = startDate.toLocaleDateString([], {
+    weekday: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+  const startTimeStr = startDate.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const endTimeStr = session.endTime
+    ? new Date(session.endTime).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '';
+
+  const lines: string[] = [];
+  lines.push(session.title.trim() || 'Trip Recap');
+
+  const metaParts: string[] = [];
+  if (activityLabel?.trim()) metaParts.push(activityLabel.trim());
+  metaParts.push(endTimeStr ? `${dateStr} (${startTimeStr} – ${endTimeStr})` : `${dateStr} at ${startTimeStr}`);
+  lines.push(metaParts.join(' · '));
+
+  const startAddr = session.startAddress?.trim();
+  const endAddr = session.endAddress?.trim();
+  if (startAddr && endAddr && startAddr !== endAddr) {
+    lines.push(`Route: ${startAddr} -> ${endAddr}`);
+  } else if (startAddr || endAddr) {
+    lines.push(`Location: ${startAddr || endAddr}`);
+  }
+
+  const statLines: string[] = [];
+  statLines.push(
+    `• Distance: ${formatDistance(session.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`
+  );
+  const movingSec =
+    typeof session.movingDurationSec === 'number' &&
+    session.movingDurationSec > 0 &&
+    Math.abs(session.movingDurationSec - session.totalDurationSec) >= 30
+      ? ` (Moving: ${formatElapsedClock(session.movingDurationSec)})`
+      : '';
+  statLines.push(`• Duration: ${formatElapsedClock(session.totalDurationSec)}${movingSec}`);
+  const maxSpeedPart =
+    session.maximumSpeedMps > 0
+      ? ` · Max ${formatSpeed(session.maximumSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`
+      : '';
+  statLines.push(
+    `• Speed: Avg ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}${maxSpeedPart}`
+  );
+  if (session.elevationGainM > 0 || session.elevationLossM > 0) {
+    statLines.push(
+      `• Elevation: +${formatElevation(session.elevationGainM, speedUnit)} / -${formatElevation(session.elevationLossM, speedUnit)}`
+    );
+  }
+  const photoCount = mediaList.filter((m) => m.mediaType !== 'video').length;
+  const clipCount = mediaList.filter((m) => m.mediaType === 'video').length;
+  if (photoCount > 0 || clipCount > 0) {
+    const parts: string[] = [];
+    if (photoCount > 0) parts.push(`${photoCount} photo${photoCount === 1 ? '' : 's'}`);
+    if (clipCount > 0) parts.push(`${clipCount} video clip${clipCount === 1 ? '' : 's'}`);
+    statLines.push(`• Media: ${parts.join(', ')}`);
+  }
+  if (typeof session.caloriesEst === 'number' && session.caloriesEst > 0) {
+    statLines.push(`• Calories: ~${Math.round(session.caloriesEst)} kcal`);
+  }
+  if (typeof session.avgHeartRateBpm === 'number' && session.avgHeartRateBpm > 0) {
+    const maxHr =
+      typeof session.maxHeartRateBpm === 'number' && session.maxHeartRateBpm > 0
+        ? ` (Max ${Math.round(session.maxHeartRateBpm)} bpm)`
+        : '';
+    statLines.push(`• Heart Rate: Avg ${Math.round(session.avgHeartRateBpm)} bpm${maxHr}`);
+  }
+
+  lines.push('', 'Trip Stats', ...statLines);
+
+  if (session.notes?.trim()) {
+    lines.push('', session.notes.trim().slice(0, 1200));
+  }
+
+  const chapters = buildYouTubeChapters(session, points, mediaList, config);
+  if (chapters) {
+    lines.push('', 'Chapters:', chapters);
+  }
+
+  const activityTag = activityLabel
+    ? activityLabel.replace(/[^A-Za-z0-9]/g, '')
+    : '';
+  const hashtags = ['#WeekendPulse', '#GPSTrack', activityTag ? `#${activityTag}` : '']
+    .filter(Boolean)
+    .join(' ');
+  lines.push('', `Tracked with Weekend Pulse`, hashtags);
+
+  return sanitizeAngleBrackets(lines.join('\n')).slice(0, 4500);
+}
+
+/**
+ * Builds a tailored, YouTube-ready description for publishing an original video clip
+ * captured or imported during a trip.
+ */
+export function buildOriginalClipYouTubeDescription(
+  session: TrackingSession,
+  clip: MediaRecord,
+  clipIndex: number,
+  totalClips: number,
+  speedUnit: SpeedUnit,
+  activityLabel?: string
+): string {
+  const clipDate = new Date(clip.timestamp);
+  const dateStr = clipDate.toLocaleDateString([], {
+    weekday: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+  const timeStr = clipDate.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const clipTitle =
+    clip.caption?.trim() ||
+    `${session.title.trim() || 'Trip'} — Clip ${clipIndex + 1}${totalClips > 1 ? ` of ${totalClips}` : ''}`;
+
+  const lines: string[] = [clipTitle];
+  const metaParts: string[] = [];
+  if (activityLabel?.trim()) metaParts.push(activityLabel.trim());
+  metaParts.push(`Recorded ${dateStr} at ${timeStr}`);
+  if (typeof clip.durationSec === 'number' && clip.durationSec > 0) {
+    metaParts.push(`Length ${formatElapsedClock(Math.round(clip.durationSec))}`);
+  }
+  lines.push(metaParts.join(' · '));
+
+  if (
+    typeof clip.latitude === 'number' &&
+    typeof clip.longitude === 'number' &&
+    Number.isFinite(clip.latitude) &&
+    Number.isFinite(clip.longitude)
+  ) {
+    const locPrefix = session.startAddress?.trim()
+      ? `${session.startAddress.trim()} · `
+      : '';
+    lines.push(`Location: ${locPrefix}${clip.latitude.toFixed(5)}, ${clip.longitude.toFixed(5)}`);
+  } else if (session.startAddress?.trim()) {
+    lines.push(`Location: ${session.startAddress.trim()}`);
+  }
+
+  if (clip.caption?.trim()) {
+    lines.push('', clip.caption.trim().slice(0, 600));
+  }
+
+  const tripStats: string[] = [
+    `• Trip: ${session.title.trim() || 'Weekend Pulse Trip'}`,
+    `• Distance: ${formatDistance(session.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+    `• Total Time: ${formatElapsedClock(session.totalDurationSec)}`,
+    `• Avg Speed: ${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`,
+  ];
+  if (session.elevationGainM > 0 || session.elevationLossM > 0) {
+    tripStats.push(
+      `• Elevation: +${formatElevation(session.elevationGainM, speedUnit)} / -${formatElevation(session.elevationLossM, speedUnit)}`
+    );
+  }
+  lines.push('', 'Trip Context', ...tripStats);
+
+  if (session.notes?.trim()) {
+    lines.push('', session.notes.trim().slice(0, 800));
+  }
+
+  const activityTag = activityLabel
+    ? activityLabel.replace(/[^A-Za-z0-9]/g, '')
+    : '';
+  const hashtags = [
+    '#WeekendPulse',
+    '#GPSTrack',
+    '#TripClip',
+    activityTag ? `#${activityTag}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  lines.push('', 'Captured with Weekend Pulse', hashtags);
+
+  return sanitizeAngleBrackets(lines.join('\n')).slice(0, 4500);
+}
+
 function getRouteGradientColor(t: number): string {
   const c = Math.max(0, Math.min(1, t));
   // Emerald (#10B981) -> Amber (#F59E0B) -> Rose (#E11D48)
@@ -818,8 +1246,11 @@ export async function generateSessionMemoryVideo(
     };
   };
 
+  const clipVolumeTarget = clampVolume(config.clipAudioVolume, 0.85);
   const {audioTrack, cleanup: cleanupAudio} = await setupRecapAudioStream(durationSec, {
     includeSoundtrack: config.includeSoundtrack,
+    soundtrackMood: config.soundtrackMood ?? 'warm-ambient',
+    musicVolume: config.musicVolume ?? 0.35,
     audioFile: config.audioFile ?? null,
     preferMp4: config.preferMp4,
   });
@@ -1200,7 +1631,7 @@ export async function generateSessionMemoryVideo(
       if (clipGainById.size > 0 && clipAudioCtx) {
         const activeId = activeMedia?.record.mediaType === 'video' ? activeMedia.record.id : null;
         for (const [id, gainNode] of clipGainById.entries()) {
-          const target = id === activeId ? 0.85 : 0;
+          const target = id === activeId ? clipVolumeTarget : 0;
           if (Math.abs(gainNode.gain.value - target) > 0.01) {
             gainNode.gain.setTargetAtTime(target, clipAudioCtx.currentTime, 0.08);
           }

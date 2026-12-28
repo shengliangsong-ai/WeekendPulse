@@ -297,3 +297,252 @@ export async function downloadTripStoryCardPng(
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   return 'downloaded';
 }
+
+/**
+ * Captures the currently displayed frame of a <video> element as a crisp 1280x720 JPEG thumbnail (<2 MB).
+ */
+export async function captureVideoFrameThumbnail(videoEl: HTMLVideoElement): Promise<Blob> {
+  const W = 1280;
+  const H = 720;
+  const srcW = videoEl.videoWidth || 0;
+  const srcH = videoEl.videoHeight || 0;
+  if (!srcW || !srcH) {
+    throw new Error('Wait for the video preview to load (or scrub to a frame) first.');
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D is unavailable on this device.');
+
+  ctx.fillStyle = '#0F172A';
+  ctx.fillRect(0, 0, W, H);
+  const scale = srcW >= srcH ? Math.max(W / srcW, H / srcH) : Math.min(W / srcW, H / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  ctx.drawImage(videoEl, (W - drawW) / 2, (H - drawH) / 2, drawW, drawH);
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Could not capture frame from video.'));
+      },
+      'image/jpeg',
+      0.88
+    );
+  });
+}
+
+/**
+ * Renders a crisp 1280x720 (16:9 YouTube thumbnail ratio) JPEG card straight from trip route & stats.
+ */
+export async function exportYouTubeThumbnailJpeg(
+  session: TrackingSession,
+  points: GpsPointRecord[],
+  speedUnit: SpeedUnit
+): Promise<Blob> {
+  const W = 1280;
+  const H = 720;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D is unavailable on this device.');
+
+  const actType = inferActivityType(session);
+  const meta = getActivityMeta(actType);
+  const movingSec = session.movingDurationSec ?? session.totalDurationSec;
+
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#0F172A');
+  bg.addColorStop(0.55, '#111827');
+  bg.addColorStop(1, '#1E293B');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const glow = ctx.createRadialGradient(W * 0.72, H * 0.48, 30, W * 0.72, H * 0.48, 380);
+  glow.addColorStop(0, 'rgba(249, 115, 22, 0.25)');
+  glow.addColorStop(1, 'rgba(249, 115, 22, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.07)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x <= W; x += 80) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+  }
+  for (let y = 0; y <= H; y += 80) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+
+  const valid = points.filter((p) => Number.isFinite(p.latitude) && Number.isFinite(p.longitude));
+  if (valid.length >= 2) {
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (const p of valid) {
+      if (p.latitude < minLat) minLat = p.latitude;
+      if (p.latitude > maxLat) maxLat = p.latitude;
+      if (p.longitude < minLng) minLng = p.longitude;
+      if (p.longitude > maxLng) maxLng = p.longitude;
+    }
+    const latSpan = Math.max(maxLat - minLat, 0.0008);
+    const lngSpan = Math.max(maxLng - minLng, 0.0008);
+    const boxX = 680;
+    const boxY = 84;
+    const boxW = 520;
+    const boxH = 552;
+    const pad = 42;
+    const scale = Math.min((boxW - pad * 2) / lngSpan, (boxH - pad * 2) / latSpan);
+    const offsetX = boxX + (boxW - lngSpan * scale) / 2;
+    const offsetY = boxY + (boxH - latSpan * scale) / 2;
+
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    const drawPath = () => {
+      ctx.beginPath();
+      valid.forEach((p, idx) => {
+        const x = offsetX + (p.longitude - minLng) * scale;
+        const y = offsetY + (maxLat - p.latitude) * scale;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+    };
+
+    drawPath();
+    ctx.strokeStyle = 'rgba(249, 115, 22, 0.32)';
+    ctx.lineWidth = 22;
+    ctx.stroke();
+
+    drawPath();
+    ctx.strokeStyle = '#F97316';
+    ctx.lineWidth = 8;
+    ctx.stroke();
+
+    const first = valid[0];
+    const last = valid[valid.length - 1];
+    ctx.beginPath();
+    ctx.arc(
+      offsetX + (first.longitude - minLng) * scale,
+      offsetY + (maxLat - first.latitude) * scale,
+      11,
+      0,
+      Math.PI * 2
+    );
+    ctx.fillStyle = '#10B981';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#0F172A';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(
+      offsetX + (last.longitude - minLng) * scale,
+      offsetY + (maxLat - last.latitude) * scale,
+      11,
+      0,
+      Math.PI * 2
+    );
+    ctx.fillStyle = '#F43F5E';
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#F97316';
+  ctx.font = '700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.fillText(`WEEKEND PULSE · ${meta.label.toUpperCase()}`, 68, 108);
+
+  const rawTitle = (session.title || 'Trip Recap').trim();
+  const titleLines: string[] = [];
+  let current = '';
+  for (const word of rawTitle.split(/\s+/)) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length > 20 && current) {
+      titleLines.push(current);
+      current = word;
+      if (titleLines.length >= 2) break;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current && titleLines.length < 3) titleLines.push(current);
+
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '800 58px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  titleLines.forEach((line, idx) => {
+    ctx.fillText(line.slice(0, 26), 68, 198 + idx * 66);
+  });
+
+  const dateStr = new Date(session.startTime).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '600 24px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.fillText(dateStr, 68, 198 + titleLines.length * 66 + 18);
+
+  const stats = [
+    {
+      label: 'DISTANCE',
+      value: `${formatDistance(session.totalDistanceM, speedUnit)} ${distanceUnitLabel(speedUnit)}`,
+    },
+    {
+      label: 'TIME',
+      value: formatCompactDuration(movingSec),
+    },
+    {
+      label: 'ELEVATION',
+      value: `+${formatElevation(session.elevationGainM, speedUnit)}`,
+    },
+    {
+      label: actType === 'run' || actType === 'walk' || actType === 'hike' ? 'AVG PACE' : 'AVG SPEED',
+      value:
+        actType === 'run' || actType === 'walk' || actType === 'hike'
+          ? formatSpeedAsPace(session.averageSpeedMps, speedUnit)
+          : `${formatSpeed(session.averageSpeedMps, speedUnit)} ${speedUnitLabel(speedUnit)}`,
+    },
+  ];
+
+  stats.forEach((st, idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const x = 68 + col * 290;
+    const y = 456 + row * 112;
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.85)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(x, y, 268, 92, 16);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText(st.label, x + 20, y + 31);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = '800 30px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText(st.value, x + 20, y + 70);
+  });
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Could not generate route card thumbnail.'));
+      },
+      'image/jpeg',
+      0.88
+    );
+  });
+}

@@ -103,22 +103,25 @@ import {
 import {downloadStandaloneShowcaseHtml} from '../services/tripHtmlExport';
 import {downloadTripSummaryPdf} from '../services/tripPdfService';
 import {
-  buildYouTubeChapters,
-  computeTargetVideoBitrate,
-  computeVideoDurationSec,
+  buildOriginalClipYouTubeDescription,
+  buildTripVideoDescription,
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
 } from '../services/videoGenerator';
 import {
-  compressYouTubeThumbnail,
+  TripVideoStudioSection,
+  type VideoSpeedPresetMode,
+} from './TripVideoStudioSection';
+import {YouTubePublishPanel} from './YouTubePublishPanel';
+import {
+  checkYouTubeDomainAuthorized,
   getYouTubeAccessToken,
   getYouTubeUserInfo,
   isYouTubeAuthConfigured,
-  MAX_YOUTUBE_THUMBNAIL_BYTES,
   signInForYouTube,
-  signOutYouTube,
   uploadVideoToYouTube,
   YouTubeAuthExpiredError,
+  YouTubeUnauthorizedDomainError,
 } from '../services/youtubeAuth';
 import type {ElevationSample} from '../types/cycling';
 import type {
@@ -245,14 +248,15 @@ export function TripSummaryView({
     photoHoldSec: 3,
     includeSoundtrack: true,
     includeClipAudio: true,
+    soundtrackMood: 'warm-ambient',
+    musicVolume: 0.35,
+    clipAudioVolume: 0.85,
     audioFile: null,
     preferMp4: true,
     maxFileSizeMb: null,
     routeColorMode: 'accent',
   });
-  const [speedPresetMode, setSpeedPresetMode] = useState<
-    '10' | '25' | '50' | '100' | '200' | '400' | 'custom' | 'fixed'
-  >('100');
+  const [speedPresetMode, setSpeedPresetMode] = useState<VideoSpeedPresetMode>('100');
   const [generatingVideo, setGeneratingVideo] = useState(false);
   const [videoProgress, setVideoProgress] = useState(0);
   const [generatedVideo, setGeneratedVideo] =
@@ -269,6 +273,11 @@ export function TripSummaryView({
   const [ytTitle, setYtTitle] = useState('');
   const [ytDesc, setYtDesc] = useState('');
   const [ytDescEdited, setYtDescEdited] = useState(false);
+  const [ytDescCopied, setYtDescCopied] = useState(false);
+  const [ytDraftSaving, setYtDraftSaving] = useState(false);
+  const [ytDraftSavedNotice, setYtDraftSavedNotice] = useState(false);
+  const [ytPublishTarget, setYtPublishTarget] = useState<string>('recap');
+  const [lastUploadedClipUrl, setLastUploadedClipUrl] = useState<string | null>(null);
   const [ytTagsText, setYtTagsText] = useState('Weekend Pulse, GPS Activity, Outdoor');
   const [ytPrivacy, setYtPrivacy] = useState<'unlisted' | 'public' | 'private'>('unlisted');
   const [ytThumbFile, setYtThumbFile] = useState<Blob | null>(null);
@@ -279,10 +288,15 @@ export function TripSummaryView({
   const [ytProgress, setYtProgress] = useState(0);
   const [ytError, setYtError] = useState<string | null>(null);
   const [ytTokenExpired, setYtTokenExpired] = useState(false);
+  const [ytUnauthorizedDomain, setYtUnauthorizedDomain] = useState<string | null>(null);
+  const [ytUnauthorizedProjectId, setYtUnauthorizedProjectId] = useState<string | null>(null);
+  const [ytCheckingDomain, setYtCheckingDomain] = useState(false);
+  const [ytDomainCopied, setYtDomainCopied] = useState(false);
   const [manualYtUrl, setManualYtUrl] = useState('');
   const [sendCodeResult, setSendCodeResult] = useState<string | null>(null);
   const [sendingRelay, setSendingRelay] = useState(false);
   const videoStudioSectionRef = useRef<HTMLElement | null>(null);
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const ytUploadAbortRef = useRef<AbortController | null>(null);
 
   // Warn before accidentally closing or refreshing during a video render or YouTube upload
@@ -328,18 +342,37 @@ export function TripSummaryView({
       if (s) {
         setDraftTitle(s.title);
         setNotesDraft(s.notes ?? '');
-        setYtTitle(s.title);
+        setYtTitle(s.youtubeTitle || s.title);
         setManualYtUrl(s.youtubeUrl ?? '');
-        const chapters = buildYouTubeChapters(s, pts, media, videoConfig);
-        const notesBlock = s.notes?.trim() ? `\n\n${s.notes.trim().slice(0, 600)}` : '';
-        setYtDesc(
-          `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
-            speedUnit
-          )} in ${formatElapsedClock(s.totalDurationSec)} (Avg ${formatSpeed(
-            s.averageSpeedMps,
-            speedUnit
-          )} ${speedUnitLabel(speedUnit)})${notesBlock}\n\nChapters:\n${chapters}`
-        );
+        setLastUploadedClipUrl(null);
+        const firstClip = media.find((m) => m.mediaType === 'video') ?? null;
+        if (!savedVideo?.blob && firstClip) {
+          setYtPublishTarget(firstClip.id);
+          const actLabel = ACTIVITY_TYPES.find((t) => t.id === s.activityType)?.label;
+          const totalClips = media.filter((m) => m.mediaType === 'video').length;
+          const clipTitle =
+            firstClip.caption?.trim() || `${s.title} — Clip 1`;
+          setYtTitle(clipTitle);
+          setYtDesc(
+            buildOriginalClipYouTubeDescription(s, firstClip, 0, totalClips, speedUnit, actLabel)
+          );
+          setYtDescEdited(false);
+        } else {
+          setYtPublishTarget('recap');
+          if (s.youtubeTags && s.youtubeTags.length > 0) {
+            setYtTagsText(s.youtubeTags.join(', '));
+          } else {
+            setYtTagsText('Weekend Pulse, GPS Activity, Outdoor');
+          }
+          if (s.youtubeDescription?.trim()) {
+            setYtDesc(s.youtubeDescription);
+            setYtDescEdited(true);
+          } else {
+            const actLabel = ACTIVITY_TYPES.find((t) => t.id === s.activityType)?.label;
+            setYtDesc(buildTripVideoDescription(s, pts, media, videoConfig, speedUnit, actLabel));
+            setYtDescEdited(false);
+          }
+        }
       }
     } finally {
       setLoading(false);
@@ -753,17 +786,60 @@ export function TripSummaryView({
 
   const buildDefaultDescriptionWithChapters = useCallback(
     (s: TrackingSession, pts: GpsPointRecord[], includedMedia: MediaRecord[], cfg: VideoExportConfig) => {
-      const chapters = buildYouTubeChapters(s, pts, includedMedia, cfg);
-      const notesBlock = s.notes?.trim() ? `\n\n${s.notes.trim().slice(0, 600)}` : '';
-      return `Tracked with Weekend Pulse · ${formatDistance(s.totalDistanceM, speedUnit)} ${distanceUnitLabel(
-        speedUnit
-      )} in ${formatElapsedClock(s.totalDurationSec)} (Avg ${formatSpeed(
-        s.averageSpeedMps,
-        speedUnit
-      )} ${speedUnitLabel(speedUnit)})${notesBlock}\n\nChapters:\n${chapters}`;
+      const actLabel = ACTIVITY_TYPES.find((t) => t.id === s.activityType)?.label;
+      return buildTripVideoDescription(s, pts, includedMedia, cfg, speedUnit, actLabel);
     },
     [speedUnit]
   );
+
+  const handleCopyTripDescription = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    try {
+      await navigator.clipboard.writeText(trimmed);
+      setYtDescCopied(true);
+      window.setTimeout(() => setYtDescCopied(false), 2000);
+    } catch {
+      // Clipboard API may be blocked in restricted iframes; user can still select and copy from the box.
+    }
+  };
+
+  const handleSaveYouTubeDraft = async (overrides?: {
+    description?: string;
+    tagsText?: string;
+    title?: string;
+  }) => {
+    if (!session) return;
+    const descVal = (overrides?.description ?? ytDesc).trim();
+    const tagsVal = (overrides?.tagsText ?? ytTagsText)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const titleVal = (overrides?.title ?? ytTitle).trim();
+    const sameDesc = (session.youtubeDescription ?? '').trim() === descVal;
+    const sameTags = (session.youtubeTags ?? []).join(',') === tagsVal.join(',');
+    const sameTitle = (session.youtubeTitle ?? '').trim() === titleVal;
+    if (sameDesc && sameTags && sameTitle) return;
+    if (ytPublishTarget !== 'recap') return;
+
+    setYtDraftSaving(true);
+    try {
+      const updated: TrackingSession = {
+        ...session,
+        youtubeTitle: titleVal || undefined,
+        youtubeDescription: descVal || undefined,
+        youtubeTags: tagsVal.length > 0 ? tagsVal : undefined,
+        lastUpdated: Date.now(),
+      };
+      await idbCache.saveTrackingSession(updated);
+      setSession(updated);
+      onSessionUpdated(updated);
+      setYtDraftSavedNotice(true);
+      window.setTimeout(() => setYtDraftSavedNotice(false), 2000);
+    } finally {
+      setYtDraftSaving(false);
+    }
+  };
 
   const toggleMediaForVideo = (mediaId: string) => {
     setSelectedVideoMediaIds((prev) => {
@@ -1205,8 +1281,9 @@ export function TripSummaryView({
       } catch {
         setVideoSavedLocally(false);
       }
-      if (!ytDescEdited) {
+      if (!ytDescEdited || !ytDesc.trim()) {
         setYtDesc(buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig));
+        setYtDescEdited(false);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1265,6 +1342,9 @@ export function TripSummaryView({
   const handleYouTubeSignIn = async () => {
     setYtError(null);
     setYtTokenExpired(false);
+    setYtUnauthorizedDomain(null);
+    setYtUnauthorizedProjectId(null);
+    setYtDomainCopied(false);
     try {
       const res = await signInForYouTube();
       setYtToken(res.accessToken);
@@ -1273,7 +1353,40 @@ export function TripSummaryView({
         displayName: res.user.displayName,
       });
     } catch (err) {
+      if (err instanceof YouTubeUnauthorizedDomainError) {
+        setYtUnauthorizedDomain(err.domain);
+        setYtUnauthorizedProjectId(err.projectId);
+      }
       setYtError(err instanceof Error ? err.message : 'YouTube sign-in failed.');
+    }
+  };
+
+  const handleRecheckYouTubeDomain = async () => {
+    setYtCheckingDomain(true);
+    try {
+      const allowed = await checkYouTubeDomainAuthorized({force: true});
+      if (allowed === true) {
+        setYtUnauthorizedDomain(null);
+        setYtUnauthorizedProjectId(null);
+        setYtError(null);
+      } else if (allowed === false && ytUnauthorizedDomain) {
+        setYtError(
+          `Still not seeing "${ytUnauthorizedDomain}" in Firebase${ytUnauthorizedProjectId ? ` project "${ytUnauthorizedProjectId}"` : ''}. Save it under Authentication → Settings → Authorized domains, wait a few seconds, and click Re-check.`
+        );
+      }
+    } finally {
+      setYtCheckingDomain(false);
+    }
+  };
+
+  const handleCopyUnauthorizedDomain = async () => {
+    if (!ytUnauthorizedDomain) return;
+    try {
+      await navigator.clipboard.writeText(ytUnauthorizedDomain);
+      setYtDomainCopied(true);
+      window.setTimeout(() => setYtDomainCopied(false), 2000);
+    } catch {
+      // Clipboard API may be blocked in restricted iframes; domain is already shown in the error text.
     }
   };
 
@@ -1281,8 +1394,44 @@ export function TripSummaryView({
     ytUploadAbortRef.current?.abort();
   };
 
+  const handleSelectYouTubeTarget = (target: string) => {
+    setYtPublishTarget(target);
+    setYtConfirmOpen(false);
+    setYtError(null);
+    setYtThumbWarning(null);
+    if (!session) return;
+    const actLabel = ACTIVITY_TYPES.find((t) => t.id === session.activityType)?.label;
+    const clips = mediaList.filter((m) => m.mediaType === 'video');
+    if (target === 'recap') {
+      setYtTitle(session.youtubeTitle || session.title);
+      if (session.youtubeDescription?.trim()) {
+        setYtDesc(session.youtubeDescription);
+        setYtDescEdited(true);
+      } else {
+        setYtDesc(buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig));
+        setYtDescEdited(false);
+      }
+      return;
+    }
+    const idx = clips.findIndex((c) => c.id === target);
+    if (idx >= 0) {
+      const clip = clips[idx];
+      setYtTitle(clip.caption?.trim() || `${session.title} — Clip ${idx + 1}`);
+      setYtDesc(
+        buildOriginalClipYouTubeDescription(session, clip, idx, clips.length, speedUnit, actLabel)
+      );
+      setYtDescEdited(false);
+    }
+  };
+
   const handleYouTubeUpload = async () => {
-    if (!session || !generatedVideo || !ytToken) return;
+    if (!session || !ytToken) return;
+    const clips = mediaList.filter((m) => m.mediaType === 'video');
+    const selectedClipIdx =
+      ytPublishTarget === 'recap' ? -1 : clips.findIndex((c) => c.id === ytPublishTarget);
+    const selectedClip = selectedClipIdx >= 0 ? clips[selectedClipIdx] : null;
+    const uploadBlob = selectedClip ? selectedClip.blob : generatedVideo?.blob ?? null;
+    if (!uploadBlob) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setYtError('You are offline. Reconnect to upload or download the video locally below.');
       return;
@@ -1299,31 +1448,69 @@ export function TripSummaryView({
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const actLabel = ACTIVITY_TYPES.find((t) => t.id === session.activityType)?.label;
+      const fallbackDesc = selectedClip
+        ? buildOriginalClipYouTubeDescription(
+            session,
+            selectedClip,
+            selectedClipIdx,
+            clips.length,
+            speedUnit,
+            actLabel
+          )
+        : buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig);
+      const effectiveDescription = ytDesc.trim() || fallbackDesc;
+      if (!ytDesc.trim()) {
+        setYtDesc(effectiveDescription);
+      }
       const uploaded = await uploadVideoToYouTube({
         accessToken: ytToken,
-        videoBlob: generatedVideo.blob,
+        videoBlob: uploadBlob,
         title: ytTitle || session.title,
-        description: ytDesc || session.title,
+        description: effectiveDescription,
         privacyStatus: ytPrivacy,
         tags,
         thumbnailBlob: ytThumbFile,
         onProgress: setYtProgress,
         signal: controller.signal,
       });
-      const updated: TrackingSession = {
-        ...session,
-        youtubeUrl: uploaded.youtubeUrl,
-        youtubeVideoId: uploaded.videoId,
-        youtubeTitle: uploaded.title,
-        lastUpdated: Date.now(),
-      };
-      await idbCache.saveTrackingSession(updated);
-      setSession(updated);
-      setYtConfirmOpen(false);
-      if (uploaded.thumbnailWarning) {
-        setYtThumbWarning(uploaded.thumbnailWarning);
+      if (selectedClip) {
+        setLastUploadedClipUrl(uploaded.youtubeUrl);
+        setYtConfirmOpen(false);
+        if (uploaded.thumbnailWarning) {
+          setYtThumbWarning(uploaded.thumbnailWarning);
+        }
+        if (!session.youtubeUrl) {
+          const updated: TrackingSession = {
+            ...session,
+            youtubeUrl: uploaded.youtubeUrl,
+            youtubeVideoId: uploaded.videoId,
+            youtubeTitle: uploaded.title,
+            lastUpdated: Date.now(),
+          };
+          await idbCache.saveTrackingSession(updated);
+          setSession(updated);
+          onSessionUpdated(updated);
+        }
+      } else {
+        setLastUploadedClipUrl(null);
+        const updated: TrackingSession = {
+          ...session,
+          youtubeUrl: uploaded.youtubeUrl,
+          youtubeVideoId: uploaded.videoId,
+          youtubeTitle: uploaded.title,
+          youtubeDescription: effectiveDescription,
+          youtubeTags: tags.length > 0 ? tags : undefined,
+          lastUpdated: Date.now(),
+        };
+        await idbCache.saveTrackingSession(updated);
+        setSession(updated);
+        setYtConfirmOpen(false);
+        if (uploaded.thumbnailWarning) {
+          setYtThumbWarning(uploaded.thumbnailWarning);
+        }
+        onSessionUpdated(updated);
       }
-      onSessionUpdated(updated);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setYtError('YouTube upload canceled.');
@@ -3293,713 +3480,152 @@ export function TripSummaryView({
       </section>
 
       {/* Customizable Video Memory Studio */}
-      <section
-        ref={videoStudioSectionRef}
-        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4 scroll-mt-20"
-      >
-        <div>
-          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-            <Film className="w-5 h-5 text-amber-600" />
-            Trip Video Studio
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Create an animated route and media recap video.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Aspect Ratio</span>
-            <select
-              value={videoConfig.aspectRatio}
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  aspectRatio: e.target.value as VideoExportConfig['aspectRatio'],
-                }))
-              }
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="16:9">16:9 Landscape (YouTube / Desktop)</option>
-              <option value="9:16">9:16 Portrait (Reels / Shorts)</option>
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Speed Scale</span>
-            <select
-              value={speedPresetMode}
-              onChange={(e) => {
-                const mode = e.target.value as
-                  | '10'
-                  | '25'
-                  | '50'
-                  | '100'
-                  | '200'
-                  | '400'
-                  | 'custom'
-                  | 'fixed';
-                setSpeedPresetMode(mode);
-                if (mode === 'fixed') {
-                  setVideoConfig((c) => ({...c, pacingMode: 'fixed'}));
-                } else if (mode === 'custom') {
-                  setVideoConfig((c) => ({...c, pacingMode: 'time-scale'}));
-                } else {
-                  setVideoConfig((c) => ({
-                    ...c,
-                    pacingMode: 'time-scale',
-                    timeScale: Number(mode),
-                  }));
-                }
-              }}
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="10">10× Fast-Forward</option>
-              <option value="25">25× Fast-Forward</option>
-              <option value="50">50× Fast-Forward</option>
-              <option value="100">100× Fast-Forward (Default)</option>
-              <option value="200">200× Hyperlapse</option>
-              <option value="400">400× Express</option>
-              <option value="custom">Custom Scale (×)</option>
-              <option value="fixed">Fixed Length</option>
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Map Theme</span>
-            <select
-              value={videoConfig.mapStyle}
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  mapStyle: e.target.value as VideoExportConfig['mapStyle'],
-                }))
-              }
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="dark-topo">Dark Topo Amber</option>
-              <option value="midnight-slate">Midnight Slate Cyan</option>
-              <option value="light-trail">Daylight Clean</option>
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Route Line Color</span>
-            <select
-              value={videoConfig.routeColorMode ?? 'accent'}
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  routeColorMode: e.target.value as NonNullable<VideoExportConfig['routeColorMode']>,
-                }))
-              }
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="accent">Theme Accent</option>
-              <option value="speed">By Speed (Slow → Fast)</option>
-              <option value="elevation">By Elevation (Low → Peak)</option>
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Media Included</span>
-            <select
-              value={videoMediaMode}
-              onChange={(e) =>
-                setVideoMediaMode(e.target.value as 'all' | 'photos' | 'selected' | 'none')
-              }
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="all">All Captured ({mediaList.length})</option>
-              <option value="photos">
-                Photos Only ({mediaList.filter((m) => m.mediaType === 'photo').length})
-              </option>
-              <option value="selected">
-                Selected Checkboxes ({selectedVideoMediaIds.size})
-              </option>
-              <option value="none">Map &amp; Stats Only (0)</option>
-            </select>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Max File Size</span>
-            <select
-              value={videoConfig.maxFileSizeMb ?? 'auto'}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setVideoConfig((c) => ({
-                  ...c,
-                  maxFileSizeMb: raw === 'auto' ? null : Number(raw),
-                }));
-              }}
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-            >
-              <option value="auto">Auto (Best Quality)</option>
-              <option value="10">10 MB (Compact)</option>
-              <option value="25">25 MB (Balanced)</option>
-              <option value="50">50 MB (High Quality)</option>
-              <option value="100">100 MB (Max Detail)</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={videoConfig.showStatsOverlay}
-              onChange={(e) =>
-                setVideoConfig((c) => ({...c, showStatsOverlay: e.target.checked}))
-              }
-            />
-            Show Stats Overlay
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={videoConfig.showDateTitleOverlay}
-              onChange={(e) =>
-                setVideoConfig((c) => ({...c, showDateTitleOverlay: e.target.checked}))
-              }
-            />
-            Show Date &amp; Title
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={videoConfig.includeSoundtrack}
-              onChange={(e) =>
-                setVideoConfig((c) => ({...c, includeSoundtrack: e.target.checked}))
-              }
-            />
-            Include Audio Track
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={videoConfig.includeClipAudio ?? true}
-              onChange={(e) =>
-                setVideoConfig((c) => ({...c, includeClipAudio: e.target.checked}))
-              }
-            />
-            Blend Clip Audio
-          </label>
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <Music className="w-3.5 h-3.5 text-slate-500" />
-            <span>Custom MP3:</span>
-            <input
-              type="file"
-              accept="audio/mpeg,audio/mp3,audio/*"
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  audioFile: e.target.files?.[0] ?? null,
-                  includeSoundtrack: true,
-                }))
-              }
-              className="text-[11px]"
-            />
-          </label>
-          <label className="inline-flex items-center gap-1.5">
-            <span>Outro hold:</span>
-            <select
-              value={videoConfig.photoHoldSec}
-              onChange={(e) =>
-                setVideoConfig((c) => ({
-                  ...c,
-                  photoHoldSec: Number(e.target.value) as VideoExportConfig['photoHoldSec'],
-                }))
-              }
-              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900"
-            >
-              <option value={2}>2s</option>
-              <option value={3}>3s</option>
-              <option value={4}>4s</option>
-            </select>
-          </label>
-        </div>
-
-        {(speedPresetMode === 'custom' || speedPresetMode === 'fixed') && (
-          <div className="flex flex-wrap items-center gap-3 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
-            {speedPresetMode === 'custom' ? (
-              <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
-                <span>Custom Fast-Forward Scale:</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={2000}
-                  value={videoConfig.timeScale}
-                  onChange={(e) =>
-                    setVideoConfig((c) => ({
-                      ...c,
-                      pacingMode: 'time-scale',
-                      timeScale: Math.max(1, Math.min(2000, Number(e.target.value) || 1)),
-                    }))
-                  }
-                  className="w-24 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-slate-900"
-                />
-                <span className="font-mono text-slate-500">× real time</span>
-              </label>
-            ) : (
-              <label className="inline-flex items-center gap-2 font-semibold text-slate-700">
-                <span>Fixed Video Length:</span>
-                <select
-                  value={videoConfig.durationSec}
-                  onChange={(e) =>
-                    setVideoConfig((c) => ({
-                      ...c,
-                      pacingMode: 'fixed',
-                      durationSec: Number(e.target.value) as VideoExportConfig['durationSec'],
-                    }))
-                  }
-                  className="min-h-[36px] rounded-lg border border-slate-300 px-2.5 bg-white text-slate-900"
-                >
-                  <option value={12}>12 seconds</option>
-                  <option value={20}>20 seconds</option>
-                  <option value={30}>30 seconds</option>
-                  <option value={45}>45 seconds</option>
-                </select>
-              </label>
-            )}
-          </div>
+      <TripVideoStudioSection
+        sectionRef={videoStudioSectionRef}
+        videoElementRef={videoElementRef}
+        session={session}
+        points={points}
+        mediaList={mediaList}
+        videoMediaList={videoMediaList}
+        videoConfig={videoConfig}
+        setVideoConfig={setVideoConfig}
+        speedPresetMode={speedPresetMode}
+        setSpeedPresetMode={setSpeedPresetMode}
+        videoMediaMode={videoMediaMode}
+        setVideoMediaMode={setVideoMediaMode}
+        selectedVideoMediaIdsCount={selectedVideoMediaIds.size}
+        generatingVideo={generatingVideo}
+        videoProgress={videoProgress}
+        generatedVideo={generatedVideo}
+        generatedVideoUrl={generatedVideoUrl}
+        videoError={videoError}
+        videoSavedLocally={videoSavedLocally}
+        confirmDeleteVideo={confirmDeleteVideo}
+        setConfirmDeleteVideo={setConfirmDeleteVideo}
+        onGenerateVideo={handleGenerateVideo}
+        onCancelVideo={handleCancelVideo}
+        onShareGeneratedVideo={handleShareGeneratedVideo}
+        onDownloadGeneratedVideo={handleDownloadGeneratedVideo}
+        onDeleteSavedVideo={handleDeleteSavedVideo}
+        ytDesc={ytDesc}
+        ytDescCopied={ytDescCopied}
+        defaultDescription={buildDefaultDescriptionWithChapters(
+          session,
+          points,
+          videoMediaList,
+          videoConfig
         )}
-
-        {(() => {
-          const timing = computeVideoDurationSec(
-            session.totalDurationSec,
-            videoConfig,
-            videoMediaList.length > 0
+        onRegenerateDescription={() => {
+          const fresh = buildDefaultDescriptionWithChapters(
+            session,
+            points,
+            videoMediaList,
+            videoConfig
           );
-          const videoClipCount = videoMediaList.filter((m) => m.mediaType === 'video').length;
-          const hasAnyAudio =
-            videoConfig.includeSoundtrack ||
-            Boolean(videoConfig.audioFile) ||
-            Boolean(videoConfig.includeClipAudio && videoClipCount > 0);
-          const bitrate = computeTargetVideoBitrate(
-            timing.totalDurationSec,
-            videoConfig.maxFileSizeMb,
-            hasAnyAudio
-          );
-          const mins = Math.floor(timing.totalDurationSec / 60);
-          const secs = timing.totalDurationSec % 60;
-          const outLenLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-          return (
-            <>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  Trip <strong>{formatElapsedClock(session.totalDurationSec)}</strong> → Video{' '}
-                  <strong>{outLenLabel}</strong> ({timing.routeDurationSec}s route at{' '}
-                  <strong>{timing.effectiveScale}×</strong> + {timing.finaleSec}s outro) ·{' '}
-                  <strong>
-                    {videoMediaList.length} of {mediaList.length}
-                  </strong>{' '}
-                  media · Est. <strong>~{bitrate.estimatedMb} MB</strong> (
-                  {(bitrate.videoBitsPerSecond / 1_000_000).toFixed(1)} Mbps)
-                </span>
-                {bitrate.constrainedByFloor && (
-                  <span className="text-amber-700 font-medium">
-                    Raise speed scale for a smaller file at good quality
-                  </span>
-                )}
-                {!bitrate.constrainedByFloor && timing.clampedReason === 'min' && (
-                  <span className="text-slate-500">Minimum 6s route floor applied</span>
-                )}
-                {!bitrate.constrainedByFloor && timing.clampedReason === 'max' && (
-                  <span className="text-amber-700 font-medium">
-                    Capped at 3m route length for browser encoding
-                  </span>
-                )}
-              </div>
-
-              {videoClipCount > 12 && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
-                  {videoClipCount} video clips selected. Rendering preloads them into browser memory, so consider switching to &ldquo;Photos Only&rdquo; or selecting highlights for faster mobile exports.
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  disabled={generatingVideo}
-                  onClick={() => void handleGenerateVideo()}
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-bold inline-flex items-center gap-2"
-                >
-                  <Film className="w-4 h-4" />
-                  {generatingVideo
-                    ? `Rendering Video (${videoProgress}% · ${outLenLabel})...`
-                    : `GENERATE ${outLenLabel.toUpperCase()} VIDEO`}
-                </button>
-
-                {generatingVideo && (
-                  <button
-                    type="button"
-                    onClick={handleCancelVideo}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-rose-300 bg-rose-50 text-rose-800 text-sm font-semibold hover:bg-rose-100"
-                  >
-                    Cancel Render
-                  </button>
-                )}
-
-                {generatedVideo && generatedVideoUrl && !generatingVideo && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void handleShareGeneratedVideo()}
-                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-sky-200 bg-sky-50 text-sky-900 text-sm font-semibold hover:bg-sky-100 inline-flex items-center gap-2"
-                    >
-                      <Share2 className="w-4 h-4 text-sky-600" />
-                      Share
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadGeneratedVideo}
-                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 inline-flex items-center gap-2"
-                    >
-                      <Download className="w-4 h-4 text-emerald-600" />
-                      Download ({generatedVideo.isMp4 ? 'MP4' : 'WebM'})
-                    </button>
-                  </>
-                )}
-              </div>
-            </>
-          );
-        })()}
-
-        {videoError && (
-          <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
-            {videoError}
-          </p>
-        )}
-
-        {generatedVideoUrl && generatedVideo && (
-          <div className="space-y-2 pt-2">
-            <video
-              src={generatedVideoUrl}
-              controls
-              playsInline
-              className="w-full max-h-[420px] rounded-xl bg-black"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11px] text-slate-500">
-                Encoded format: {generatedVideo.mimeType} ·{' '}
-                {(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB
-                {videoSavedLocally ? ' · Saved offline in this browser' : ''}
-                {!generatedVideo.isMp4
-                  ? ' (MP4 MediaRecorder unavailable in this browser; WebM fallback produced automatically.)'
-                  : ''}
-              </p>
-              {videoSavedLocally &&
-                (confirmDeleteVideo ? (
-                  <div className="inline-flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmDeleteVideo(false);
-                        void handleDeleteSavedVideo();
-                      }}
-                      className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
-                    >
-                      Confirm Remove Video
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteVideo(false)}
-                      className="text-[11px] font-semibold text-slate-600 hover:underline"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteVideo(true)}
-                    className="text-[11px] font-semibold text-rose-700 hover:underline inline-flex items-center gap-1"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    Remove saved video
-                  </button>
-                ))}
-            </div>
-          </div>
-        )}
-      </section>
+          setYtDesc(fresh);
+          setYtDescEdited(false);
+          void handleSaveYouTubeDraft({description: fresh});
+        }}
+        onCopyDescription={handleCopyTripDescription}
+      />
 
       {/* Optional YouTube Publishing Panel */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Youtube className="w-5 h-5 text-rose-600" />
-              Publish to YouTube
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Generate a video above, then review before uploading.
-            </p>
-          </div>
-
-          {isYouTubeAuthConfigured() && (
-            <div>
-              {ytToken && ytUser ? (
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="text-slate-700 font-medium">
-                    Signed in: {ytUser.email || ytUser.displayName}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void signOutYouTube();
-                      setYtToken(null);
-                      setYtUser(null);
-                    }}
-                    className="px-2.5 py-1 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50"
-                  >
-                    Sign Out
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleYouTubeSignIn()}
-                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
-                >
-                  Connect Google / YouTube
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        {session.youtubeUrl && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-            <span>Published to YouTube:</span>
-            <a
-              href={session.youtubeUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="font-mono font-semibold text-emerald-800 underline"
-            >
-              {session.youtubeUrl}
-            </a>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">YouTube Title</span>
-            <input
-              type="text"
-              value={ytTitle}
-              onChange={(e) => setYtTitle(e.target.value)}
-              maxLength={100}
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Visibility</span>
-            <select
-              value={ytPrivacy}
-              onChange={(e) =>
-                setYtPrivacy(e.target.value as 'unlisted' | 'public' | 'private')
-              }
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 bg-white text-slate-900"
-            >
-              <option value="unlisted">Unlisted (link only)</option>
-              <option value="private">Private</option>
-              <option value="public">Public</option>
-            </select>
-          </label>
-          <div className="space-y-1 sm:col-span-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-slate-700">Description &amp; Chapters</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setYtDesc(buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig));
-                  setYtDescEdited(false);
-                }}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline"
-              >
-                <ListOrdered className="w-3.5 h-3.5" />
-                Refresh Chapters
-              </button>
-            </div>
-            <textarea
-              rows={5}
-              value={ytDesc}
-              onChange={(e) => {
-                setYtDesc(e.target.value);
-                setYtDescEdited(true);
-              }}
-              className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900 font-mono text-[11px]"
-            />
-          </div>
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">Tags (comma-separated)</span>
-            <input
-              type="text"
-              value={ytTagsText}
-              onChange={(e) => setYtTagsText(e.target.value)}
-              className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="font-semibold text-slate-700">
-              Optional Thumbnail Image (auto-resized to max 2 MB)
-            </span>
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              onChange={(e) => {
-                const file = e.target.files?.[0] ?? null;
-                setYtThumbWarning(null);
-                setYtThumbNote(null);
-                if (!file) {
-                  setYtThumbFile(null);
-                  return;
-                }
-                if (file.size <= MAX_YOUTUBE_THUMBNAIL_BYTES && (file.type === 'image/jpeg' || file.type === 'image/png')) {
-                  setYtThumbFile(file);
-                  return;
-                }
-                void compressYouTubeThumbnail(file)
-                  .then((prepared) => {
-                    setYtThumbFile(prepared.blob);
-                    const beforeMb = (prepared.originalBytes / (1024 * 1024)).toFixed(1);
-                    const afterMb = (prepared.blob.size / (1024 * 1024)).toFixed(2);
-                    if (prepared.blob.size <= MAX_YOUTUBE_THUMBNAIL_BYTES) {
-                      setYtThumbNote(
-                        `Auto-resized thumbnail (${beforeMb} MB → ${afterMb} MB JPEG) to fit YouTube's 2 MB limit.`
-                      );
-                    } else {
-                      setYtThumbWarning(
-                        `Selected thumbnail (${beforeMb} MB) could not be compressed under 2 MB and will be skipped.`
-                      );
-                    }
-                  })
-                  .catch(() => {
-                    setYtThumbFile(file);
-                    setYtThumbWarning(
-                      `Could not auto-resize thumbnail (${(file.size / (1024 * 1024)).toFixed(1)} MB); it may be skipped if over 2 MB.`
-                    );
-                  });
-              }}
-              className="w-full text-[11px] pt-1.5"
-            />
-          </label>
-        </div>
-
-        {ytThumbNote && (
-          <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
-            {ytThumbNote}
-          </p>
-        )}
-
-        {ytThumbWarning && (
-          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
-            {ytThumbWarning}
-          </p>
-        )}
-
-        <div className="flex flex-wrap items-center gap-3">
-          {isYouTubeAuthConfigured() ? (
-            ytConfirmOpen ? (
-              <div className="w-full rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs space-y-2.5">
-                <div className="font-bold text-slate-900">
-                  Confirm YouTube Upload
-                </div>
-                <p className="text-slate-700">
-                  Title: <strong>{ytTitle || session.title}</strong> · Visibility:{' '}
-                  <strong>{ytPrivacy}</strong> · Size:{' '}
-                  <strong>
-                    {generatedVideo
-                      ? `${(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB`
-                      : '—'}
-                  </strong>
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={ytUploading}
-                    onClick={() => void handleYouTubeUpload()}
-                    className="min-h-[40px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    {ytUploading
-                      ? `Uploading (${ytProgress}%)...`
-                      : 'Confirm & Publish Now'}
-                  </button>
-                  {ytUploading ? (
-                    <button
-                      type="button"
-                      onClick={handleCancelYouTubeUpload}
-                      className="min-h-[40px] px-3 py-2 rounded-lg border border-rose-300 bg-white text-rose-800 font-semibold hover:bg-rose-50"
-                    >
-                      Cancel Upload
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setYtConfirmOpen(false)}
-                      className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={!generatedVideo || !ytToken || ytUploading}
-                onClick={() => setYtConfirmOpen(true)}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center gap-2"
-              >
-                <Upload className="w-4 h-4" />
-                {generatedVideo
-                  ? 'Review & Publish to YouTube'
-                  : 'Generate Video Above First'}
-              </button>
-            )
-          ) : (
-            <div className="w-full space-y-2.5">
-              <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                Direct YouTube sign-in isn&apos;t configured on this host. Generate &amp; download the video above, upload to YouTube Studio, then save its link below:
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="url"
-                  value={manualYtUrl}
-                  onChange={(e) => setManualYtUrl(e.target.value)}
-                  placeholder="https://youtu.be/..."
-                  className="flex-1 min-w-[200px] min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleSaveManualYouTubeUrl()}
-                  className="min-h-[40px] px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
-                >
-                  Save YouTube Link
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {ytError && (
-          <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
-            <span>{ytError}</span>
-            {ytTokenExpired && isYouTubeAuthConfigured() && (
-              <button
-                type="button"
-                onClick={() => void handleYouTubeSignIn()}
-                className="px-3 py-1 rounded-md bg-slate-900 text-white font-semibold hover:bg-slate-800 whitespace-nowrap"
-              >
-                Reconnect Google
-              </button>
-            )}
-          </div>
-        )}
-      </section>
+      <YouTubePublishPanel
+        session={session}
+        points={points}
+        speedUnit={speedUnit}
+        videoElementRef={videoElementRef}
+        generatedVideo={generatedVideo}
+        videoClips={mediaList.filter((m) => m.mediaType === 'video')}
+        mediaUrls={mediaUrls}
+        selectedTarget={ytPublishTarget}
+        onSelectTarget={handleSelectYouTubeTarget}
+        lastUploadedClipUrl={lastUploadedClipUrl}
+        ytUser={ytUser}
+        ytToken={ytToken}
+        onSignedOut={() => {
+          setYtToken(null);
+          setYtUser(null);
+        }}
+        onSignIn={handleYouTubeSignIn}
+        ytTitle={ytTitle}
+        setYtTitle={setYtTitle}
+        ytDesc={ytDesc}
+        onChangeYtDesc={(val) => {
+          setYtDesc(val);
+          setYtDescEdited(true);
+        }}
+        ytDescCopied={ytDescCopied}
+        onCopyDescription={handleCopyTripDescription}
+        onRefreshChapters={() => {
+          const actLabel = ACTIVITY_TYPES.find((t) => t.id === session.activityType)?.label;
+          const clips = mediaList.filter((m) => m.mediaType === 'video');
+          const clipIdx =
+            ytPublishTarget === 'recap' ? -1 : clips.findIndex((c) => c.id === ytPublishTarget);
+          const fresh =
+            clipIdx >= 0
+              ? buildOriginalClipYouTubeDescription(
+                  session,
+                  clips[clipIdx],
+                  clipIdx,
+                  clips.length,
+                  speedUnit,
+                  actLabel
+                )
+              : buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig);
+          setYtDesc(fresh);
+          setYtDescEdited(false);
+          if (clipIdx < 0) {
+            void handleSaveYouTubeDraft({description: fresh});
+          }
+        }}
+        onSaveDraft={handleSaveYouTubeDraft}
+        ytDraftSaving={ytDraftSaving}
+        ytDraftSavedNotice={ytDraftSavedNotice}
+        defaultDescription={(() => {
+          const actLabel = ACTIVITY_TYPES.find((t) => t.id === session.activityType)?.label;
+          const clips = mediaList.filter((m) => m.mediaType === 'video');
+          const clipIdx =
+            ytPublishTarget === 'recap' ? -1 : clips.findIndex((c) => c.id === ytPublishTarget);
+          return clipIdx >= 0
+            ? buildOriginalClipYouTubeDescription(
+                session,
+                clips[clipIdx],
+                clipIdx,
+                clips.length,
+                speedUnit,
+                actLabel
+              )
+            : buildDefaultDescriptionWithChapters(session, points, videoMediaList, videoConfig);
+        })()}
+        ytTagsText={ytTagsText}
+        onChangeYtTags={setYtTagsText}
+        ytPrivacy={ytPrivacy}
+        setYtPrivacy={setYtPrivacy}
+        ytThumbFile={ytThumbFile}
+        setYtThumbFile={setYtThumbFile}
+        ytThumbNote={ytThumbNote}
+        setYtThumbNote={setYtThumbNote}
+        ytThumbWarning={ytThumbWarning}
+        setYtThumbWarning={setYtThumbWarning}
+        ytUploading={ytUploading}
+        ytConfirmOpen={ytConfirmOpen}
+        setYtConfirmOpen={setYtConfirmOpen}
+        ytProgress={ytProgress}
+        ytError={ytError}
+        ytTokenExpired={ytTokenExpired}
+        ytUnauthorizedDomain={ytUnauthorizedDomain}
+        ytUnauthorizedProjectId={ytUnauthorizedProjectId}
+        ytCheckingDomain={ytCheckingDomain}
+        ytDomainCopied={ytDomainCopied}
+        onCopyUnauthorizedDomain={handleCopyUnauthorizedDomain}
+        onRecheckYouTubeDomain={handleRecheckYouTubeDomain}
+        onUpload={handleYouTubeUpload}
+        onCancelUpload={handleCancelYouTubeUpload}
+        manualYtUrl={manualYtUrl}
+        setManualYtUrl={setManualYtUrl}
+        onSaveManualUrl={handleSaveManualYouTubeUrl}
+      />
 
       {/* Expandable GPS Points Inspector */}
       <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
