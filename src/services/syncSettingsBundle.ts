@@ -257,22 +257,47 @@ export async function computePointsHash(points: GpsPointRecord[]): Promise<strin
   return sha256TextHex(`${ordered.length}\n${payload}`);
 }
 
+export type MediaFingerprintInput = Pick<
+  MediaRecord,
+  'id' | 'timestamp' | 'mediaType' | 'mimeType' | 'caption' | 'youtubeUrl' | 'youtubeVideoId' | 'youtubeTitle'
+> & {
+  blob?: {size: number};
+  size?: number;
+};
+
+/**
+ * Produces the metadata suffix for a media fingerprint. YouTube fields are
+ * appended only when present so existing unpublished snapshots stay compatible
+ * and don't trigger unnecessary re-syncs after upgrade.
+ */
+export function computeMediaFingerprintSuffix(
+  item: Pick<
+    MediaFingerprintInput,
+    'timestamp' | 'mediaType' | 'mimeType' | 'caption' | 'youtubeUrl' | 'youtubeVideoId' | 'youtubeTitle'
+  >
+): string {
+  const ytSuffix =
+    item.youtubeUrl || item.youtubeVideoId || item.youtubeTitle
+      ? `|yt:${item.youtubeVideoId ?? ''}:${item.youtubeUrl ?? ''}:${item.youtubeTitle ?? ''}`
+      : '';
+  return `:${item.timestamp}:${item.mediaType}:${item.mimeType}:${item.caption ?? ''}${ytSuffix}`;
+}
+
+export function computeSingleMediaFingerprint(item: MediaFingerprintInput): string {
+  const size = typeof item.blob?.size === 'number' ? item.blob.size : item.size ?? 0;
+  return `${size}${computeMediaFingerprintSuffix(item)}`;
+}
+
 /**
  * Builds per-media fingerprints keyed by media ID so adding, editing, or deleting
- * one photo/video only syncs that exact change.
+ * one photo/video (or publishing it to YouTube) only syncs that exact change.
  */
 export function computeMediaFingerprints(
-  media: Array<
-    Pick<MediaRecord, 'id' | 'timestamp' | 'mediaType' | 'mimeType' | 'caption'> & {
-      blob?: {size: number};
-      size?: number;
-    }
-  >
+  media: MediaFingerprintInput[]
 ): Record<string, string> {
   const map: Record<string, string> = {};
   for (const m of media) {
-    const size = typeof m.blob?.size === 'number' ? m.blob.size : m.size ?? 0;
-    map[m.id] = `${size}:${m.timestamp}:${m.mediaType}:${m.mimeType}:${m.caption ?? ''}`;
+    map[m.id] = computeSingleMediaFingerprint(m);
   }
   return map;
 }

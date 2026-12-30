@@ -21,6 +21,7 @@ import {
   Trophy,
   Undo2,
   X,
+  Youtube,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
@@ -107,8 +108,10 @@ export function TripsScreen({
   const [searchQuery, setSearchQuery] = useState('');
   const [activityFilter, setActivityFilter] = useState<'all' | ActivityType>('all');
   const [dateFilter, setDateFilter] = useState<'all' | '7d' | '30d' | 'year'>('all');
+  const [youtubeFilter, setYoutubeFilter] = useState<'all' | 'published' | 'unpublished'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'distance' | 'duration' | 'elevation'>('newest');
   const [savedVideoIds, setSavedVideoIds] = useState<Set<string>>(new Set());
+  const [publishedClipCounts, setPublishedClipCounts] = useState<Record<string, number>>({});
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [pendingDeleteBanner, setPendingDeleteBanner] = useState<{count: number; label: string} | null>(null);
   const pendingDeleteTripRef = useRef<TrackingSession[] | null>(null);
@@ -238,15 +241,23 @@ export function TripsScreen({
   const loadTrips = useCallback(async () => {
     setLoading(true);
     try {
-      const [all, jobs, videoKeys] = await Promise.all([
+      const [all, jobs, videoKeys, allMedia] = await Promise.all([
         idbCache.getAllTrackingSessions(),
         idbCache.getAllSyncJobs(),
         idbCache.getVideoKeys().catch(() => [] as string[]),
+        idbCache.getAllMedia().catch(() => []),
       ]);
       const pendingIds = new Set((pendingDeleteTripRef.current ?? []).map((t) => t.id));
       setSessions(pendingIds.size > 0 ? all.filter((s) => !pendingIds.has(s.id)) : all);
       setSyncJobs(jobs);
       setSavedVideoIds(new Set(videoKeys));
+      const clipCounts: Record<string, number> = {};
+      for (const m of allMedia) {
+        if (m.mediaType === 'video' && m.youtubeUrl) {
+          clipCounts[m.trackingId] = (clipCounts[m.trackingId] ?? 0) + 1;
+        }
+      }
+      setPublishedClipCounts(clipCounts);
     } finally {
       setLoading(false);
     }
@@ -680,6 +691,9 @@ export function TripsScreen({
       if (activityFilter !== 'all' && inferActivityType(s) !== activityFilter) {
         return false;
       }
+      const isPublishedYt = Boolean(s.youtubeUrl) || (publishedClipCounts[s.id] ?? 0) > 0;
+      if (youtubeFilter === 'published' && !isPublishedYt) return false;
+      if (youtubeFilter === 'unpublished' && isPublishedYt) return false;
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -719,7 +733,8 @@ export function TripsScreen({
     window.setTimeout(() => setSyncNotice(null), 3500);
   };
 
-  const hasActiveFilter = dateFilter !== 'all' || activityFilter !== 'all' || Boolean(q);
+  const hasActiveFilter =
+    dateFilter !== 'all' || activityFilter !== 'all' || youtubeFilter !== 'all' || Boolean(q);
   const totalsSource = hasActiveFilter ? filtered : sessions;
   const totals = totalsSource.reduce(
     (acc, s) => {
@@ -1288,6 +1303,27 @@ export function TripsScreen({
                 {label}
               </button>
             ))}
+            <span className="mx-1 h-4 w-px bg-slate-200 hidden sm:inline-block" />
+            {(
+              [
+                ['published', 'On YouTube'],
+                ['unpublished', 'Not on YouTube'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setYoutubeFilter((prev) => (prev === key ? 'all' : key))}
+                className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                  youtubeFilter === key
+                    ? 'border-rose-600 bg-rose-600 text-white'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Youtube className="w-3 h-3" />
+                {label}
+              </button>
+            ))}
             {hasActiveFilter && (
               <button
                 type="button"
@@ -1295,6 +1331,7 @@ export function TripsScreen({
                   setSearchQuery('');
                   setActivityFilter('all');
                   setDateFilter('all');
+                  setYoutubeFilter('all');
                 }}
                 className="min-h-[30px] px-2.5 rounded-lg text-xs font-semibold text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1"
               >
@@ -1562,6 +1599,30 @@ export function TripsScreen({
                                   Saved Video
                                 </span>
                               )}
+                              {s.youtubeUrl ? (
+                                <a
+                                  href={s.youtubeUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  title="Open published trip recap on YouTube"
+                                  className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded hover:bg-rose-100"
+                                >
+                                  <Youtube className="w-2.5 h-2.5" />
+                                  YouTube
+                                  {(publishedClipCounts[s.id] ?? 0) > 0
+                                    ? ` +${publishedClipCounts[s.id]}`
+                                    : ''}
+                                </a>
+                              ) : (publishedClipCounts[s.id] ?? 0) > 0 ? (
+                                <span
+                                  title={`${publishedClipCounts[s.id]} original clip(s) published on YouTube`}
+                                  className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded"
+                                >
+                                  <Youtube className="w-2.5 h-2.5" />
+                                  {publishedClipCounts[s.id]} Clip{publishedClipCounts[s.id] === 1 ? '' : 's'}
+                                </span>
+                              ) : null}
                               {isTripSynced(s, syncedTripMap) ? (
                                 <span
                                   title={`Synced on ${new Date(syncedTripMap[s.id]).toLocaleString()}`}

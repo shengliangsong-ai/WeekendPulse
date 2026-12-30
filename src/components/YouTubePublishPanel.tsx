@@ -15,6 +15,7 @@ import {
 import type {GpsPointRecord, MediaRecord, SpeedUnit, TrackingSession} from '../types/tracking';
 
 interface YouTubePublishPanelProps {
+  sectionRef?: RefObject<HTMLElement | null>;
   session: TrackingSession;
   points: GpsPointRecord[];
   speedUnit: SpeedUnit;
@@ -24,7 +25,7 @@ interface YouTubePublishPanelProps {
   mediaUrls: Record<string, string>;
   selectedTarget: string; // 'recap' or MediaRecord.id
   onSelectTarget: (target: string) => void;
-  lastUploadedClipUrl?: string | null;
+  onSaveClipCaption: (clipId: string, caption: string) => Promise<void>;
   ytUser: {email: string | null; displayName: string | null} | null;
   ytToken: string | null;
   onSignedOut: () => void;
@@ -70,6 +71,7 @@ interface YouTubePublishPanelProps {
 }
 
 export function YouTubePublishPanel({
+  sectionRef,
   session,
   points,
   speedUnit,
@@ -79,7 +81,7 @@ export function YouTubePublishPanel({
   mediaUrls,
   selectedTarget,
   onSelectTarget,
-  lastUploadedClipUrl,
+  onSaveClipCaption,
   ytUser,
   ytToken,
   onSignedOut,
@@ -125,6 +127,8 @@ export function YouTubePublishPanel({
 }: YouTubePublishPanelProps) {
   const [thumbPreviewUrl, setThumbPreviewUrl] = useState<string | null>(null);
   const [capturingThumb, setCapturingThumb] = useState(false);
+  const [clipCaptionDraft, setClipCaptionDraft] = useState('');
+  const [savingClipCaption, setSavingClipCaption] = useState(false);
   const originalClipVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const selectedClip =
@@ -136,10 +140,16 @@ export function YouTubePublishPanel({
     : -1;
   const selectedClipUrl = selectedClip ? mediaUrls[selectedClip.id] ?? null : null;
   const activeVideoBlob = selectedClip ? selectedClip.blob : generatedVideo?.blob ?? null;
+  const activeVideoSizeMb = activeVideoBlob ? activeVideoBlob.size / (1024 * 1024) : 0;
   const activeVideoLabel = selectedClip
     ? selectedClip.caption?.trim() || `Original Video Clip ${selectedClipIndex + 1}`
     : 'Generated Trip Recap Video';
   const hasSelectedVideo = Boolean(activeVideoBlob);
+  const activePublishedUrl = selectedClip ? selectedClip.youtubeUrl : session.youtubeUrl;
+
+  useEffect(() => {
+    setClipCaptionDraft(selectedClip?.caption ?? '');
+  }, [selectedClip?.id, selectedClip?.caption]);
 
   useEffect(() => {
     if (!ytThumbFile) {
@@ -195,7 +205,10 @@ export function YouTubePublishPanel({
   };
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+    <section
+      ref={sectionRef}
+      className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4 scroll-mt-20"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -238,16 +251,20 @@ export function YouTubePublishPanel({
         )}
       </div>
 
-      {(session.youtubeUrl || lastUploadedClipUrl) && (
+      {activePublishedUrl && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-          <span>{lastUploadedClipUrl ? 'Latest uploaded to YouTube:' : 'Published to YouTube:'}</span>
+          <span>
+            {selectedClip
+              ? `Clip ${selectedClipIndex + 1} already published to YouTube:`
+              : 'Recap video published to YouTube:'}
+          </span>
           <a
-            href={lastUploadedClipUrl || session.youtubeUrl}
+            href={activePublishedUrl}
             target="_blank"
             rel="noreferrer"
             className="font-mono font-semibold text-emerald-800 underline"
           >
-            {lastUploadedClipUrl || session.youtubeUrl}
+            {activePublishedUrl}
           </a>
         </div>
       )}
@@ -261,7 +278,7 @@ export function YouTubePublishPanel({
             </span>
             <span className="text-[11px] text-slate-500">
               {videoClips.length > 0
-                ? `${videoClips.length} original trip clip${videoClips.length === 1 ? '' : 's'} available`
+                ? `${videoClips.filter((c) => c.youtubeUrl).length}/${videoClips.length} original clips published`
                 : 'Generated recap ready'}
             </span>
           </div>
@@ -272,7 +289,7 @@ export function YouTubePublishPanel({
           >
             <option value="recap">
               {generatedVideo
-                ? `Generated Trip Recap Video (${(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB · ${generatedVideo.isMp4 ? 'MP4' : 'WebM'})`
+                ? `${session.youtubeUrl ? '✓ ' : ''}Generated Trip Recap Video (${(generatedVideo.blob.size / (1024 * 1024)).toFixed(2)} MB · ${generatedVideo.isMp4 ? 'MP4' : 'WebM'})`
                 : 'Generated Trip Recap Video (generate above first)'}
             </option>
             {videoClips.map((clip, idx) => {
@@ -286,28 +303,62 @@ export function YouTubePublishPanel({
                   : '';
               const mb = (clip.blob.size / (1024 * 1024)).toFixed(2);
               const name = clip.caption?.trim() || `Original Clip ${idx + 1}`;
+              const badge = clip.youtubeUrl ? '✓ Published · ' : '';
               return (
                 <option key={clip.id} value={clip.id}>
-                  Original Video: {name} ({t}{len} · {mb} MB)
+                  {badge}Original Video: {name} ({t}{len} · {mb} MB)
                 </option>
               );
             })}
           </select>
 
-          {selectedClip && selectedClipUrl && (
-            <div className="space-y-1.5 pt-1">
-              <video
-                ref={originalClipVideoRef}
-                key={selectedClip.id}
-                src={selectedClipUrl}
-                controls
-                playsInline
-                className="w-full max-h-[300px] rounded-lg bg-black"
-              />
+          {selectedClip && (
+            <div className="space-y-2 pt-1">
+              {selectedClipUrl && (
+                <video
+                  ref={originalClipVideoRef}
+                  key={selectedClip.id}
+                  src={selectedClipUrl}
+                  controls
+                  playsInline
+                  className="w-full max-h-[300px] rounded-lg bg-black"
+                />
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={clipCaptionDraft}
+                  onChange={(e) => setClipCaptionDraft(e.target.value)}
+                  maxLength={90}
+                  placeholder={`Clip ${selectedClipIndex + 1} caption (e.g. Summit overlook view)`}
+                  className="flex-1 min-w-[200px] min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-900"
+                />
+                <button
+                  type="button"
+                  disabled={savingClipCaption || clipCaptionDraft.trim() === (selectedClip.caption ?? '').trim()}
+                  onClick={async () => {
+                    setSavingClipCaption(true);
+                    try {
+                      await onSaveClipCaption(selectedClip.id, clipCaptionDraft.trim());
+                    } finally {
+                      setSavingClipCaption(false);
+                    }
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg bg-slate-900 text-white text-[11px] font-semibold hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {savingClipCaption ? 'Saving...' : 'Update Caption'}
+                </button>
+              </div>
               <p className="text-[11px] text-slate-500">
                 Original file: {selectedClip.mimeType || 'video/*'} ·{' '}
-                {(selectedClip.blob.size / (1024 * 1024)).toFixed(2)} MB — description auto-generated for this clip below.
+                {(selectedClip.blob.size / (1024 * 1024)).toFixed(2)} MB — updating the caption refreshes its title &amp; description automatically.
               </p>
+            </div>
+          )}
+
+          {activeVideoSizeMb > 100 && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+              Large file ({activeVideoSizeMb.toFixed(0)} MB). Uploading over mobile data may be slow or time out—consider using Wi-Fi before publishing.
             </div>
           )}
         </div>
@@ -315,7 +366,20 @@ export function YouTubePublishPanel({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
         <label className="block space-y-1">
-          <span className="font-semibold text-slate-700">YouTube Title</span>
+          <span className="flex items-center justify-between font-semibold text-slate-700">
+            <span>YouTube Title</span>
+            <span
+              className={`font-mono text-[10px] ${
+                ytTitle.length >= 100
+                  ? 'text-rose-600'
+                  : ytTitle.length >= 85
+                    ? 'text-amber-700'
+                    : 'text-slate-400'
+              }`}
+            >
+              {ytTitle.length} / 100
+            </span>
+          </span>
           <input
             type="text"
             value={ytTitle}
@@ -342,18 +406,33 @@ export function YouTubePublishPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-slate-700">
               Description &amp; Chapters{' '}
-              <span className="text-[11px] font-normal text-slate-500">(saved with trip)</span>
+              <span className="text-[11px] font-normal text-slate-500">
+                {selectedClip ? '(clip draft)' : '(saved with trip)'}
+              </span>{' '}
+              <span
+                className={`font-mono text-[10px] ml-1 ${
+                  effectiveDescription.length >= 4500
+                    ? 'text-rose-600'
+                    : effectiveDescription.length >= 4000
+                      ? 'text-amber-700'
+                      : 'text-slate-400'
+                }`}
+              >
+                {effectiveDescription.length.toLocaleString()} / 4,500
+              </span>
             </span>
             <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                disabled={ytDraftSaving}
-                onClick={() => void onSaveDraft()}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {ytDraftSaving ? 'Saving...' : ytDraftSavedNotice ? 'Saved' : 'Save draft'}
-              </button>
+              {!selectedClip && (
+                <button
+                  type="button"
+                  disabled={ytDraftSaving}
+                  onClick={() => void onSaveDraft()}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {ytDraftSaving ? 'Saving...' : ytDraftSavedNotice ? 'Saved' : 'Save draft'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void onCopyDescription(effectiveDescription)}
@@ -367,15 +446,18 @@ export function YouTubePublishPanel({
                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline"
               >
                 <ListOrdered className="w-3.5 h-3.5" />
-                Refresh Chapters
+                {selectedClip ? 'Regenerate Description' : 'Refresh Chapters'}
               </button>
             </div>
           </div>
           <textarea
             rows={5}
             value={ytDesc}
+            maxLength={4500}
             onChange={(e) => onChangeYtDesc(e.target.value)}
-            onBlur={() => void onSaveDraft()}
+            onBlur={() => {
+              if (!selectedClip) void onSaveDraft();
+            }}
             className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900 font-mono text-[11px]"
           />
         </div>
@@ -491,6 +573,11 @@ export function YouTubePublishPanel({
           ytConfirmOpen ? (
             <div className="w-full rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs space-y-2.5">
               <div className="font-bold text-slate-900">Confirm YouTube Upload</div>
+              {activePublishedUrl && (
+                <p className="text-[11px] font-medium text-amber-900 bg-amber-100 border border-amber-300 rounded-md px-2 py-1">
+                  This video was already published to YouTube. Confirming again uploads a separate new copy.
+                </p>
+              )}
               <p className="text-slate-700">
                 Video: <strong>{activeVideoLabel}</strong> · Title:{' '}
                 <strong>{ytTitle || session.title}</strong> · Visibility:{' '}

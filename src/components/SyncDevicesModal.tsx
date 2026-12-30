@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {SyncActivityFooter} from './SyncActivityFooter';
 import {useOnlineStatus} from '../hooks/usePWAInstall';
 import {recordBackupTimestamp} from '../services/backupStatus';
 import {copyTextToClipboard} from '../services/clipboard';
@@ -58,19 +59,16 @@ import {
 import {parseSyncLinkInput, type ParsedSyncLink} from '../services/syncCrypto';
 import {
   clearDeletedTripTombstones,
-  clearSyncHistory,
   computeMediaFingerprints,
   computePointsHash,
   computeRecapFingerprint,
   computeTripConflictDiffs,
   computeTripMetaHash,
-  getSyncStorageHealth,
   getUnsyncedSessions,
   isTripSynced,
   loadDeletedTripTombstones,
   loadPendingSyncReceipts,
   loadSyncedTripTimestamps,
-  loadSyncHistory,
   pruneStaleSyncSnapshots,
   recordSyncHistoryEntry,
   removePendingSyncReceipt,
@@ -2768,165 +2766,23 @@ export function SyncDevicesModal({
           </div>
         )}
 
-        {/* Resumed pending confirmation banner (persisted across screen closes / app switches) */}
-        {pendingReceipt && !pairSentDone && !relayResult && (
-          <div
-            className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
-              pendingReceipt.confirmed
-                ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-semibold'
-                : 'border-amber-300 bg-amber-50 text-amber-950'
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              {pendingReceipt.confirmed ? (
-                <>
-                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                  Previous transfer confirmed received — marked synced!
-                </>
-              ) : (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-amber-700 shrink-0" />
-                  Waiting for receiver to confirm your last transfer ({pendingReceipt.pendingExportedIds.length} trip(s))…
-                </>
-              )}
-            </span>
-            {!pendingReceipt.confirmed && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => commitPendingReceipt(pendingReceipt, Date.now(), true)}
-                  className="min-h-[28px] px-2.5 rounded-lg border border-amber-400 bg-white text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-                >
-                  Mark Synced
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    removePendingSyncReceipt(pendingReceipt.kind, pendingReceipt.id);
-                    setPendingReceipt(null);
-                  }}
-                  className="min-h-[28px] px-2 rounded-lg text-[11px] text-amber-900/80 hover:bg-amber-100"
-                >
-                  Dismiss
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Recent sync activity & storage health */}
-        {(() => {
-          void historyVersion;
-          void syncedVersion;
-          const history = open ? loadSyncHistory() : [];
-          const storage = open ? getSyncStorageHealth() : null;
-          if (!storage || (history.length === 0 && !storage.tight && storage.snapshotCount === 0)) {
-            return null;
-          }
-          return (
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSyncHistory((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 font-semibold text-slate-700 hover:text-slate-900 text-left"
-                >
-                  <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                  <span>
-                    Recent sync activity ({history.length}) · {formatBytes(storage.syncBytes)} metadata
-                  </span>
-                  {showSyncHistory ? (
-                    <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
-                  )}
-                </button>
-                {storage.tight && (
-                  <span className="text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.5 rounded">
-                    Storage tight
-                  </span>
-                )}
-              </div>
-              {storage.warning && (
-                <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                  {storage.warning}
-                </div>
-              )}
-              {showSyncHistory && (
-                <div className="space-y-2 pt-1 border-t border-slate-200">
-                  {history.length === 0 ? (
-                    <div className="text-[11px] text-slate-500">No recent sync events yet.</div>
-                  ) : (
-                    <div className="divide-y divide-slate-200/80 max-h-40 overflow-y-auto bg-white rounded-lg border border-slate-200">
-                      {history.map((entry) => (
-                        <div
-                          key={entry.id}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
-                        >
-                          <span className="min-w-0 truncate text-slate-800">
-                            <span
-                              className={`font-semibold ${
-                                entry.direction === 'sent' ? 'text-sky-700' : 'text-emerald-700'
-                              }`}
-                            >
-                              {entry.direction === 'sent' ? 'Sent' : 'Received'}
-                            </span>{' '}
-                            {entry.tripCount} trip(s)
-                            {entry.deltaCount ? ` (${entry.deltaCount} delta)` : ''}
-                            {entry.settingsIncluded ? ' + settings' : ''}
-                            {entry.status === 'manual' ? ' · manual' : ''}
-                          </span>
-                          <span className="font-mono text-slate-500 tabular-nums shrink-0">
-                            {entry.bytes > 0 ? `${formatBytes(entry.bytes)} · ` : ''}
-                            {new Date(entry.timestamp).toLocaleTimeString([], {
-                              hour: 'numeric',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="text-slate-500">
-                      {storage.snapshotCount} snapshot(s) · {storage.tombstoneCount} tombstone(s)
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const removed = pruneStaleSyncSnapshots(new Set(sessions.map((s) => s.id)));
-                          setSyncedVersion((v) => v + 1);
-                          setHistoryVersion((v) => v + 1);
-                          onNotice(
-                            removed > 0
-                              ? `Cleaned up ${removed} stale sync record(s).`
-                              : 'No stale sync records found.'
-                          );
-                        }}
-                        className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100"
-                      >
-                        Clean up stale
-                      </button>
-                      {history.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            clearSyncHistory();
-                            setHistoryVersion((v) => v + 1);
-                          }}
-                          className="px-2 py-1 rounded text-slate-500 hover:bg-slate-200/70"
-                        >
-                          Clear log
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })()}
+        <SyncActivityFooter
+          open={open}
+          sessions={sessions}
+          pendingReceipt={pendingReceipt}
+          pairSentDone={Boolean(pairSentDone)}
+          hasRelayResult={Boolean(relayResult)}
+          onCommitPendingReceipt={commitPendingReceipt}
+          onClearPendingReceipt={() => setPendingReceipt(null)}
+          showSyncHistory={showSyncHistory}
+          onToggleSyncHistory={() => setShowSyncHistory((prev) => !prev)}
+          historyVersion={historyVersion}
+          syncedVersion={syncedVersion}
+          onBumpHistoryVersion={() => setHistoryVersion((v) => v + 1)}
+          onBumpSyncedVersion={() => setSyncedVersion((v) => v + 1)}
+          onNotice={onNotice}
+          formatBytes={formatBytes}
+        />
       </div>
     </section>
   );

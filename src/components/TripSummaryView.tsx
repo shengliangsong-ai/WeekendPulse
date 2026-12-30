@@ -12,7 +12,6 @@ import {
   FileText,
   Film,
   Flame,
-  FolderPlus,
   Globe,
   LayoutTemplate,
   ListOrdered,
@@ -27,7 +26,6 @@ import {
   Trash2,
   Trophy,
   Upload,
-  Youtube,
   Zap,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -108,6 +106,7 @@ import {
   generateSessionMemoryVideo,
   type GeneratedVideoResult,
 } from '../services/videoGenerator';
+import {TripMediaGridSection} from './TripMediaGridSection';
 import {
   TripVideoStudioSection,
   type VideoSpeedPresetMode,
@@ -277,7 +276,6 @@ export function TripSummaryView({
   const [ytDraftSaving, setYtDraftSaving] = useState(false);
   const [ytDraftSavedNotice, setYtDraftSavedNotice] = useState(false);
   const [ytPublishTarget, setYtPublishTarget] = useState<string>('recap');
-  const [lastUploadedClipUrl, setLastUploadedClipUrl] = useState<string | null>(null);
   const [ytTagsText, setYtTagsText] = useState('Weekend Pulse, GPS Activity, Outdoor');
   const [ytPrivacy, setYtPrivacy] = useState<'unlisted' | 'public' | 'private'>('unlisted');
   const [ytThumbFile, setYtThumbFile] = useState<Blob | null>(null);
@@ -296,6 +294,7 @@ export function TripSummaryView({
   const [sendCodeResult, setSendCodeResult] = useState<string | null>(null);
   const [sendingRelay, setSendingRelay] = useState(false);
   const videoStudioSectionRef = useRef<HTMLElement | null>(null);
+  const youtubePublishSectionRef = useRef<HTMLElement | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const ytUploadAbortRef = useRef<AbortController | null>(null);
 
@@ -344,7 +343,6 @@ export function TripSummaryView({
         setNotesDraft(s.notes ?? '');
         setYtTitle(s.youtubeTitle || s.title);
         setManualYtUrl(s.youtubeUrl ?? '');
-        setLastUploadedClipUrl(null);
         const firstClip = media.find((m) => m.mediaType === 'video') ?? null;
         if (!savedVideo?.blob && firstClip) {
           setYtPublishTarget(firstClip.id);
@@ -1424,6 +1422,38 @@ export function TripSummaryView({
     }
   };
 
+  const handleSaveClipCaption = async (clipId: string, caption: string) => {
+    if (!session) return;
+    const idx = mediaList.filter((m) => m.mediaType === 'video').findIndex((m) => m.id === clipId);
+    const clip = mediaList.find((m) => m.id === clipId);
+    if (!clip) return;
+    const updatedClip: MediaRecord = {
+      ...clip,
+      caption: caption || undefined,
+    };
+    await idbCache.saveMediaRecord(updatedClip);
+    const nextMediaList = mediaList.map((m) => (m.id === clipId ? updatedClip : m));
+    setMediaList(nextMediaList);
+    await bumpSessionLastUpdated();
+    const clips = nextMediaList.filter((m) => m.mediaType === 'video');
+    const clipIdx = idx >= 0 ? idx : clips.findIndex((m) => m.id === clipId);
+    if (ytPublishTarget === clipId && clipIdx >= 0) {
+      const actLabel = ACTIVITY_TYPES.find((t) => t.id === session.activityType)?.label;
+      setYtTitle(updatedClip.caption?.trim() || `${session.title} — Clip ${clipIdx + 1}`);
+      setYtDesc(
+        buildOriginalClipYouTubeDescription(
+          session,
+          updatedClip,
+          clipIdx,
+          clips.length,
+          speedUnit,
+          actLabel
+        )
+      );
+      setYtDescEdited(false);
+    }
+  };
+
   const handleYouTubeUpload = async () => {
     if (!session || !ytToken) return;
     const clips = mediaList.filter((m) => m.mediaType === 'video');
@@ -1475,25 +1505,24 @@ export function TripSummaryView({
         signal: controller.signal,
       });
       if (selectedClip) {
-        setLastUploadedClipUrl(uploaded.youtubeUrl);
+        const updatedClip: MediaRecord = {
+          ...selectedClip,
+          youtubeUrl: uploaded.youtubeUrl,
+          youtubeVideoId: uploaded.videoId,
+          youtubeTitle: uploaded.title,
+        };
+        await idbCache.saveMediaRecord(updatedClip);
+        setMediaList((prev) =>
+          prev.map((m) => (m.id === updatedClip.id ? updatedClip : m))
+        );
+        await bumpSessionLastUpdated();
         setYtConfirmOpen(false);
         if (uploaded.thumbnailWarning) {
           setYtThumbWarning(uploaded.thumbnailWarning);
         }
-        if (!session.youtubeUrl) {
-          const updated: TrackingSession = {
-            ...session,
-            youtubeUrl: uploaded.youtubeUrl,
-            youtubeVideoId: uploaded.videoId,
-            youtubeTitle: uploaded.title,
-            lastUpdated: Date.now(),
-          };
-          await idbCache.saveTrackingSession(updated);
-          setSession(updated);
-          onSessionUpdated(updated);
-        }
+        setStatusNotice(`Clip ${selectedClipIdx + 1} published to YouTube.`);
+        window.setTimeout(() => setStatusNotice(null), 3500);
       } else {
-        setLastUploadedClipUrl(null);
         const updated: TrackingSession = {
           ...session,
           youtubeUrl: uploaded.youtubeUrl,
@@ -3330,154 +3359,30 @@ export function TripSummaryView({
         </section>
       )}
 
-      {/* Session Photos & Videos */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <h2 className="text-base font-bold text-slate-900">
-            Trip Media ({mediaList.length})
-          </h2>
-          <div className="flex flex-wrap items-center gap-2">
-            {mediaList.some((m) => m.mediaType === 'video') && (
-              confirmClearVideos ? (
-                <div className="flex items-center gap-1.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => void handleClearTripVideos()}
-                    className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white font-semibold"
-                  >
-                    Confirm Clear Videos
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmClearVideos(false)}
-                    className="min-h-[36px] px-2.5 rounded-lg text-slate-600 hover:bg-slate-100"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmClearVideos(true)}
-                  className="min-h-[40px] px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100 inline-flex items-center gap-1.5"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear Videos
-                </button>
-              )
-            )}
-            <button
-              type="button"
-              onClick={() => addMediaInputRef.current?.click()}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5"
-            >
-              <FolderPlus className="w-4 h-4 text-amber-600" />
-              Add Photos / Videos
-            </button>
-          </div>
-          <input
-            ref={addMediaInputRef}
-            type="file"
-            accept="image/*,video/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              void handleAddExternalMedia(e.target.files);
-              e.currentTarget.value = '';
-            }}
-          />
-        </div>
-
-        {mediaList.length === 0 ? (
-          <p className="text-sm text-slate-500 py-4">
-            No photos or videos attached yet. Capture live during tracking or add external media above.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {mediaList.map((m) => {
-              const url = mediaUrls[m.id];
-              return (
-                <div
-                  key={m.id}
-                  className="rounded-xl border border-slate-200 overflow-hidden bg-slate-50"
-                >
-                  {url &&
-                    (m.mediaType === 'video' ? (
-                      <video
-                        src={url}
-                        controls
-                        playsInline
-                        className="w-full h-44 object-cover bg-black"
-                      />
-                    ) : (
-                      <img
-                        src={url}
-                        alt={m.caption || 'Trip photo'}
-                        className="w-full h-44 object-cover bg-slate-200"
-                      />
-                    ))}
-                  <div className="p-2.5 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0 space-y-1">
-                      <div className="font-semibold text-slate-900 truncate">
-                        {m.mediaType === 'video' ? 'Video Clip' : 'Photo'}{' '}
-                        {m.durationSec ? `(${m.durationSec}s)` : ''}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 truncate">
-                        {new Date(m.timestamp).toLocaleTimeString()}
-                        {m.latitude !== null && m.longitude !== null
-                          ? ` · ${m.latitude.toFixed(4)}, ${m.longitude.toFixed(4)}`
-                          : ''}
-                      </div>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={
-                            videoMediaMode === 'all' ||
-                            (videoMediaMode === 'photos' && m.mediaType === 'photo') ||
-                            (videoMediaMode === 'selected' && selectedVideoMediaIds.has(m.id))
-                          }
-                          onChange={() => toggleMediaForVideo(m.id)}
-                        />
-                        <span>Include in video</span>
-                      </label>
-                    </div>
-                    {confirmDeleteMediaId === m.id ? (
-                      <div className="inline-flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmDeleteMediaId(null);
-                            void handleDeleteMedia(m.id);
-                          }}
-                          className="px-2 py-1 rounded-md bg-rose-600 text-[11px] font-semibold text-white hover:bg-rose-700"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteMediaId(null)}
-                          className="px-1.5 py-1 rounded-md text-[11px] font-semibold text-slate-600 hover:bg-slate-100"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteMediaId(m.id)}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"
-                        aria-label="Remove media"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+      <TripMediaGridSection
+        mediaList={mediaList}
+        mediaUrls={mediaUrls}
+        videoMediaMode={videoMediaMode}
+        selectedVideoMediaIds={selectedVideoMediaIds}
+        confirmClearVideos={confirmClearVideos}
+        setConfirmClearVideos={setConfirmClearVideos}
+        confirmDeleteMediaId={confirmDeleteMediaId}
+        setConfirmDeleteMediaId={setConfirmDeleteMediaId}
+        addMediaInputRef={addMediaInputRef}
+        onClearTripVideos={handleClearTripVideos}
+        onAddExternalMedia={handleAddExternalMedia}
+        onToggleMediaForVideo={toggleMediaForVideo}
+        onSelectClipForYouTube={(clipId) => {
+          handleSelectYouTubeTarget(clipId);
+          window.setTimeout(() => {
+            youtubePublishSectionRef.current?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'start',
+            });
+          }, 50);
+        }}
+        onDeleteMedia={handleDeleteMedia}
+      />
 
       {/* Customizable Video Memory Studio */}
       <TripVideoStudioSection
@@ -3531,6 +3436,7 @@ export function TripSummaryView({
 
       {/* Optional YouTube Publishing Panel */}
       <YouTubePublishPanel
+        sectionRef={youtubePublishSectionRef}
         session={session}
         points={points}
         speedUnit={speedUnit}
@@ -3540,7 +3446,7 @@ export function TripSummaryView({
         mediaUrls={mediaUrls}
         selectedTarget={ytPublishTarget}
         onSelectTarget={handleSelectYouTubeTarget}
-        lastUploadedClipUrl={lastUploadedClipUrl}
+        onSaveClipCaption={handleSaveClipCaption}
         ytUser={ytUser}
         ytToken={ytToken}
         onSignedOut={() => {

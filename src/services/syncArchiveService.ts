@@ -16,9 +16,11 @@ import {
   buildSettingsSyncPayload,
   clearDeletedTripTombstones,
   computeMediaFingerprints,
+  computeMediaFingerprintSuffix,
   computePointsHash,
   computeRecapFingerprint,
   computeSettingsHash,
+  computeSingleMediaFingerprint,
   computeTripDeltaPlan,
   computeTripMetaHash,
   describeTripDeltaPlan,
@@ -943,7 +945,7 @@ export async function importSessionsFromZipArchive(
       const changedIdx = idxList.filter((item) => {
         const prev = existingMediaFp[item.id];
         if (!prev) return true;
-        return !prev.endsWith(`:${item.timestamp}:${item.mediaType}:${item.mimeType}:${item.caption ?? ''}`);
+        return !prev.endsWith(computeMediaFingerprintSuffix(item));
       });
       const incomingRecap = await readRecapFromZip(prefix);
       const incomingRecapFp = computeRecapFingerprint(incomingRecap);
@@ -1544,7 +1546,7 @@ export async function estimateArchiveBytes(
       if (m.mediaType === 'video') {
         if (options?.excludeVideos) continue;
       }
-      const fp = `${m.blob?.size ?? 0}:${m.timestamp}:${m.mediaType}:${m.mimeType}:${m.caption ?? ''}`;
+      const fp = computeSingleMediaFingerprint(m);
       if (!forceFull && prevSnap && prevSnap.mediaFingerprints[m.id] === fp) {
         continue; // Already synced unchanged media — won't be packed
       }

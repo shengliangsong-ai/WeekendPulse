@@ -17,8 +17,10 @@ import {lazy, Suspense, useEffect, useRef, useState} from 'react';
 import {ErrorBoundary} from './components/ErrorBoundary';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {TrackScreen} from './components/TrackScreen';
-import {TripsScreen} from './components/TripsScreen';
 
+const TripsScreen = lazy(() =>
+  import('./components/TripsScreen').then((m) => ({default: m.TripsScreen}))
+);
 const LiveRoomScreen = lazy(() =>
   import('./components/LiveRoomScreen').then((m) => ({default: m.LiveRoomScreen}))
 );
@@ -825,20 +827,6 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'trips' && (
-            <TripsScreen
-              speedUnit={prefs.unit}
-              selectedSessionId={selectedTripId}
-              onSelectSession={setSelectedTripId}
-              onStartNewTrip={() => setActiveTab('track')}
-              onFollowCourse={() => setActiveTab('track')}
-              initialSyncLink={initialSyncLink}
-              onConsumeSyncLink={() => setInitialSyncLink(null)}
-              initialTripFocus={initialTripFocus}
-              onConsumeTripFocus={() => setInitialTripFocus(null)}
-            />
-          )}
-
           <Suspense
             fallback={
               <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
@@ -846,6 +834,20 @@ export default function App() {
               </div>
             }
           >
+            {activeTab === 'trips' && (
+              <TripsScreen
+                speedUnit={prefs.unit}
+                selectedSessionId={selectedTripId}
+                onSelectSession={setSelectedTripId}
+                onStartNewTrip={() => setActiveTab('track')}
+                onFollowCourse={() => setActiveTab('track')}
+                initialSyncLink={initialSyncLink}
+                onConsumeSyncLink={() => setInitialSyncLink(null)}
+                initialTripFocus={initialTripFocus}
+                onConsumeTripFocus={() => setInitialTripFocus(null)}
+              />
+            )}
+
             {activeTab === 'live' && (
               <LiveRoomScreen
                 snapshot={liveRoomSnap}

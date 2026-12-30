@@ -52,13 +52,16 @@ interface EnrichedMediaItem {
   timeText: string;
 }
 
-export function extractYouTubeEmbedId(session: TrackingSession): string | null {
-  if (session.youtubeVideoId && /^[A-Za-z0-9_-]{6,15}$/.test(session.youtubeVideoId)) {
-    return session.youtubeVideoId;
+function extractYouTubeIdFromFields(
+  youtubeVideoId?: string | null,
+  youtubeUrl?: string | null
+): string | null {
+  if (youtubeVideoId && /^[A-Za-z0-9_-]{6,15}$/.test(youtubeVideoId)) {
+    return youtubeVideoId;
   }
-  if (!session.youtubeUrl) return null;
+  if (!youtubeUrl) return null;
   try {
-    const parsed = new URL(session.youtubeUrl);
+    const parsed = new URL(youtubeUrl);
     const host = parsed.hostname.toLowerCase();
     if (host === 'youtu.be') {
       const id = parsed.pathname.slice(1).split('/')[0];
@@ -72,6 +75,10 @@ export function extractYouTubeEmbedId(session: TrackingSession): string | null {
     return null;
   }
   return null;
+}
+
+export function extractYouTubeEmbedId(session: TrackingSession): string | null {
+  return extractYouTubeIdFromFields(session.youtubeVideoId, session.youtubeUrl);
 }
 
 export function TripShowcaseView({
@@ -178,6 +185,16 @@ export function TripShowcaseView({
   }, [mediaList, mediaUrls, points]);
 
   const youtubeEmbedId = extractYouTubeEmbedId(session);
+  const publishedOriginalClips = useMemo(
+    () =>
+      mediaList
+        .filter((m) => m.mediaType === 'video' && Boolean(m.youtubeUrl))
+        .map((m) => ({
+          record: m,
+          embedId: extractYouTubeIdFromFields(m.youtubeVideoId, m.youtubeUrl),
+        })),
+    [mediaList]
+  );
   const startDateLabel = new Date(session.startTime).toLocaleDateString('en-US', {
     weekday: 'long',
     month: 'long',
@@ -358,6 +375,66 @@ export function TripShowcaseView({
           </div>
         )}
       </section>
+
+      {/* Published Original Clips on YouTube */}
+      {publishedOriginalClips.length > 0 && (
+        <section aria-label="Published original clips on YouTube" className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-bold text-slate-900">
+              Published Original Clips on YouTube
+            </h2>
+            <span className="text-xs text-slate-500">
+              {publishedOriginalClips.length} clip{publishedOriginalClips.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {publishedOriginalClips.map(({record, embedId}, idx) => {
+              const label = record.youtubeTitle || record.caption || `Original Clip #${idx + 1}`;
+              return (
+                <div
+                  key={record.id}
+                  className="rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 flex flex-col"
+                >
+                  {embedId && (
+                    <div className="aspect-video w-full">
+                      <iframe
+                        src={`https://www.youtube-nocookie.com/embed/${embedId}`}
+                        title={label}
+                        className="w-full h-full border-0"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        allowFullScreen
+                      />
+                    </div>
+                  )}
+                  <div className="px-4 py-2.5 bg-slate-900 text-xs text-slate-200 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{label}</div>
+                      <div className="text-[11px] font-mono text-slate-400">
+                        {new Date(record.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                        {record.durationSec ? ` · ${record.durationSec}s` : ''}
+                      </div>
+                    </div>
+                    {record.youtubeUrl && (
+                      <a
+                        href={record.youtubeUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-amber-400 hover:underline whitespace-nowrap shrink-0"
+                      >
+                        Watch
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Primary Metrics Strip */}
       <section

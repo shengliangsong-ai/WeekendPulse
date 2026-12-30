@@ -175,6 +175,9 @@ export interface MediaRecord {
   accuracy?: number | null;
   audioEnabled?: boolean;
   caption?: string;
+  youtubeUrl?: string;
+  youtubeVideoId?: string;
+  youtubeTitle?: string;
   metadata?: {
     width?: number;
     height?: number;

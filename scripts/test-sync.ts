@@ -200,9 +200,32 @@ async function run() {
     includeRecap: false,
     removedRecap: false,
   });
-  // Deleted photo -> delta with removedMediaIds
+  // Deleting photo -> delta with removedMediaIds
   const deleteMediaPlan = computeTripDeltaPlan({...baseState, mediaFingerprints: {}}, prevSnap);
   assert.deepEqual(deleteMediaPlan.removedMediaIds, ['m1']);
+  // Publishing a clip to YouTube -> delta with ONLY that clip ID
+  const mediaPublishedYt = computeMediaFingerprints([
+    {
+      id: 'm1',
+      timestamp: 1100,
+      mediaType: 'photo',
+      mimeType: 'image/jpeg',
+      size: 12345,
+      youtubeVideoId: 'dQw4w9WgXcQ',
+      youtubeUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      youtubeTitle: 'Trail Clip',
+    },
+  ]);
+  const ytPlan = computeTripDeltaPlan({...baseState, mediaFingerprints: mediaPublishedYt}, prevSnap);
+  assert.deepEqual(ytPlan, {
+    mode: 'delta',
+    includeMeta: false,
+    includePoints: false,
+    changedMediaIds: ['m1'],
+    removedMediaIds: [],
+    includeRecap: false,
+    removedRecap: false,
+  });
   // Recap updated -> delta with ONLY includeRecap
   const recapPlan = computeTripDeltaPlan(
     {...baseState, recapFingerprint: '77777:video/mp4:t2:15'},
