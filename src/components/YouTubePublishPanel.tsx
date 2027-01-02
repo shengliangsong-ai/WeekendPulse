@@ -1,5 +1,6 @@
-import {Camera, Film, Image, ListOrdered, Save, Upload, X, Youtube} from 'lucide-react';
+import {Camera, Copy, Film, Image, ListOrdered, Save, Unlink, Upload, X, Youtube} from 'lucide-react';
 import {type Dispatch, type RefObject, type SetStateAction, useEffect, useRef, useState} from 'react';
+import {copyTextToClipboard} from '../services/clipboard';
 import {formatElapsedClock} from '../services/gpsFilter';
 import {
   captureVideoFrameThumbnail,
@@ -68,6 +69,7 @@ interface YouTubePublishPanelProps {
   manualYtUrl: string;
   setManualYtUrl: Dispatch<SetStateAction<string>>;
   onSaveManualUrl: () => Promise<void>;
+  onUnlinkYouTube: () => Promise<void>;
 }
 
 export function YouTubePublishPanel({
@@ -124,11 +126,16 @@ export function YouTubePublishPanel({
   manualYtUrl,
   setManualYtUrl,
   onSaveManualUrl,
+  onUnlinkYouTube,
 }: YouTubePublishPanelProps) {
   const [thumbPreviewUrl, setThumbPreviewUrl] = useState<string | null>(null);
   const [capturingThumb, setCapturingThumb] = useState(false);
   const [clipCaptionDraft, setClipCaptionDraft] = useState('');
   const [savingClipCaption, setSavingClipCaption] = useState(false);
+  const [confirmUnlink, setConfirmUnlink] = useState(false);
+  const [unlinking, setUnlinking] = useState(false);
+  const [copiedTitle, setCopiedTitle] = useState(false);
+  const [copiedTags, setCopiedTags] = useState(false);
   const originalClipVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const selectedClip =
@@ -149,6 +156,7 @@ export function YouTubePublishPanel({
 
   useEffect(() => {
     setClipCaptionDraft(selectedClip?.caption ?? '');
+    setConfirmUnlink(false);
   }, [selectedClip?.id, selectedClip?.caption]);
 
   useEffect(() => {
@@ -253,19 +261,58 @@ export function YouTubePublishPanel({
 
       {activePublishedUrl && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            {selectedClip
-              ? `Clip ${selectedClipIndex + 1} already published to YouTube:`
-              : 'Recap video published to YouTube:'}
-          </span>
-          <a
-            href={activePublishedUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="font-mono font-semibold text-emerald-800 underline"
-          >
-            {activePublishedUrl}
-          </a>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span>
+              {selectedClip
+                ? `Clip ${selectedClipIndex + 1} already published to YouTube:`
+                : 'Recap video published to YouTube:'}
+            </span>
+            <a
+              href={activePublishedUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="font-mono font-semibold text-emerald-800 underline truncate"
+            >
+              {activePublishedUrl}
+            </a>
+          </div>
+          {confirmUnlink ? (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={unlinking}
+                onClick={async () => {
+                  setUnlinking(true);
+                  try {
+                    await onUnlinkYouTube();
+                    setConfirmUnlink(false);
+                  } finally {
+                    setUnlinking(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-50"
+              >
+                {unlinking ? 'Removing...' : 'Confirm Unlink'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmUnlink(false)}
+                className="px-2 py-1 rounded-md border border-emerald-300 bg-white text-emerald-900 font-semibold hover:bg-emerald-100"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmUnlink(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-300 bg-white text-emerald-900 font-semibold hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 shrink-0"
+              title="Clear this saved YouTube link from the app (does not delete the video on YouTube)"
+            >
+              <Unlink className="w-3 h-3" />
+              Unlink
+            </button>
+          )}
         </div>
       )}
 
@@ -365,29 +412,49 @@ export function YouTubePublishPanel({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-        <label className="block space-y-1">
-          <span className="flex items-center justify-between font-semibold text-slate-700">
-            <span>YouTube Title</span>
-            <span
-              className={`font-mono text-[10px] ${
-                ytTitle.length >= 100
-                  ? 'text-rose-600'
-                  : ytTitle.length >= 85
-                    ? 'text-amber-700'
-                    : 'text-slate-400'
-              }`}
-            >
-              {ytTitle.length} / 100
-            </span>
-          </span>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="yt-title-input" className="font-semibold text-slate-700">
+              YouTube Title
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!ytTitle.trim()}
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(ytTitle);
+                  if (ok) {
+                    setCopiedTitle(true);
+                    window.setTimeout(() => setCopiedTitle(false), 1800);
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 hover:text-slate-900 disabled:opacity-40"
+              >
+                <Copy className="w-3 h-3" />
+                {copiedTitle ? 'Copied' : 'Copy'}
+              </button>
+              <span
+                className={`font-mono text-[10px] ${
+                  ytTitle.length >= 100
+                    ? 'text-rose-600'
+                    : ytTitle.length >= 85
+                      ? 'text-amber-700'
+                      : 'text-slate-400'
+                }`}
+              >
+                {ytTitle.length} / 100
+              </span>
+            </div>
+          </div>
           <input
+            id="yt-title-input"
             type="text"
             value={ytTitle}
             onChange={(e) => setYtTitle(e.target.value)}
             maxLength={100}
             className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
           />
-        </label>
+        </div>
         <label className="block space-y-1">
           <span className="font-semibold text-slate-700">Visibility</span>
           <select
@@ -461,16 +528,36 @@ export function YouTubePublishPanel({
             className="w-full rounded-lg border border-slate-300 p-2.5 text-slate-900 font-mono text-[11px]"
           />
         </div>
-        <label className="block space-y-1">
-          <span className="font-semibold text-slate-700">Tags (comma-separated)</span>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="yt-tags-input" className="font-semibold text-slate-700">
+              Tags (comma-separated)
+            </label>
+            <button
+              type="button"
+              disabled={!ytTagsText.trim()}
+              onClick={async () => {
+                const ok = await copyTextToClipboard(ytTagsText);
+                if (ok) {
+                  setCopiedTags(true);
+                  window.setTimeout(() => setCopiedTags(false), 1800);
+                }
+              }}
+              className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 hover:text-slate-900 disabled:opacity-40"
+            >
+              <Copy className="w-3 h-3" />
+              {copiedTags ? 'Copied' : 'Copy'}
+            </button>
+          </div>
           <input
+            id="yt-tags-input"
             type="text"
             value={ytTagsText}
             onChange={(e) => onChangeYtTags(e.target.value)}
             onBlur={() => void onSaveDraft()}
             className="w-full min-h-[40px] rounded-lg border border-slate-300 px-3 text-slate-900"
           />
-        </label>
+        </div>
         <div className="space-y-1.5">
           <span className="block font-semibold text-slate-700">
             Thumbnail Image (1280×720, max 2 MB)

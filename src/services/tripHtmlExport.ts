@@ -276,6 +276,63 @@ export async function downloadStandaloneShowcaseHtml(params: {
       </section>`
     : '';
 
+  const publishedClips = sortedMedia
+    .filter((m) => m.mediaType === 'video' && Boolean(safeHttpUrl(m.youtubeUrl)))
+    .map((m, idx) => {
+      const safeUrl = safeHttpUrl(m.youtubeUrl);
+      let embedId: string | null = null;
+      if (m.youtubeVideoId && /^[A-Za-z0-9_-]{6,15}$/.test(m.youtubeVideoId)) {
+        embedId = m.youtubeVideoId;
+      } else if (safeUrl) {
+        try {
+          const parsed = new URL(safeUrl);
+          const host = parsed.hostname.toLowerCase();
+          const candidate =
+            host === 'youtu.be'
+              ? parsed.pathname.slice(1).split('/')[0]
+              : host.endsWith('youtube.com')
+                ? parsed.searchParams.get('v')
+                : null;
+          if (candidate && /^[A-Za-z0-9_-]{6,15}$/.test(candidate)) embedId = candidate;
+        } catch {
+          embedId = null;
+        }
+      }
+      return {
+        record: m,
+        safeUrl,
+        embedId,
+        label: m.youtubeTitle || m.caption || `Original Clip #${idx + 1}`,
+      };
+    });
+
+  const publishedClipsHtml =
+    publishedClips.length > 0
+      ? `<section class="clips-section" aria-label="Published original clips on YouTube">
+          <div class="moments-head">
+            <h2>Published Original Clips on YouTube</h2>
+            <span class="eyebrow">${publishedClips.length} clip${publishedClips.length === 1 ? '' : 's'}</span>
+          </div>
+          <div class="clips-grid">
+            ${publishedClips
+              .map(
+                ({record, safeUrl, embedId, label}) => `<div class="video-card" style="margin-bottom:0;">
+                  ${
+                    embedId
+                      ? `<div class="video-frame"><iframe src="https://www.youtube-nocookie.com/embed/${escapeHtml(embedId)}" title="${escapeHtml(label)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe></div>`
+                      : ''
+                  }
+                  <div class="video-bar">
+                    <span>${escapeHtml(label)}${record.durationSec ? ` (${record.durationSec}s)` : ''}</span>
+                    ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer">Watch ↗</a>` : ''}
+                  </div>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </section>`
+      : '';
+
   const momentsHtml =
     embeddedPhotos.length === 0
       ? `<p class="muted">No photos or video clips were saved for this trip.</p>`
@@ -334,6 +391,8 @@ export async function downloadStandaloneShowcaseHtml(params: {
     .video-frame iframe { width: 100%; height: 100%; border: 0; }
     .video-bar { padding: 10px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; color: #e2e8f0; font-size: 12px; }
     .video-bar a { color: #fbbf24; text-decoration: none; font-weight: 600; }
+    .clips-section { margin-bottom: 24px; }
+    .clips-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 16px; padding: 18px 0; border-top: 1px solid #e2e8f0; border-bottom: 1px solid #e2e8f0; margin-bottom: 24px; }
     .stat-label { font-size: 11px; color: #64748b; text-transform: uppercase; letter-spacing: 0.04em; }
     .stat-value { margin-top: 4px; font-size: 22px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -373,6 +432,7 @@ export async function downloadStandaloneShowcaseHtml(params: {
     </header>
 
     ${videoHeroHtml}
+    ${publishedClipsHtml}
 
     <section class="stats" aria-label="Trip summary metrics">
       <div><div class="stat-label">Distance</div><div class="stat-value">${escapeHtml(formatDistance(session.totalDistanceM, speedUnit))}<span class="stat-unit">${escapeHtml(distUnit)}</span></div></div>

@@ -155,6 +155,7 @@ export default function App() {
   const [initialTripFocus, setInitialTripFocus] = useState<'video' | 'showcase' | null>(
     () => initialTripParam?.focus ?? null
   );
+  const [initialYouTubeClipId, setInitialYouTubeClipId] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
   const [snapshot, setSnapshot] = useState<LiveTrackingSnapshot>(() =>
     trackingSessionController.getSnapshot()
@@ -845,6 +846,8 @@ export default function App() {
                 onConsumeSyncLink={() => setInitialSyncLink(null)}
                 initialTripFocus={initialTripFocus}
                 onConsumeTripFocus={() => setInitialTripFocus(null)}
+                initialYouTubeClipId={initialYouTubeClipId}
+                onConsumeYouTubeClip={() => setInitialYouTubeClipId(null)}
               />
             )}
 
@@ -860,7 +863,15 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'media' && <MediaGalleryScreen />}
+            {activeTab === 'media' && (
+              <MediaGalleryScreen
+                onPublishClipToYouTube={(trackingId, clipId) => {
+                  setSelectedTripId(trackingId);
+                  setInitialYouTubeClipId(clipId);
+                  setActiveTab('trips');
+                }}
+              />
+            )}
 
             {activeTab === 'settings' && (
               <SettingsScreen prefs={prefs} onUpdatePrefs={setPrefs} />

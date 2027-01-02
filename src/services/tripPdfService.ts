@@ -239,10 +239,16 @@ export async function downloadTripSummaryPdf(params: {
     qrDataUrl = '';
   }
 
-  if (y + 38 < pageHeight - margin) {
+  const publishedClipLinks = mediaList
+    .filter((m) => m.mediaType === 'video' && Boolean(m.youtubeUrl))
+    .slice(0, 6);
+  const extraClipLines = publishedClipLinks.length;
+  const footerBoxHeight = 34 + (extraClipLines > 0 ? extraClipLines * 5 + 3 : 0);
+
+  if (y + footerBoxHeight + 4 < pageHeight - margin) {
     doc.setFillColor(255, 251, 235);
     doc.setDrawColor(252, 211, 77);
-    doc.roundedRect(margin, y, contentWidth, 34, 3, 3, 'FD');
+    doc.roundedRect(margin, y, contentWidth, footerBoxHeight, 3, 3, 'FD');
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9.5);
@@ -260,11 +266,23 @@ export async function downloadTripSummaryPdf(params: {
     doc.setTextColor(37, 99, 235);
     doc.textWithLink(shareUrl, margin + 5, y + 21, {url: shareUrl});
 
+    let linkY = y + 27;
     if (session.youtubeUrl) {
-      doc.textWithLink(`Video: ${session.youtubeUrl}`, margin + 5, y + 27, {
+      doc.textWithLink(`Video: ${session.youtubeUrl}`, margin + 5, linkY, {
         url: session.youtubeUrl,
       });
+      linkY += 5.5;
     }
+    publishedClipLinks.forEach((clip, idx) => {
+      if (!clip.youtubeUrl) return;
+      const clipLabel = clip.youtubeTitle || clip.caption || `Original Clip #${idx + 1}`;
+      const truncated = clipLabel.length > 36 ? `${clipLabel.slice(0, 35)}…` : clipLabel;
+      doc.setFontSize(7.5);
+      doc.textWithLink(`${truncated}: ${clip.youtubeUrl}`, margin + 5, linkY, {
+        url: clip.youtubeUrl,
+      });
+      linkY += 5;
+    });
 
     if (qrDataUrl) {
       const qrSize = 26;

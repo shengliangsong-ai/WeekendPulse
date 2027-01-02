@@ -89,6 +89,8 @@ interface TripsScreenProps {
   onConsumeSyncLink?: () => void;
   initialTripFocus?: 'video' | 'showcase' | null;
   onConsumeTripFocus?: () => void;
+  initialYouTubeClipId?: string | null;
+  onConsumeYouTubeClip?: () => void;
 }
 
 export function TripsScreen({
@@ -101,6 +103,8 @@ export function TripsScreen({
   onConsumeSyncLink,
   initialTripFocus = null,
   onConsumeTripFocus,
+  initialYouTubeClipId = null,
+  onConsumeYouTubeClip,
 }: TripsScreenProps) {
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [syncJobs, setSyncJobs] = useState<SyncJobRecord[]>([]);
@@ -652,6 +656,8 @@ export function TripsScreen({
         sessionId={selectedSessionId}
         speedUnit={speedUnit}
         initialFocus={initialSectionFocus}
+        initialYouTubeClipId={initialYouTubeClipId}
+        onConsumeYouTubeClip={onConsumeYouTubeClip}
         allSessions={sessions}
         onSelectSession={(id) => {
           setInitialSectionFocus(null);

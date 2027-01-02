@@ -29,7 +29,11 @@ import {
 import {shareMediaRecords} from '../services/shareHelper';
 import type {MediaRecord, TrackingSession} from '../types/tracking';
 
-export function MediaGalleryScreen() {
+interface MediaGalleryScreenProps {
+  onPublishClipToYouTube?: (trackingId: string, clipId: string) => void;
+}
+
+export function MediaGalleryScreen({onPublishClipToYouTube}: MediaGalleryScreenProps = {}) {
   const [media, setMedia] = useState<MediaRecord[]>([]);
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
   const [tripFilter, setTripFilter] = useState<string>('all');
@@ -821,7 +825,7 @@ export function MediaGalleryScreen() {
                         </a>
                       </div>
                     )}
-                    {item.youtubeUrl && (
+                    {item.youtubeUrl ? (
                       <div className="mt-1">
                         <a
                           href={item.youtubeUrl}
@@ -834,7 +838,18 @@ export function MediaGalleryScreen() {
                           <ExternalLink className="w-2.5 h-2.5" />
                         </a>
                       </div>
-                    )}
+                    ) : item.mediaType === 'video' && onPublishClipToYouTube ? (
+                      <div className="mt-1">
+                        <button
+                          type="button"
+                          onClick={() => onPublishClipToYouTube(item.trackingId, item.id)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-700 hover:underline"
+                        >
+                          <Youtube className="w-3 h-3" />
+                          Publish to YouTube
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0">
                     <button
@@ -1150,7 +1165,7 @@ export function MediaGalleryScreen() {
                 </>
               )}
             </div>
-            {activePreview.youtubeUrl && (
+            {activePreview.youtubeUrl ? (
               <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 font-medium text-rose-700 truncate">
                   <Youtube className="w-4 h-4 shrink-0" />
@@ -1168,7 +1183,23 @@ export function MediaGalleryScreen() {
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               </div>
-            )}
+            ) : activePreview.mediaType === 'video' && onPublishClipToYouTube ? (
+              <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600">Not published to YouTube yet</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const {trackingId, id} = activePreview;
+                    setActivePreview(null);
+                    onPublishClipToYouTube(trackingId, id);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 shrink-0"
+                >
+                  <Youtube className="w-3.5 h-3.5" />
+                  Publish to YouTube
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       )}
